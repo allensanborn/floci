@@ -100,6 +100,31 @@ class CloudWatchAlarmHistoryIntegrationTest {
                 errorMessage(json, scan));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void setAlarmStateRefusesStateReasonDataThatIsNotJson(boolean json) throws Exception {
+        String name = "wire-bad-data-" + Long.toString(System.nanoTime(), 36);
+        call(json, "PutMetricAlarm", Map.of("AlarmName", name, "MetricName", "Depth", "Namespace", "Floci/History",
+                "Statistic", "Maximum", "Period", 60, "EvaluationPeriods", 1, "Threshold", 1,
+                "ComparisonOperator", "GreaterThanOrEqualToThreshold")).then().statusCode(200);
+        call(json, "SetAlarmState", Map.of("AlarmName", name, "StateValue", "ALARM", "StateReason", "forced",
+                "StateReasonData", "{\"by\":\"test\"}")).then().statusCode(200);
+
+        Response bad = call(json, "SetAlarmState", Map.of("AlarmName", name, "StateValue", "OK",
+                "StateReason", "bad-json", "StateReasonData", "{not-json"));
+        bad.then().statusCode(400);
+        assertEquals("InvalidFormat", errorCode(json, bad));
+        assertTrue(errorMessage(json, bad) == null || errorMessage(json, bad).isEmpty());
+
+        Response described = call(json, "DescribeAlarms", Map.of("AlarmNames", List.of(name)));
+        String state = json ? described.jsonPath().getString("MetricAlarms[0].StateValue")
+                : described.xmlPath().getString("DescribeAlarmsResponse.DescribeAlarmsResult.MetricAlarms.member.StateValue");
+        String reason = json ? described.jsonPath().getString("MetricAlarms[0].StateReason")
+                : described.xmlPath().getString("DescribeAlarmsResponse.DescribeAlarmsResult.MetricAlarms.member.StateReason");
+        assertEquals("ALARM", state);
+        assertEquals("forced", reason);
+    }
+
     private String errorCode(boolean json, Response response) {
         return json ? response.jsonPath().getString("__type") : response.xmlPath().getString("ErrorResponse.Error.Code");
     }

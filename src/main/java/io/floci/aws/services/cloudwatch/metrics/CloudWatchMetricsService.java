@@ -1105,6 +1105,14 @@ public class CloudWatchMetricsService implements Resettable {
         if (dataViolation != null) {
             throw SmithyValidationErrors.validationError(dataViolation);
         }
+        if (stateReasonData != null) {
+            try {
+                MAPPER.readTree(stateReasonData);
+            } catch (JsonProcessingException e) {
+                // AWS refuses non-JSON StateReasonData with an empty message
+                throw new AwsException("InvalidFormat", null, 400);
+            }
+        }
         List<AlarmSnsNotifier.Notification> notifications = List.of();
         synchronized (this) {
             String key = region + "::" + alarmName;
