@@ -1107,7 +1107,10 @@ public class CloudWatchMetricsService implements Resettable {
         }
         if (stateReasonData != null) {
             try {
-                MAPPER.readTree(stateReasonData);
+                // whitespace-only input parses to a MissingNode rather than throwing; empty stays allowed
+                if (!stateReasonData.isEmpty() && MAPPER.readTree(stateReasonData).isMissingNode()) {
+                    throw CloudWatchMetricsException.invalidFormat();
+                }
             } catch (JsonProcessingException e) {
                 // AWS refuses non-JSON StateReasonData with an empty message
                 throw CloudWatchMetricsException.invalidFormat();

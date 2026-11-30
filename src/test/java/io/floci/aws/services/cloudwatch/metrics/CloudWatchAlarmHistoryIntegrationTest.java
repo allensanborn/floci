@@ -106,7 +106,8 @@ class CloudWatchAlarmHistoryIntegrationTest {
         String name = "wire-bad-data-" + Long.toString(System.nanoTime(), 36);
         call(json, "PutMetricAlarm", Map.of("AlarmName", name, "MetricName", "Depth", "Namespace", "Floci/History",
                 "Statistic", "Maximum", "Period", 60, "EvaluationPeriods", 1, "Threshold", 1,
-                "ComparisonOperator", "GreaterThanOrEqualToThreshold")).then().statusCode(200);
+                "ComparisonOperator", "GreaterThanOrEqualToThreshold", "TreatMissingData", "ignore"))
+                .then().statusCode(200);
         call(json, "SetAlarmState", Map.of("AlarmName", name, "StateValue", "ALARM", "StateReason", "forced",
                 "StateReasonData", "{\"by\":\"test\"}")).then().statusCode(200);
 
@@ -115,6 +116,11 @@ class CloudWatchAlarmHistoryIntegrationTest {
         bad.then().statusCode(400);
         assertEquals(json ? "InvalidFormatFault" : "InvalidFormat", errorCode(json, bad));
         assertTrue(errorMessage(json, bad) == null || errorMessage(json, bad).isEmpty());
+
+        Response blank = call(json, "SetAlarmState", Map.of("AlarmName", name, "StateValue", "OK",
+                "StateReason", "blank-json", "StateReasonData", " "));
+        blank.then().statusCode(400);
+        assertEquals(json ? "InvalidFormatFault" : "InvalidFormat", errorCode(json, blank));
 
         Response described = call(json, "DescribeAlarms", Map.of("AlarmNames", List.of(name)));
         String state = json ? described.jsonPath().getString("MetricAlarms[0].StateValue")
