@@ -1110,14 +1110,14 @@ public class CloudWatchMetricsService implements Resettable {
                 MAPPER.readTree(stateReasonData);
             } catch (JsonProcessingException e) {
                 // AWS refuses non-JSON StateReasonData with an empty message
-                throw new AwsException("InvalidFormat", null, 400);
+                throw CloudWatchMetricsException.invalidFormat();
             }
         }
         List<AlarmSnsNotifier.Notification> notifications = List.of();
         synchronized (this) {
             String key = region + "::" + alarmName;
             Alarm alarm = alarmStore.get(key)
-                    .orElseThrow(() -> new AwsException("ResourceNotFound", "Alarm not found: " + alarmName, 404));
+                    .orElseThrow(() -> new AwsException("ResourceNotFound", null, 404));
 
             String oldState = alarm.getStateValue();
             changeState(alarm, region, stateValue, stateReason, stateReasonData);
@@ -1164,7 +1164,7 @@ public class CloudWatchMetricsService implements Resettable {
             try {
                 parsed = MAPPER.readTree(reasonData);
             } catch (JsonProcessingException ignored) {
-                // SetAlarmState does not require JSON here, so text that is not JSON is kept as a string.
+                // SetAlarmState now refuses non-JSON data, but data stored before that may be text; keep it as a string.
                 parsed = null;
             }
             node.set("stateReasonData", parsed == null || parsed.isMissingNode() ? TextNode.valueOf(reasonData) : parsed);

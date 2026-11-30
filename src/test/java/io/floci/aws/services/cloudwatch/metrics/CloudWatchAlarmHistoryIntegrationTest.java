@@ -113,7 +113,7 @@ class CloudWatchAlarmHistoryIntegrationTest {
         Response bad = call(json, "SetAlarmState", Map.of("AlarmName", name, "StateValue", "OK",
                 "StateReason", "bad-json", "StateReasonData", "{not-json"));
         bad.then().statusCode(400);
-        assertEquals("InvalidFormat", errorCode(json, bad));
+        assertEquals(json ? "InvalidFormatFault" : "InvalidFormat", errorCode(json, bad));
         assertTrue(errorMessage(json, bad) == null || errorMessage(json, bad).isEmpty());
 
         Response described = call(json, "DescribeAlarms", Map.of("AlarmNames", List.of(name)));
@@ -123,6 +123,16 @@ class CloudWatchAlarmHistoryIntegrationTest {
                 : described.xmlPath().getString("DescribeAlarmsResponse.DescribeAlarmsResult.MetricAlarms.member.StateReason");
         assertEquals("ALARM", state);
         assertEquals("forced", reason);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void setAlarmStateOnMissingAlarmSendsNoMessage(boolean json) throws Exception {
+        Response missing = call(json, "SetAlarmState", Map.of("AlarmName", "no-such-" + System.nanoTime(),
+                "StateValue", "OK", "StateReason", "x"));
+        missing.then().statusCode(404);
+        assertTrue(errorCode(json, missing).endsWith("ResourceNotFound"));
+        assertTrue(errorMessage(json, missing) == null || errorMessage(json, missing).isEmpty());
     }
 
     private String errorCode(boolean json, Response response) {
