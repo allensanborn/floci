@@ -707,20 +707,6 @@ instanceTypes:
       - networkCardIndex: 0
         maximumNetworkInterfaces: 8
 
-  - instanceType: m8i.large
-    processorManufacturer: Intel
-    vcpu: 2
-    memoryMib: 8192
-    supportedArchitectures:
-      - x86_64
-    currentGeneration: true
-    encryptionInTransitSupported: true
-    defaultNetworkCardIndex: 0
-    ipv4AddressesPerInterface: 20
-    networkCards:
-      - networkCardIndex: 0
-        maximumNetworkInterfaces: 3
-
   - instanceType: i3.large
     processorManufacturer: Intel
     vcpu: 2
