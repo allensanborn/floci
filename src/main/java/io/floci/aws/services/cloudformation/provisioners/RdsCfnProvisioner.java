@@ -319,7 +319,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             group = rdsService.modifyDbSubnetGroup(name, subnetIds, region);
         } else {
             group = rdsService.createDbSubnetGroup(name, description, subnetIds, region);
-            deleteRenamedResource(priorPhysicalId, name, id -> rdsService.deleteDbSubnetGroup(id), "DB subnet group");
+            deleteRenamedResource(priorPhysicalId, name, id -> rdsService.deleteDbSubnetGroup(id, region), "DB subnet group");
         }
         r.setPhysicalId(group.getDbSubnetGroupName());
         r.getAttributes().put("DBSubnetGroupName", group.getDbSubnetGroupName());
@@ -448,7 +448,8 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         Boolean storageEncrypted = parseOptionalStrictBoolProp(props, "StorageEncrypted", engine);
         String encryptionRecord = String.valueOf(Boolean.TRUE.equals(storageEncrypted));
         List<String> vpcSecurityGroups = resolveStringList(props, "VPCSecurityGroups", engine);
-        DbInstance instance = sameNameExistingResource(priorPhysicalId, id, rdsService::getDbInstance);
+        DbInstance instance = sameNameExistingResource(priorPhysicalId, id,
+                name -> rdsService.getDbInstance(name, region));
         String recordedEncryption = DB_INSTANCE_STORAGE_ENCRYPTED.read(attributesBefore);
         if (recordedEncryption == null && instance != null && ctx.priorProperties() != null) {
             recordedEncryption = String.valueOf(
@@ -478,12 +479,11 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             rdsService.requireVpcSecurityGroupsFit(ctx.region(), id, subnetGroupName, desiredGroups);
         }
         if (instance != null) {
-            // A null region keeps the default-region lookup sameNameExistingResource made.
             instance = rdsService.modifyDbInstance(
                     id,
                     resolveDynamicReferences(resolveOptionalWithoutDynamicReferences(props, "MasterUserPassword", engine), region, true),
                     parseBoolProp(props, "EnableIAMDatabaseAuthentication", engine),
-                    subnetGroupName, null, null, null, null,
+                    subnetGroupName, null, null, region, null,
                     DbInstanceSettings.unchanged().withCaCertificateIdentifier(caCertificate));
         } else {
             instance = rdsService.createDbInstance(
@@ -509,7 +509,8 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         instance = reconcileInstanceRoles(r, instance, roles, created, region);
         ASSOCIATED_ROLES.record(r, ctx, attributesBefore, associatedRolesRecord(roles));
         if (created && !replacing) {
-            deleteRenamedResource(priorPhysicalId, id, rdsService::deleteDbInstance, "DB instance");
+            deleteRenamedResource(priorPhysicalId, id, oldId -> rdsService.deleteDbInstance(oldId, region),
+                    "DB instance");
         }
         r.setPhysicalId(instance.getDbInstanceIdentifier());
         r.getAttributes().put("DBInstanceIdentifier", instance.getDbInstanceIdentifier());
@@ -660,7 +661,8 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
 
         // Same re-invocation rationale as provisionDbInstance above; modifyDbCluster reconciles the
         // password, IAM auth and the Serverless v2 scaling.
-        DbCluster cluster = sameNameExistingResource(priorPhysicalId, id, rdsService::getDbCluster);
+        DbCluster cluster = sameNameExistingResource(priorPhysicalId, id,
+                name -> rdsService.getDbCluster(name, region));
         String engineMode = resolveOptional(props, "EngineMode", engine);
         boolean storageEncrypted = parseBoolProp(props, "StorageEncrypted", engine);
         String databaseName = resolveOptional(props, "DatabaseName", engine);

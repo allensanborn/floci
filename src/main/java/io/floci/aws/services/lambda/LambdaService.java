@@ -98,6 +98,8 @@ import java.util.stream.Collectors;
 public class LambdaService implements ResourceProvider, VpcDependencyProvider {
 
     private static final Logger LOG = Logger.getLogger(LambdaService.class);
+    static final String RECURSIVE_LOOP_ALLOW = "Allow";
+    private static final String DEFAULT_RECURSIVE_LOOP = "Terminate";
 
     /**
      * Qualifier constraint the live service enforces, taken from its own ValidationException
@@ -387,9 +389,10 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
     // and a cross-partition ARN return the same AccessDeniedException, so Floci returns that for
     // both rather than inventing a distinction the API does not make.
     //
-    // Floci implements no layer permissions, so it cannot tell a public layer from a private one
-    // and cannot fetch either one's content. Refusing is the faithful default: it is the answer
-    // AWS gives to every foreign ARN except a public layer. floci.services.lambda
+    // Floci cannot fetch real AWS content, so it cannot tell a public layer from a private one,
+    // and it does not yet resolve another account's layer its owner granted with
+    // AddLayerVersionPermission. Refusing is the faithful default: it is the answer AWS gives to
+    // every foreign ARN except a public or granted layer. floci.services.lambda
     // .accept-external-layer-arns records a same-partition foreign ARN unresolved instead, which
     // is what a stack attaching Powertools or the AppConfig extension needs. Cross-partition
     // stays refused even then, because partitions are isolated and no policy can reach across
@@ -1292,7 +1295,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         String name = fn.getFunctionName();
         List<String> referencing = aliasStore == null ? List.of()
                 : aliasStore.list(region, name).stream()
-                        .filter(alias -> qualifier.equals(alias.getFunctionVersion()))
+                        .filter(alias -> referencesVersion(alias, qualifier))
                         .map(LambdaAlias::getName)
                         .toList();
         if (!referencing.isEmpty()) {
@@ -1315,6 +1318,14 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         }
         LOG.infov("Deleted version {0} of Lambda function: {1}", qualifier, name);
         return fn.isDurable();
+    }
+
+    private static boolean referencesVersion(LambdaAlias alias, String version) {
+        if (version.equals(alias.getFunctionVersion())) {
+            return true;
+        }
+        Map<String, Double> weights = alias.getRoutingConfig();
+        return weights != null && weights.containsKey(version);
     }
 
     private boolean deleteWholeFunction(String region, String functionName) {
@@ -3839,6 +3850,44 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
     }
 
     /**
+     * Stores the function's {@code RecursiveLoop} setting. {@code Allow} lifts the bound
+     * {@link LambdaInvocationChain} puts on a chain of asynchronous invocations. The record is read
+     * again under the function's lock, so a save cannot bring back a function that a concurrent
+     * DeleteFunction removed.
+     */
+    public String putFunctionRecursionConfig(String region, String functionName, String recursiveLoop) {
+        LambdaFunction observed = getOwnFunction(region, functionName);
+        synchronized (lockForConcurrencyOp(observed.getFunctionArn())) {
+            LambdaFunction fn = getFunction(region, observed.getFunctionName());
+            fn.setRecursiveLoop(recursiveLoop);
+            functionStore.save(region, fn);
+        }
+        return recursiveLoop;
+    }
+
+    /** The function's {@code RecursiveLoop} setting, {@code Terminate} until one is put. */
+    public String getFunctionRecursionConfig(String region, String functionName) {
+        String recursiveLoop = getOwnFunction(region, functionName).getRecursiveLoop();
+        return recursiveLoop == null ? DEFAULT_RECURSIVE_LOOP : recursiveLoop;
+    }
+
+    /**
+     * The caller's function that {@code functionName} names. An ARN of another account or
+     * partition names no function of the caller's, even when the caller has one of that name.
+     */
+    private LambdaFunction getOwnFunction(String region, String functionName) {
+        LambdaArnUtils.ResolvedFunctionRef ref = LambdaArnUtils.resolve(functionName);
+        LambdaArnUtils.enforceRegion(region, ref);
+        boolean foreignAccount = ref.account() != null && !regionResolver.getAccountId().equals(ref.account());
+        boolean foreignPartition = AwsArnUtils.isArn(functionName)
+                && !regionResolver.partitionForRegion(region).equals(AwsArnUtils.parse(functionName).partition());
+        if (foreignAccount || foreignPartition) {
+            throw new AwsException("ResourceNotFoundException", "Function not found: " + functionName, 404);
+        }
+        return getFunction(region, ref.name());
+    }
+
+    /**
      * Aggregates the caller's stored {@code $LATEST} functions in a region: code-size usage,
      * function count, and the unreserved share of the configured concurrency limit.
      */
@@ -4747,18 +4796,27 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             return;
         }
         LOG.debugv("Observing S3 update: {0}/{1}", event.bucketName(), event.key());
-        // For simplicity, we scan all functions in the default region
-        // Most local dev setups use a single region.
-        // This runs on the CDI event thread with no RequestContext, so an ambient scan
-        // would only ever see the default account's partition — a function owned by any
-        // other account would silently never hot-reload from S3.
-        String region = regionResolver.getDefaultRegion();
-        List<LambdaFunction> functions = functionStore.listAllAccounts(region);
+        // This runs on the CDI event thread with no RequestContext, so an ambient scan would only
+        // see the default account's functions in the default Region. Every function is scanned
+        // instead, and each one syncs in its own Region and account.
+        List<LambdaFunction> functions = functionStore.listAllAccounts();
         boolean async = reactiveS3SyncAsync();
+        // The event fires on the uploader's request, so the bucket written is the one that name resolves to in
+        // the uploader's account; buckets are per account unless the global bucket namespace is on.
+        String writtenOwner = bucketOwner(event.bucketName());
         for (LambdaFunction fn : functions) {
             if (!event.bucketName().equals(fn.getS3Bucket()) || !event.key().equals(fn.getS3Key())) {
                 continue;
             }
+            // A function reads its code from the bucket its name resolves to in the function's own account, so
+            // only a function whose bucket is the one written redeploys: another account's same-named bucket
+            // must not replace its code.
+            String ownerAccountId = ownerAccount(fn);
+            if (writtenOwner == null
+                    || !writtenOwner.equals(RequestScopes.callAs(ownerAccountId, () -> bucketOwner(event.bucketName())))) {
+                continue;
+            }
+            String region = regionResolver.regionOf(fn.getFunctionArn());
             if (!async) {
                 syncFromS3(fn, event.bucketName(), event.key(), region);
                 continue;
@@ -4771,10 +4829,21 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             PendingReactiveSync source = new PendingReactiveSync(regionResolver.getAccountId(),
                     event.bucketName(), event.key());
             if (pendingReactiveSyncs.put(functionArn, source) == null) {
-                String ownerAccountId = ownerAccount(fn);
                 String functionName = fn.getFunctionName();
                 REACTIVE_SYNC_THREADS.execute(() -> syncQueued(ownerAccountId, region, functionName, functionArn));
             }
+        }
+    }
+
+    /** The account that owns the bucket {@code bucketName} names for the current caller, or null when none does. */
+    private String bucketOwner(String bucketName) {
+        if (s3Service == null) {
+            return null;
+        }
+        try {
+            return s3Service.getBucketOwnerAccountId(bucketName);
+        } catch (AwsException noSuchBucket) {
+            return null;
         }
     }
 

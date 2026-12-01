@@ -28,6 +28,15 @@
     "ResourceId",
     "HttpMethod"
   ],
+  "AWS::ApiGateway::Model": [
+    "ContentType",
+    "Name",
+    "RestApiId"
+  ],
+  "AWS::ApiGateway::RequestValidator": [
+    "Name",
+    "RestApiId"
+  ],
   "AWS::ApiGateway::Resource": [
     "PathPart",
     "ParentId",
@@ -201,7 +210,13 @@
     "StackSetName"
   ],
   "AWS::CloudFront::CachePolicy": [],
+  "AWS::CloudFront::ConnectionGroup": [
+    "Name"
+  ],
   "AWS::CloudFront::Distribution": [],
+  "AWS::CloudFront::DistributionTenant": [
+    "Name"
+  ],
   "AWS::CloudFront::Function": [
     "Name"
   ],

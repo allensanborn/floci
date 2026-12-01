@@ -53,12 +53,14 @@ import static org.junit.jupiter.api.Assertions.fail;
 /**
  * An EMR on EKS managed endpoint, run for real in the {@code docker} runner mode: it runs a Jupyter Enterprise Gateway
  * in its release's {@code notebook-spark} image from Amazon ECR Public, and a Jupyter client reaches it at its
- * {@code serverUrl} with a session token, starts a PySpark kernel there, and a session with a kernel of its own, which
- * the kernels and sessions listings show that token alone, and runs code on Floci's S3 over the PySpark kernel's
- * WebSocket, as the guide's "Example: Deploy a JupyterLab notebook" does through {@code JUPYTER_GATEWAY_URL}, then
- * changes its Spark session's settings with {@code %%configure}, as "Modifying PySpark session parameters" does,
- * and runs code on Floci's S3 in the "Apache Spark with Scala" kernel too. An
- * endpoint whose {@code jeg-config} sets a short idle timeout culls a kernel left idle.
+ * {@code serverUrl} with a session token, as a browser's CORS preflight does without one. The client starts a
+ * PySpark kernel there, and a session with a kernel of its own, which the kernels and sessions listings show that
+ * token alone, and runs code on Floci's S3 over the PySpark kernel's WebSocket, as the guide's "Example: Deploy a
+ * JupyterLab notebook" does through {@code JUPYTER_GATEWAY_URL}, then changes its Spark session's settings with
+ * {@code %%configure}, as "Modifying PySpark session parameters" does, and runs code on Floci's S3 in the "Apache
+ * Spark with Scala" kernel too, where Toree's {@code %AddJar} adds a jar. An endpoint whose {@code jeg-config} sets a
+ * short idle timeout culls a kernel left idle, and one whose {@code jupyter-kernel-overrides} gives its kernels an
+ * image runs each in a container of its own.
  *
  * <p>A nightly check: the release's notebook image is about 6 GB.
  */
@@ -75,6 +77,9 @@ class EmrContainersGatewayNightlyIntegrationTest {
     private static final String RELEASE = "emr-7.5.0-latest";
     // The release's notebook image, which the gateway's default template names.
     private static final String NOTEBOOK_IMAGE = "public.ecr.aws/emr-on-eks/notebook-spark/emr-7.5.0:latest";
+    // Jupyter Enterprise Gateway's Scala launcher in that image, which holds launcher.KernelProfile.
+    private static final String TOREE_LAUNCHER =
+            "/usr/local/bin/kernel-launchers/scala/lib/toree-launcher_2.12-1.0.jar";
     private static final Duration ACTIVE_TIMEOUT = Duration.ofMinutes(5);
     // jupyter_server holds a kernel's handshake until the kernel answers, up to its own minute, and the PySpark kernel
     // answers once its Spark session is up.
@@ -103,10 +108,10 @@ class EmrContainersGatewayNightlyIntegrationTest {
     }
 
     // The endpoint's gateway answers within its five minutes, each kernel's WebSocket opens within its two, once the
-    // kernel is up, and each of the five cells answers within its two: nineteen minutes, and one for the requests
+    // kernel is up, and each of the seven cells answers within its two: twenty-three minutes, and one for the requests
     // between. The Nightly checks' docker-runner group counts it.
     @Test
-    @Timeout(value = 20, unit = TimeUnit.MINUTES)
+    @Timeout(value = 24, unit = TimeUnit.MINUTES)
     void pysparkKernelOnTheEndpointsGatewayRunsCodeOnFlocisS3() throws Exception {
         S3Client s3 = AwsTestClients.create(S3Client.builder().forcePathStyle(true), ACCOUNT, Region.US_EAST_1);
         cleanup.register(s3::close);
@@ -122,6 +127,14 @@ class EmrContainersGatewayNightlyIntegrationTest {
         HttpClient http = HttpClient.newHttpClient();
         assertEquals(401, http.send(HttpRequest.newBuilder(URI.create(gateway + "/api/kernelspecs")).build(),
                 HttpResponse.BodyHandlers.discarding()).statusCode(), "a request without the session token");
+        // A browser's CORS preflight carries no token, and the gateway answers it.
+        HttpResponse<Void> preflight = http.send(HttpRequest.newBuilder(URI.create(gateway + "/api/kernels"))
+                .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+                .header("Origin", "http://notebook.test").header("Access-Control-Request-Method", "POST").build(),
+                HttpResponse.BodyHandlers.discarding());
+        assertEquals(200, preflight.statusCode());
+        assertTrue(preflight.headers().firstValue("Access-Control-Allow-Methods").orElse("").contains("POST"),
+                preflight.headers().toString());
         HttpResponse<String> specs = http.send(HttpRequest.newBuilder(URI.create(gateway + "/api/kernelspecs"))
                 .header("Authorization", "token " + token).build(), HttpResponse.BodyHandlers.ofString());
         assertEquals(200, specs.statusCode(), specs.body());
@@ -176,6 +189,12 @@ class EmrContainersGatewayNightlyIntegrationTest {
         String count = execute(scala, scalaMessages, session,
                 "spark.read.textFile(\"s3://" + bucket + "/lines.txt\").count()");
         assertTrue(count.matches("(res\\d+: Long = )?3"), count);
+        // Its magics load: %AddJar puts the image's Toree launcher, which the kernel does not run, on the cell's
+        // class path.
+        assertEquals("ok", run(scala, scalaMessages, session, "%AddJar file:" + TOREE_LAUNCHER, "execute_reply",
+                "/content/status"));
+        String added = execute(scala, scalaMessages, session, "classOf[launcher.KernelProfile].getName");
+        assertTrue(added.matches("(res\\d+: String = )?launcher\\.KernelProfile"), added);
         scala.sendClose(WebSocket.NORMAL_CLOSURE, "done").get(10, TimeUnit.SECONDS);
         delete(http, gateway + "/api/kernels/" + scalaId, token);
     }
@@ -225,6 +244,58 @@ class EmrContainersGatewayNightlyIntegrationTest {
                 .DELETE().build(), HttpResponse.BodyHandlers.discarding()).statusCode(), url);
     }
 
+    // The endpoint's gateway answers within its five minutes; each kernel's container starts, and its WebSocket
+    // opens, within its two, and each of the four cells answers within its two: seventeen minutes, and one for the
+    // requests between. The Nightly checks' docker-runner group counts it.
+    @Test
+    @Timeout(value = 18, unit = TimeUnit.MINUTES)
+    void kernelsTheOverridesGiveAnImageRunInContainersOfTheirOwn() throws Exception {
+        S3Client s3 = AwsTestClients.create(S3Client.builder().forcePathStyle(true), ACCOUNT, Region.US_EAST_1);
+        cleanup.register(s3::close);
+        String bucket = "emr-eks-kernel-" + UUID.randomUUID().toString().substring(0, 8);
+        s3.createBucket(request -> request.bucket(bucket));
+        cleanup.register(() -> S3TestClients.deleteBucket(s3, bucket));
+        s3.putObject(request -> request.bucket(bucket).key("lines.txt"), RequestBody.fromString("a\nb\nc\n"));
+        String virtualClusterId = virtualCluster();
+        // As "Custom kernel image with interactive endpoint" overrides them, with the release's own image.
+        String endpointId = endpoint(virtualClusterId, """
+                {"applicationConfiguration": [{"classification": "jupyter-kernel-overrides", "configurations": [
+                  {"classification": "python3", "properties": {"container-image": "%s"}},
+                  {"classification": "spark-python-kubernetes", "properties": {"container-image": "%s"}}]}]}"""
+                .formatted(NOTEBOOK_IMAGE, NOTEBOOK_IMAGE));
+        String gateway = gateway(virtualClusterId, endpointId);
+        String token = sessionToken(virtualClusterId, endpointId);
+        HttpClient http = HttpClient.newHttpClient();
+        String session = UUID.randomUUID().toString();
+
+        String python = startKernel(http, gateway, token, "{\"name\": \"python3\"}");
+        assertEquals(1, docker.listContainersCmd().withNameFilter(List.of(python)).exec().size(),
+                "the kernel's own container");
+        Messages pythonMessages = new Messages();
+        WebSocket pythonSocket = connect(http, gateway, token, python, pythonMessages);
+        // Jupyter Enterprise Gateway's launcher gives the kernel its gateway's address.
+        assertEquals("True", execute(pythonSocket, pythonMessages, session,
+                "import os; os.environ.get('ENDPOINT_IP') is not None"));
+        pythonSocket.sendClose(WebSocket.NORMAL_CLOSURE, "done").get(10, TimeUnit.SECONDS);
+        delete(http, gateway + "/api/kernels/" + python, token);
+        await("the kernel's container gone").atMost(Duration.ofMinutes(1)).pollInterval(Duration.ofSeconds(1))
+                .until(() -> docker.listContainersCmd().withNameFilter(List.of(python)).exec().isEmpty());
+
+        String pyspark = startKernel(http, gateway, token, "{\"name\": \"spark-python-kubernetes\"}");
+        Messages messages = new Messages();
+        WebSocket socket = connect(http, gateway, token, pyspark, messages);
+        assertEquals("3", execute(socket, messages, session,
+                "spark.read.text(\"s3://" + bucket + "/lines.txt\").count()"));
+        // Its %%configure restarts it in a new container, under the same id, the client staying connected.
+        assertEquals("ok", run(socket, messages, session, """
+                %%configure -f
+                {"conf": {"spark.app.name": "from-configure"}}""", "execute_reply", "/content/status"));
+        assertEquals("'from-configure'", execute(socket, messages, session, "spark.conf.get(\"spark.app.name\")"));
+        assertEquals(List.of(pyspark), ids(http, gateway + "/api/kernels", token));
+        socket.sendClose(WebSocket.NORMAL_CLOSURE, "done").get(10, TimeUnit.SECONDS);
+        delete(http, gateway + "/api/kernels/" + pyspark, token);
+    }
+
     // An endpoint of the virtual cluster with configurationOverrides, once it is ACTIVE.
     private String endpoint(String virtualClusterId, String configurationOverrides) {
         String endpointId = emr().body("""
@@ -236,9 +307,12 @@ class EmrContainersGatewayNightlyIntegrationTest {
                 .extract().path("id");
         cleanup.register(() -> emr().delete("/virtualclusters/" + virtualClusterId + "/endpoints/" + endpointId)
                 .then().statusCode(200));
-        await().atMost(ACTIVE_TIMEOUT).pollInterval(Duration.ofSeconds(1)).until(() -> "ACTIVE".equals(
-                emr().get("/virtualclusters/" + virtualClusterId + "/endpoints/" + endpointId)
-                        .then().statusCode(200).extract().path("endpoint.state")));
+        // ACTIVE once its gateway answers, or ended with errors where it cannot start, which stateDetails says.
+        JsonNode endpoint = await().atMost(ACTIVE_TIMEOUT).pollInterval(Duration.ofSeconds(1))
+                .until(() -> JSON.readTree(emr().get("/virtualclusters/" + virtualClusterId + "/endpoints/"
+                        + endpointId).then().statusCode(200).extract().asString()).path("endpoint"),
+                        settled -> !"CREATING".equals(settled.path("state").textValue()));
+        assertEquals("ACTIVE", endpoint.path("state").textValue(), endpoint.toString());
         return endpointId;
     }
 
