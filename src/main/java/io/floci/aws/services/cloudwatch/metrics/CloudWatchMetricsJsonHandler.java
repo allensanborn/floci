@@ -858,7 +858,11 @@ public class CloudWatchMetricsJsonHandler {
         return Response.ok(objectMapper.createObjectNode()).build();
     }
 
+    /** Null when Names is absent, so the service can refuse it while accepting an empty list. */
     private List<String> parseNamesJson(JsonNode node) {
+        if (node.isMissingNode() || node.isNull()) {
+            return null;
+        }
         List<String> names = new ArrayList<>();
         if (node.isArray()) {
             node.forEach(n -> names.add(n.asText()));

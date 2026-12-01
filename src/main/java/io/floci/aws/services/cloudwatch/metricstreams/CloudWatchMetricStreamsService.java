@@ -145,9 +145,12 @@ public class CloudWatchMetricStreamsService {
 
     /**
      * Names that match no stream are skipped and an empty list is a no-op, as on AWS; the
-     * existing names in the same batch still change state.
+     * existing names in the same batch still change state. An absent list (null) is refused.
      */
     private void setState(List<String> names, String state, String region) {
+        if (names == null) {
+            throw new AwsException("MissingParameter", "The parameter Names is required.", 400);
+        }
         long now = Instant.now().getEpochSecond();
         for (String name : names) {
             streamStore.get(key(region, name)).ifPresent(stream -> {

@@ -129,6 +129,13 @@ class CloudWatchMetricStreamsIntegrationTest {
             .when().post("/").then().statusCode(404);
     }
 
+    @Test
+    void startAndStopRefuseAnAbsentNamesList() {
+        query("StopMetricStreams").when().post("/").then().statusCode(400)
+                .body("ErrorResponse.Error.Code", equalTo("MissingParameter"));
+        json("StartMetricStreams", "{}").when().post("/").then().statusCode(400);
+    }
+
     private static void assertState(String name, String state) {
         query("GetMetricStream")
                 .formParam("Name", name)
