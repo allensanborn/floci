@@ -297,7 +297,7 @@ class TestUpdateFunctionConfiguration:
 class TestImageConfigWorkingDirectory:
     """ImageConfig.WorkingDirectory is persisted and returned correctly."""
 
-    IMAGE_URI = "000000000000.dkr.ecr.us-east-1.amazonaws.com/fake-repo:latest"
+    IMAGE_URI = "123456789012.dkr.ecr.us-east-1.amazonaws.com/fake-repo:latest"
 
     def test_create_image_function_with_working_directory(
         self, lambda_client, unique_name
