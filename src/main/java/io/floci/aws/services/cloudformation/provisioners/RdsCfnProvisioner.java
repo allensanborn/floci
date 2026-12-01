@@ -334,7 +334,9 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         // Tags are writable and are brought to the template in place. A changed identifier replaces:
         // the new snapshot is taken from the new source and the old one goes once the update commits.
         Map<String, String> attributesBefore = Map.copyOf(r.getAttributes());
-        boolean replaces = ctx.changes("AWS::RDS::ClusterSnapshot", props).requiresReplacement();
+        // No prior physical id (an update after a failed create): nothing to replace, just create.
+        boolean replaces = r.getPhysicalId() != null
+                && ctx.changes("AWS::RDS::ClusterSnapshot", props).requiresReplacement();
         Map<String, String> desired = parseCfnTags(props != null ? props.get("Tags") : null, engine);
         if (r.getPhysicalId() != null && !replaces) {
             Map<String, String> current = rdsService.listTagsForResource(r.getPhysicalId(), region);
