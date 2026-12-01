@@ -237,4 +237,19 @@ class CloudWatchMetricStreamsHandlerTest {
         jsonHandler.handle("DeleteMetricStream", MAPPER.readTree("{\"Name\": \"json-stream\"}"), REGION);
         assertTrue(streamsService.listMetricStreams(REGION).isEmpty());
     }
+
+    @Test
+    void jsonStartAndStopRefuseANonStringNameAndChangeNothing() throws Exception {
+        query("PutMetricStream", putParams("ops"));
+        for (String op : List.of("StopMetricStreams", "StartMetricStreams")) {
+            for (String body : List.of("{\"Names\": [\"ops\", 123]}", "{\"Names\": [\"ops\", null]}")) {
+                AwsException e = assertThrows(AwsException.class,
+                        () -> jsonHandler.handle(op, MAPPER.readTree(body), REGION));
+                assertEquals("SerializationException", e.getErrorCode());
+                assertEquals(400, e.getHttpStatus());
+                assertEquals("Names members must be strings", e.getMessage());
+                assertEquals(MetricStream.STATE_RUNNING, streamsService.getMetricStream("ops", REGION).getState());
+            }
+        }
+    }
 }

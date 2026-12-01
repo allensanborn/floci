@@ -878,7 +878,12 @@ public class CloudWatchMetricsJsonHandler {
             throw new AwsException("SerializationException", "Names must be an array", 400);
         }
         List<String> names = new ArrayList<>();
-        node.forEach(n -> names.add(n.asText()));
+        for (JsonNode n : node) {
+            if (!n.isTextual()) {
+                throw new AwsException("SerializationException", "Names members must be strings", 400);
+            }
+            names.add(n.asText());
+        }
         return names;
     }
 
