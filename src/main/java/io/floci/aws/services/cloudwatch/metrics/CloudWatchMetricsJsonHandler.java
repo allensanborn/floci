@@ -874,10 +874,11 @@ public class CloudWatchMetricsJsonHandler {
         if (node.isMissingNode() || node.isNull()) {
             return null;
         }
-        List<String> names = new ArrayList<>();
-        if (node.isArray()) {
-            node.forEach(n -> names.add(n.asText()));
+        if (!node.isArray()) {
+            throw new AwsException("SerializationException", "Names must be an array", 400);
         }
+        List<String> names = new ArrayList<>();
+        node.forEach(n -> names.add(n.asText()));
         return names;
     }
 

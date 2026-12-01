@@ -143,6 +143,14 @@ class CloudWatchMetricStreamsIntegrationTest {
     }
 
     @Test
+    void startAndStopRefuseANamesValueThatIsNotAnArray() {
+        for (String op : new String[] {"StartMetricStreams", "StopMetricStreams"}) {
+            json(op, "{\"Names\": \"ops\"}").when().post("/").then().statusCode(400)
+                    .body("__type", equalTo("SerializationException"));
+        }
+    }
+
+    @Test
     void startAndStopRefuseANameOutsideOneTo255Characters() {
         String name = "x".repeat(300);
         String message = "1 validation error detected: Value '[" + name + "]' at 'names' failed to satisfy "
