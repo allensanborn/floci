@@ -53,7 +53,7 @@ class LambdaResolvedImageUriTest {
                 regionResolver, storageFactory);
         ecr = mock(EcrService.class);
         service.ecrService = ecr;
-        controller = new LambdaController(service, regionResolver, new ObjectMapper(), null);
+        controller = new LambdaController(service, regionResolver, new ObjectMapper(), null, null);
     }
 
     private void imageHasDigest(String digest) {
