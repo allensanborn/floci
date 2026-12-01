@@ -1774,13 +1774,18 @@ public class SesService {
             throw new AwsException("InvalidParameterValue", "Source email is required.", 400);
         }
         requireBulkDestinationCount(sizeOf(request.entries()));
+        // A request in which no entry names a recipient is answered entry by entry, whatever its
+        // tenant and even when its configuration set is unknown or paused (probe-confirmed on
+        // SendBulkEmail, and for the configuration set on SendBulkTemplatedEmail too).
+        if (!anyBulkRecipient(request.entries())) {
+            return emptyDestinationResults(request);
+        }
         // SendBulkEmail refuses a DISABLED tenant before it looks up the configuration set, unlike
-        // SendEmail, and a request in which no entry names a recipient skips the gate altogether,
-        // even for an unknown tenant: each entry is answered on its own instead (probe-confirmed).
-        Tenant tenant = anyBulkRecipient(request.entries())
-                ? requireSendingTenant(request.tenantName(), request.region(), null, () -> null)
-                : null;
-        configSetService.validateForSending(request.configurationSetName(), request.region());
+        // SendEmail (probe-confirmed).
+        Tenant tenant = requireSendingTenant(request.tenantName(), request.region(), null, () -> null);
+        // A bulk send looks the configuration set up here and refuses a paused one only after the
+        // sender check, unlike a single send (probe-confirmed).
+        configSetService.requireExistsForSending(request.configurationSetName(), request.region());
         if (!request.recipientLimitPerEntry()) {
             for (BulkEmailEntry entry : request.entries()) {
                 int recipientCount = recipientCount(entry);
@@ -1792,26 +1797,19 @@ public class SesService {
             }
         }
 
-        // When no entry names a recipient, SES answers every entry the same, whatever its lists hold
-        // (probe-confirmed for null elements, empty lists and an empty Destination). No sender is
-        // checked then, so a paused account is still refused (unprobed).
-        if (!anyBulkRecipient(request.entries())) {
-            accountService.requireAccountSendingEnabled(request.region());
-            return request.entries().stream()
-                    .map(entry -> BulkEmailEntryResult.failure(BulkEmailEntryResult.Status.INVALID_PARAMETER,
-                            "Destination cannot be empty"))
-                    .toList();
-        }
         if (request.templateName() != null) {
             SesTemplateService.requireSendTemplateName(request.templateName());
         }
         // The sender and return path are checked once for the whole call, then a stored template is
         // looked up, then the tenant associations, as on a single send (probe-confirmed). A paused
         // account is refused after the sender check (probe-confirmed); placing it ahead of the
-        // template lookup is a choice.
+        // template lookup is a choice. A paused configuration set is refused after the sender check
+        // too (probe-confirmed); placing it ahead of the paused account, as on a single send, is a
+        // choice.
         requireVerifiedSenders(List.of(
                 new SendingAddress(request.source(), request.sourceArn()),
                 new SendingAddress(request.returnPath(), request.returnPathArn())), request.region());
+        configSetService.requireSendingNotPaused(request.configurationSetName(), request.region());
         accountService.requireAccountSendingEnabled(request.region());
         EmailContent.InlineTemplate template = switch (request.defaultContent()) {
             case EmailContent.Template stored -> templateService.inline(stored, request.region());
@@ -1871,6 +1869,17 @@ public class SesService {
             }
         }
         return results;
+    }
+
+    // When no entry names a recipient, SES answers every entry the same, whatever its lists hold
+    // (probe-confirmed for null elements, empty lists and an empty Destination). No sender is
+    // checked then, so a paused account is still refused (unprobed).
+    private List<BulkEmailEntryResult> emptyDestinationResults(SendBulkEmailRequest request) {
+        accountService.requireAccountSendingEnabled(request.region());
+        return request.entries().stream()
+                .map(entry -> BulkEmailEntryResult.failure(BulkEmailEntryResult.Status.INVALID_PARAMETER,
+                        "Destination cannot be empty"))
+                .toList();
     }
 
     private static boolean anyBulkRecipient(List<BulkEmailEntry> entries) {

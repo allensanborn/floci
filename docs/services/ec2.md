@@ -1449,6 +1449,12 @@ Validation matches AWS behavior:
 | DescribeFlowLogs | Lists stored flow logs, optionally filtered by id. |
 | DeleteFlowLogs | Deletes the named flow logs. `DryRun=true` is answered with `DryRunOperation` and deletes nothing. |
 
+For `AWS::EC2::FlowLog`, set `LogGroupName` to the log group name or a `Ref` to
+an `AWS::Logs::LogGroup`. You can also set `LogDestination` to the group's ARN.
+Floci infers `cloud-watch-logs` for either form. Updating only tags keeps the
+same flow log ID. Changing or removing the group requires replacement, which
+Floci currently reports as a `ValidationError`.
+
 ### Spot Instances
 
 | Action | Description |
@@ -1847,6 +1853,11 @@ are replayed after cluster recreation or process restart. Both the image ID and 
 aliases use the capability. Keep the configured catalog available across restarts.
 Omitting the field, setting it to `false`, or using an unknown image ID preserves
 simulated Node registration. No bundled image opts in automatically.
+
+Each launch reads an image entry's `dockerImage` tag again and starts the instance
+from the image it names locally then, pulling it only when it is missing. A worker
+image rebuilt and tagged under the same name is what the next instance runs; one
+already running keeps the image it started from.
 
 This setting does not install, start or authenticate kubelet, or set up worker
 networking. The image and its bootstrap configuration must do that. If kubelet
