@@ -95,6 +95,32 @@ class CloudFormationRdsClusterSnapshotIntegrationTest {
         }
     }
 
+    @Test
+    void updateStackThatChangesTheSnapshotIdentifierReplacesTheSnapshot() {
+        String suffix = Long.toString(System.nanoTime(), 36);
+        String stackName = "cfn-rds-snap-repl-" + suffix;
+        String clusterId = "cfn-snap-repl-cluster-" + suffix;
+        String oldId = "cfn-snap-old-" + suffix;
+        String newId = "cfn-snap-new-" + suffix;
+        try {
+            deploy("CreateStack", stackName, tagsTemplate(clusterId, oldId, "a", "1"), CFN_AUTH, "CREATE_COMPLETE");
+            String oldArn = physicalId(stackName, "Snap", CFN_AUTH);
+
+            deploy("UpdateStack", stackName, tagsTemplate(clusterId, newId, "a", "1"), CFN_AUTH, "UPDATE_COMPLETE");
+
+            String newArn = physicalId(stackName, "Snap", CFN_AUTH);
+            assertTrue(newArn.endsWith(":" + newId), newArn);
+            rds("DescribeDBClusterSnapshots").formParam("DBClusterSnapshotIdentifier", newId)
+                    .when().post("/").then().statusCode(200);
+            await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(50)).untilAsserted(() ->
+                    rds("DescribeDBClusterSnapshots").formParam("DBClusterSnapshotIdentifier", oldId)
+                            .when().post("/").then().statusCode(404));
+            assertFalse(oldArn.equals(newArn));
+        } finally {
+            cfn("DeleteStack", stackName).header("Authorization", CFN_AUTH).when().post("/");
+        }
+    }
+
     private static String tagsTemplate(String clusterId, String snapshotId, String key, String value) {
         return """
                 {"Resources": {

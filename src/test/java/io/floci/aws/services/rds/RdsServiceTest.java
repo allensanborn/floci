@@ -8770,23 +8770,35 @@ class RdsServiceTest {
         assertEquals(payload, rdsService.snapshotExportSource(copy.getDbClusterSnapshotArn(), "us-east-1").sqlDump());
     }
 
-    /** A cluster registered with no container, as when there is no Docker daemon; real-container mode is back on. */
+    /** A cluster registered with no container, as in mock mode; mock mode stays on until the test turns it off. */
     private void createClusterWithoutContainer(String id, String engine) {
         when(config.services().rds().mock()).thenReturn(true);
         assertNull(rdsService.createDbCluster(id, engine, null, "admin", "password", "dbname", false, null)
                 .getContainerId());
-        when(config.services().rds().mock()).thenReturn(false);
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"aurora-mysql", "aurora-postgresql"})
-    void clusterSnapshotOfAClusterWithoutAContainerHoldsNoDataForAnyEngine(String engine) {
+    void clusterSnapshotInMockModeHoldsNoDataForAnyEngine(String engine) {
         createClusterWithoutContainer("bare-cluster", engine);
 
         DbClusterSnapshot snapshot = rdsService.createDbClusterSnapshot("bare-snap", "bare-cluster", Map.of());
 
         assertEquals("available", snapshot.getStatus());
         verify(containerManager, never()).createPostgresSnapshot(any(), any());
+    }
+
+    @Test
+    void clusterSnapshotOfAClusterWhoseContainerIsDownIsRefusedNotTakenEmpty() {
+        createClusterWithoutContainer("down-cluster", "aurora-postgresql");
+        when(config.services().rds().mock()).thenReturn(false);
+        when(containerManager.createPostgresSnapshot(any(), any())).thenThrow(new IllegalStateException("no container"));
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> rdsService.createDbClusterSnapshot("down-snap", "down-cluster", Map.of()));
+
+        assertEquals("InvalidDBClusterStateFault", refused.getErrorCode());
+        assertTrue(rdsService.describeDbClusterSnapshots(null, null, null).isEmpty());
     }
 
     @Test
@@ -8818,6 +8830,7 @@ class RdsServiceTest {
     void restoreFromAnEmptyClusterSnapshotSkipsTheContainerRestore() {
         createClusterWithoutContainer("bare-cluster", "aurora-mysql");
         rdsService.createDbClusterSnapshot("bare-snap", "bare-cluster", Map.of());
+        when(config.services().rds().mock()).thenReturn(false);
 
         rdsService.restoreDbClusterFromSnapshot("restored", "bare-snap", "aurora-mysql", null, null, null, null,
                 null, null, null, null, false, null, null);

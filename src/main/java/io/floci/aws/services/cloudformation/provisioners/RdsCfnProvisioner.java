@@ -44,8 +44,8 @@ import java.util.function.Function;
  *
  * <p>Every type here deletes by physical id alone, so the id-only
  * {@link #delete(String, String, String)} serves all eight. {@code DBCluster} and {@code DBInstance}
- * are the types that replace through {@link ReplacementCleanup}; see {@code provisionDbCluster} and
- * {@code provisionDbInstance}.
+ * are the types that replace through {@link ReplacementCleanup}, as is {@code ClusterSnapshot}; see
+ * {@code provisionDbCluster}, {@code provisionDbInstance} and {@code provisionClusterSnapshot}.
  *
  * <p>Unlike most extractions this one does not take {@code RdsService} out of the monolith.
  * {@code AWS::SecretsManager::SecretTargetAttachment} is still served there and reads an
@@ -157,7 +157,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                     provisionDbClusterParameterGroup(r, props, engine, ctx, region);
             case "AWS::RDS::DBInstance" -> provisionDbInstance(r, props, engine, ctx, region);
             case "AWS::RDS::DBCluster" -> provisionDbCluster(r, props, engine, ctx, region);
-            case "AWS::RDS::ClusterSnapshot" -> provisionClusterSnapshot(r, props, engine, region);
+            case "AWS::RDS::ClusterSnapshot" -> provisionClusterSnapshot(r, props, engine, ctx, region);
             case "AWS::RDS::DBProxy" -> provisionDbProxy(r, props, engine, region);
             case "AWS::RDS::DBProxyTargetGroup" -> provisionDbProxyTargetGroup(r, props, engine, region);
             default -> throw new IllegalStateException(
@@ -188,7 +188,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         }
     }
 
-    // ── replacement lifecycle: only AWS::RDS::DBCluster and AWS::RDS::DBInstance record one, so the
+    // ── replacement lifecycle: only DBCluster, DBInstance and ClusterSnapshot record one, so the
     // other types answer "no cleanup owed" through ReplacementCleanup's own empty-record handling ──
 
     @Override
@@ -329,11 +329,14 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
     }
 
     private void provisionClusterSnapshot(StackResource r, JsonNode props, CloudFormationTemplateEngine engine,
-                                          String region) {
+                                          ProvisionContext ctx, String region) {
         // The identifiers are createOnly, so a re-run of an unchanged resource keeps its snapshot;
-        // Tags are writable and are brought to the template in place.
+        // Tags are writable and are brought to the template in place. A changed identifier replaces:
+        // the new snapshot is taken from the new source and the old one goes once the update commits.
+        Map<String, String> attributesBefore = Map.copyOf(r.getAttributes());
+        boolean replaces = ctx.changes("AWS::RDS::ClusterSnapshot", props).requiresReplacement();
         Map<String, String> desired = parseCfnTags(props != null ? props.get("Tags") : null, engine);
-        if (r.getPhysicalId() != null) {
+        if (r.getPhysicalId() != null && !replaces) {
             Map<String, String> current = rdsService.listTagsForResource(r.getPhysicalId(), region);
             List<String> stale = ProvisionContext.staleTagKeys(current, desired);
             if (!stale.isEmpty()) {
@@ -343,13 +346,16 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                 rdsService.addTagsToResource(r.getPhysicalId(), desired, region);
             }
         } else {
+            String snapshotId = resolveOptional(props, "DBClusterSnapshotIdentifier", engine);
+            if (replaces && r.getPhysicalId().endsWith(":" + snapshotId)) {
+                throw CfnExceptions.customNamedReplacement(snapshotId);
+            }
             DbClusterSnapshot snapshot = rdsService.createDbClusterSnapshot(
-                    resolveOptional(props, "DBClusterSnapshotIdentifier", engine),
-                    resolveOptional(props, "DBClusterIdentifier", engine),
-                    desired, region);
+                    snapshotId, resolveOptional(props, "DBClusterIdentifier", engine), desired, region);
             r.setPhysicalId(snapshot.getDbClusterSnapshotArn());          // Ref -> the snapshot ARN
             r.getAttributes().put("DBClusterSnapshotArn", snapshot.getDbClusterSnapshotArn());
         }
+        ReplacementCleanup.record(r, ctx, attributesBefore, replaces);
     }
 
     private void provisionDbParameterGroup(StackResource r, JsonNode props, CloudFormationTemplateEngine engine,
