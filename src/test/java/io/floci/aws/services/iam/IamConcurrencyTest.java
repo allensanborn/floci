@@ -214,7 +214,7 @@ class IamConcurrencyTest {
         try {
             for (int trial = 0; trial < trials; trial++) {
                 IamService iam = newIamService();
-                IamPolicy p = iam.createPolicy("pol", "/", null, EMPTY_POLICY_DOCUMENT, null);
+                IamPolicy p = iam.createPolicy("pol", "/", null, IDENTITY_POLICY, null);
                 String arn = p.getArn();
 
                 CountDownLatch start = new CountDownLatch(1);
