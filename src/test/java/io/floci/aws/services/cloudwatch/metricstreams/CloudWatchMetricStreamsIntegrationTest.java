@@ -131,9 +131,28 @@ class CloudWatchMetricStreamsIntegrationTest {
 
     @Test
     void startAndStopRefuseAnAbsentNamesList() {
+        String message = "1 validation error detected: Value null at 'names' failed to satisfy constraint: "
+                + "Member must not be null";
         query("StopMetricStreams").when().post("/").then().statusCode(400)
-                .body("ErrorResponse.Error.Code", equalTo("MissingParameter"));
-        json("StartMetricStreams", "{}").when().post("/").then().statusCode(400);
+                .body("ErrorResponse.Error.Code", equalTo("ValidationError"))
+                .body("ErrorResponse.Error.Message", equalTo(message));
+        json("StartMetricStreams", "{}").when().post("/").then().statusCode(400)
+                .body("__type", equalTo("ValidationException"))
+                .body("message", equalTo(message));
+    }
+
+    @Test
+    void startAndStopRefuseANameOutsideOneTo255Characters() {
+        String name = "x".repeat(300);
+        String message = "1 validation error detected: Value '[" + name + "]' at 'names' failed to satisfy "
+                + "constraint: Member must satisfy constraint: [Member must have length less than or equal to 255, "
+                + "Member must have length greater than or equal to 1]";
+        query("StartMetricStreams").formParam("Names.member.1", name).when().post("/").then().statusCode(400)
+                .body("ErrorResponse.Error.Code", equalTo("ValidationError"))
+                .body("ErrorResponse.Error.Message", equalTo(message));
+        json("StopMetricStreams", "{\"Names\": [\"" + name + "\"]}").when().post("/").then().statusCode(400)
+                .body("__type", equalTo("ValidationException"))
+                .body("message", equalTo(message));
     }
 
     private static void assertState(String name, String state) {

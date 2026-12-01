@@ -849,13 +849,24 @@ public class CloudWatchMetricsJsonHandler {
     }
 
     private Response handleStartMetricStreams(JsonNode request, String region) {
-        metricStreamsService.startMetricStreams(parseNamesJson(request.path("Names")), region);
+        metricStreamsAsException(() -> metricStreamsService.startMetricStreams(parseNamesJson(request.path("Names")), region));
         return Response.ok(objectMapper.createObjectNode()).build();
     }
 
     private Response handleStopMetricStreams(JsonNode request, String region) {
-        metricStreamsService.stopMetricStreams(parseNamesJson(request.path("Names")), region);
+        metricStreamsAsException(() -> metricStreamsService.stopMetricStreams(parseNamesJson(request.path("Names")), region));
         return Response.ok(objectMapper.createObjectNode()).build();
+    }
+
+    /** The service speaks the Query protocol's ValidationError; JSON clients get ValidationException. */
+    private static void metricStreamsAsException(Runnable call) {
+        try {
+            call.run();
+        } catch (AwsException e) {
+            throw "ValidationError".equals(e.getErrorCode())
+                    ? new AwsException("ValidationException", e.getMessage(), e.getHttpStatus())
+                    : e;
+        }
     }
 
     /** Null when Names is absent, so the service can refuse it while accepting an empty list. */

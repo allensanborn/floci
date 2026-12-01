@@ -6,6 +6,7 @@ import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.cloudwatch.dashboards.CloudWatchDashboardsService;
@@ -145,11 +146,18 @@ public class CloudWatchMetricStreamsService {
 
     /**
      * Names that match no stream are skipped and an empty list is a no-op, as on AWS; the
-     * existing names in the same batch still change state. An absent list (null) is refused.
+     * existing names in the same batch still change state. An absent list (null) or a name outside
+     * 1 to 255 characters is refused with the Query protocol's ValidationError; the JSON handler
+     * answers the same message as ValidationException.
      */
     private void setState(List<String> names, String state, String region) {
         if (names == null) {
-            throw new AwsException("MissingParameter", "The parameter Names is required.", 400);
+            throw SmithyValidationErrors.validationError(SmithyValidationErrors.notNull("names"));
+        }
+        if (names.stream().anyMatch(n -> n.isEmpty() || n.codePointCount(0, n.length()) > 255)) {
+            throw SmithyValidationErrors.validationError("Value '" + names + "' at 'names' failed to satisfy "
+                    + "constraint: Member must satisfy constraint: ["
+                    + String.join(", ", SmithyValidationErrors.constraintSet(1, 255, null, null)) + "]");
         }
         long now = Instant.now().getEpochSecond();
         for (String name : names) {
