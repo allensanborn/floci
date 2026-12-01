@@ -1,5 +1,6 @@
 package io.floci.aws.core.common;
 
+import io.floci.aws.testing.ParallelLocks;
 import io.vertx.core.Future;
 import io.vertx.core.MultiMap;
 import io.vertx.core.Vertx;
@@ -15,6 +16,8 @@ import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.util.List;
 import java.util.Map;
@@ -35,6 +38,7 @@ import static org.mockito.Mockito.when;
  * Spark Connect calls through {@link SparkConnectProxy}, over HTTP/2 from the first byte as gRPC's are: a server of
  * gRPC's shape stands in for a session's Spark Connect server, and a service's routes for its tokens.
  */
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class SparkConnectProxyTest {
 
     private static final String PATH = "/spark.connect.SparkConnectService/ExecutePlan";
@@ -90,6 +94,7 @@ class SparkConnectProxyTest {
         assertEquals("0", answer.trailers.get("grpc-status"));
         // The token is Floci's to check, so the server never sees it.
         assertNull(serverSaw.get().get(SparkConnectProxy.TOKEN_METADATA));
+        assertNull(serverSaw.get().get("authorization"));
         assertEquals("trailers", serverSaw.get().get("te"));
         assertNull(serverSaw.get().get("transfer-encoding"));
         awaitCount(callsEnded, 1);
@@ -170,6 +175,8 @@ class SparkConnectProxyTest {
                 .putHeader("te", "trailers");
         if (token != null) {
             options.putHeader(SparkConnectProxy.TOKEN_METADATA, token);
+            // As AWS's EMR connection string adds the session's id.
+            options.putHeader("authorization", "is-SESSION");
         }
         // As a gRPC client sends a call: its message streamed, with no Content-Length.
         return await(client.request(options)

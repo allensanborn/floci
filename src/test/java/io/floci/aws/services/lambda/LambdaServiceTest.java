@@ -8,6 +8,10 @@ import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.ecr.EcrService;
+import io.floci.aws.services.ecr.EcrService.DescribeImagesResult;
+import io.floci.aws.services.ecr.model.ImageIdentifier;
+import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.lambda.model.EventSourceMapping;
 import io.floci.aws.services.lambda.model.LambdaAlias;
 import io.floci.aws.services.lambda.model.LambdaFileSystemConfig;
@@ -20,9 +24,12 @@ import io.floci.aws.services.s3.model.S3Object;
 import io.floci.aws.services.s3.model.S3ObjectUpdatedEvent;
 import io.floci.aws.testing.InMemoryStorageFactory;
 import io.floci.aws.testing.LambdaCodeFixtures;
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -62,6 +69,7 @@ import static io.floci.aws.testing.ThreadStates.awaitBlockedOrDone;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class LambdaServiceTest {
 
     private static final String REGION = "us-east-1";
@@ -671,6 +679,105 @@ class LambdaServiceTest {
         assertEquals("ResourceNotFoundException", ex.getErrorCode());
     }
 
+    private static final String ECR_HOST = "000000000000.dkr.ecr.us-east-1.amazonaws.com/";
+
+    /** A Floci ECR holding repository "app" with only tag "v1"; every other image is not found. */
+    private void ecrHoldingAppV1() {
+        EcrService ecr = mock(EcrService.class);
+        when(ecr.describeImages(anyString(), anyList(), anyString(), anyString())).thenAnswer(inv -> {
+            ImageIdentifier id = ((List<ImageIdentifier>) inv.getArgument(1)).getFirst();
+            if (!"app".equals(inv.getArgument(0))) {
+                throw new AwsException("RepositoryNotFoundException", "no such repository", 400);
+            }
+            if (!"v1".equals(id.getImageTag())) {
+                throw new AwsException("ImageNotFoundException", "no such image", 400);
+            }
+            return new DescribeImagesResult(List.of(), List.of());
+        });
+        service.ecrService = ecr;
+    }
+
+    private Map<String, Object> imageRequest(String name, String imageUri) {
+        return new HashMap<>(Map.of("FunctionName", name, "Role", "arn:aws:iam::000000000000:role/test-role",
+                "PackageType", "Image", "Code", Map.of("ImageUri", imageUri)));
+    }
+
+    @Test
+    void createImageFunctionRefusesAnImageFloociEcrHoldsNothingFor() {
+        ecrHoldingAppV1();
+        for (String uri : List.of(ECR_HOST + "app:absent", ECR_HOST + "app@sha256:" + "0".repeat(64),
+                ECR_HOST + "norepo:v1")) {
+            AwsException ex = assertThrows(AwsException.class,
+                    () -> service.createFunction(REGION, imageRequest("img-missing", uri)));
+            assertEquals("InvalidParameterValueException", ex.getErrorCode());
+            assertEquals(400, ex.getHttpStatus());
+            assertEquals("Source image " + uri + " does not exist. Provide a valid source image.", ex.getMessage());
+        }
+        assertTrue(service.listFunctions(REGION).isEmpty());
+    }
+
+    @Test
+    void createImageFunctionRefusesAnImageOfAnotherRegionsRegistry() {
+        ecrHoldingAppV1();
+        String uri = ECR_HOST.replace("us-east-1", "us-west-2") + "app:v1";
+        AwsException ex = assertThrows(AwsException.class,
+                () -> service.createFunction(REGION, imageRequest("img-xregion", uri)));
+        assertEquals("InvalidParameterValueException", ex.getErrorCode());
+        assertEquals("Source image " + uri + " is not valid. Provide a valid source image.", ex.getMessage());
+        assertTrue(service.listFunctions(REGION).isEmpty());
+    }
+
+    @Test
+    void createImageFunctionAcceptsAPushedImageAndOneItCannotCheck() {
+        ecrHoldingAppV1();
+        service.createFunction(REGION, imageRequest("img-pushed", ECR_HOST + "app:v1"));
+        assertEquals(ECR_HOST + "app:v1", service.getFunction(REGION, "img-pushed").getImageUri());
+
+        // No Docker behind Floci's ECR: the registry cannot say, so nothing is refused.
+        doThrow(new AwsException("ServerException", "no Docker", 500))
+                .when(service.ecrService).describeImages(anyString(), anyList(), anyString(), anyString());
+        service.createFunction(REGION, imageRequest("img-unchecked", ECR_HOST + "app:v9"));
+        assertNotNull(service.getFunction(REGION, "img-unchecked"));
+    }
+
+    @Test
+    void createImageFunctionAcceptsAnImageBuiltOnTheDockerDaemonUnderItsEcrUri() {
+        ecrHoldingAppV1();
+        service.ecrRegistryManager = mock(EcrRegistryManager.class);
+        when(service.ecrRegistryManager.isLocallyBuilt(ECR_HOST + "built:dev")).thenReturn(true);
+        service.createFunction(REGION, imageRequest("img-built", ECR_HOST + "built:dev"));
+        assertEquals(ECR_HOST + "built:dev", service.getFunction(REGION, "img-built").getImageUri());
+    }
+
+    @Test
+    void updateFunctionCodeAnswersAStaleRevisionBeforeAMissingImage() {
+        ecrHoldingAppV1();
+        service.createFunction(REGION, imageRequest("img-order", ECR_HOST + "app:v1"));
+
+        AwsException ex = assertThrows(AwsException.class, () -> service.updateFunctionCode(REGION, "img-order",
+                Map.of("ImageUri", ECR_HOST + "app:absent", "RevisionId", "stale")));
+
+        assertEquals("PreconditionFailedException", ex.getErrorCode());
+        assertEquals(412, ex.getHttpStatus());
+    }
+
+    @Test
+    void updateFunctionCodeRefusesAMissingTagAndKeepsTheDeployedImage() {
+        ecrHoldingAppV1();
+        service.createFunction(REGION, imageRequest("img-update", ECR_HOST + "app:v1"));
+        String revisionId = service.getFunction(REGION, "img-update").getRevisionId();
+        String missing = ECR_HOST + "app:absent";
+
+        AwsException ex = assertThrows(AwsException.class,
+                () -> service.updateFunctionCode(REGION, "img-update", Map.of("ImageUri", missing)));
+
+        assertEquals("InvalidParameterValueException", ex.getErrorCode());
+        assertEquals("Source image " + missing + " does not exist. Provide a valid source image.", ex.getMessage());
+        LambdaFunction kept = service.getFunction(REGION, "img-update");
+        assertEquals(ECR_HOST + "app:v1", kept.getImageUri());
+        assertEquals(revisionId, kept.getRevisionId());
+    }
+
     @Test
     void createImageFunctionSucceedsWithoutHandler() {
         Map<String, Object> req = new HashMap<>(Map.of(
@@ -1174,14 +1281,26 @@ class LambdaServiceTest {
     @Test
     void createFunctionRejectsOversizedDirectZipUploadWithAwsError() {
         Map<String, Object> request = baseRequest("oversized-zip");
-        byte[] oversized = new byte[(int) ZipExtractor.DIRECT_UPLOAD_MAX_COMPRESSED_BYTES + 1];
-        request.put("Code", Map.of("ZipFile", Base64.getEncoder().encodeToString(oversized)));
+        // Zero bytes, one more than the limit allows, as Base64: refused from its length, before it is decoded.
+        long chunks = ZipExtractor.DIRECT_UPLOAD_MAX_COMPRESSED_BYTES / 3 + 1;
+        request.put("Code", Map.of("ZipFile", "A".repeat((int) (chunks * 4))));
 
         AwsException error = assertThrows(AwsException.class,
                 () -> service.createFunction(REGION, request));
 
         assertEquals("RequestEntityTooLargeException", error.getErrorCode());
         assertEquals(413, error.getHttpStatus());
+    }
+
+    @Test
+    void anUploadsDecodedLengthIsReadFromItsBase64LengthPaddedOrNot() {
+        assertEquals(0, LambdaService.decodedLength(""));
+        assertEquals(3, LambdaService.decodedLength("AAAA"));
+        assertEquals(4, LambdaService.decodedLength("AAAAAA=="));
+        assertEquals(4, LambdaService.decodedLength("AAAAAA"));
+        assertEquals(5, LambdaService.decodedLength("AAAAAAA="));
+        byte[] limit = new byte[1024];
+        assertEquals(limit.length, LambdaService.decodedLength(Base64.getEncoder().encodeToString(limit)));
     }
 
     @Test
@@ -2480,7 +2599,7 @@ class LambdaServiceTest {
 
     @Test
     void anS3PackageOverTheCompressedLimitGetsTheExtractionError() {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         LambdaService s3Backed = s3BackedService(s3, mock(WarmPool.class), new ZipExtractor());
         long size = 250L * 1024 * 1024 + 1;
         when(s3.openObject("code-bucket", "function.zip", null)).thenReturn(new S3Service.ObjectRead(
@@ -2527,6 +2646,13 @@ class LambdaServiceTest {
         assertEquals(List.of("customer-code"), s3.listBuckets().stream().map(b -> b.getName()).toList());
     }
 
+    /** An S3 mock where one account owns every bucket, so a function and the upload name the same bucket. */
+    private static S3Service singleAccountS3() {
+        S3Service s3 = mock(S3Service.class);
+        when(s3.getBucketOwnerAccountId(anyString())).thenReturn("000000000000");
+        return s3;
+    }
+
     private static LambdaService s3BackedService(S3Service s3, WarmPool warmPool, ZipExtractor extractor) {
         return s3BackedService(s3, warmPool, extractor, null);
     }
@@ -2554,7 +2680,7 @@ class LambdaServiceTest {
 
     @Test
     void reactiveSyncHoldsThePublicationLockThroughExtraction() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         ZipExtractor extractor = spy(new ZipExtractor());
         LambdaService syncingService = s3BackedService(s3, warmPool, extractor);
@@ -2601,7 +2727,7 @@ class LambdaServiceTest {
 
     @Test
     void reactiveSyncDisabled_leavesTheFunctionOnItsDeployedCode() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         LambdaService syncingService = s3BackedService(s3, warmPool, new ZipExtractor(),
                 reactiveS3SyncConfig(false, false));
@@ -2620,7 +2746,7 @@ class LambdaServiceTest {
 
     @Test
     void asyncReactiveSync_returnsBeforeTheRedeployAndReportsInProgressUntilItFinishes() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         ZipExtractor extractor = spy(new ZipExtractor());
         LambdaService syncingService = s3BackedService(s3, warmPool, extractor, reactiveS3SyncConfig(true, true));
@@ -2652,7 +2778,7 @@ class LambdaServiceTest {
 
     @Test
     void asyncReactiveSync_coalescesUploadsThatArriveWhileOneIsRunning() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         ZipExtractor extractor = spy(new ZipExtractor());
         LambdaService syncingService = s3BackedService(s3, warmPool, extractor, reactiveS3SyncConfig(true, true));
@@ -2690,7 +2816,7 @@ class LambdaServiceTest {
 
     @Test
     void asyncReactiveSync_deploysAnUploadToANewSourceWhileTheOldOneIsStillQueued() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         LambdaService syncingService = s3BackedService(s3, warmPool, new ZipExtractor(),
                 reactiveS3SyncConfig(true, true));
@@ -2720,7 +2846,7 @@ class LambdaServiceTest {
 
     @Test
     void failedReactiveSync_reportsFailedUntilTheNextCodeUpdate() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         LambdaService syncingService = s3BackedService(s3, warmPool, new ZipExtractor(),
                 reactiveS3SyncConfig(true, false));
@@ -2739,7 +2865,7 @@ class LambdaServiceTest {
 
     @Test
     void failedReactiveSync_isClearedByAConfigurationUpdate() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         LambdaService syncingService = s3BackedService(s3, mock(WarmPool.class), new ZipExtractor(),
                 reactiveS3SyncConfig(true, false));
         LambdaFunction latest = functionWhoseLastSyncFailed(syncingService, s3);

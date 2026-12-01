@@ -1,8 +1,10 @@
 package io.floci.aws.services.elasticache.proxy;
 
+import io.floci.aws.testing.ParallelLocks;
 import org.jboss.logging.Logger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -21,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ResourceLock(ParallelLocks.PORTS)
 class AbstractRedisAuthProxyReauthenticationTest {
 
     private static final long HOUR = TimeUnit.HOURS.toNanos(1);
@@ -314,6 +317,8 @@ class AbstractRedisAuthProxyReauthenticationTest {
         Socket backend = backendServer.accept();
         backend.setSoTimeout(2_000);
         assertEquals("+OK", line(client));
+        // The AUTH reply is sent before the connection records its sign-in time.
+        assertOpen(client, backend);
         return backend;
     }
 
