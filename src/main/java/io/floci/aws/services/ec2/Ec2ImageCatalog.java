@@ -32,26 +32,35 @@ public class Ec2ImageCatalog {
     private static final String EKS_AL2_MAX_K8S_VERSION = "1.32";
 
     private final Path catalogPath;
+    private final Path overlayPath;
     private volatile Loaded loaded;
 
     @Inject
     public Ec2ImageCatalog(EmulatorConfig config) {
         this.catalogPath = config.services().ec2().imageCatalogPath().filter(path -> !path.isBlank()).map(Path::of).orElse(null);
+        this.overlayPath = config.services().ec2().imageCatalogOverlayPath().filter(path -> !path.isBlank()).map(Path::of).orElse(null);
     }
 
     public Ec2ImageCatalog() {
         this.catalogPath = null;
+        this.overlayPath = null;
         // The catalog is parsed lazily on first access rather than at bean
         // construction. Mock mode never reads it, so eager loading would fail
         // EC2 bean creation needlessly when the resource is unavailable.
     }
 
     Ec2ImageCatalog(Path catalogPath) {
+        this(catalogPath, null);
+    }
+
+    Ec2ImageCatalog(Path catalogPath, Path overlayPath) {
         this.catalogPath = catalogPath;
+        this.overlayPath = overlayPath;
     }
 
     Ec2ImageCatalog(Catalog catalog) {
         this.catalogPath = null;
+        this.overlayPath = null;
         this.loaded = new Loaded(catalog);
     }
 
@@ -92,8 +101,9 @@ public class Ec2ImageCatalog {
             synchronized (this) {
                 result = loaded;
                 if (result == null) {
-                    result = new Loaded(catalogPath == null
-                            ? readResource(CATALOG_RESOURCE_NAME, Catalog.class) : readFile(catalogPath));
+                    Catalog base = catalogPath == null
+                            ? readResource(CATALOG_RESOURCE_NAME, Catalog.class) : readFile(catalogPath);
+                    result = new Loaded(overlayPath == null ? base : merge(base, readFile(overlayPath)));
                     loaded = result;
                 }
             }
@@ -116,6 +126,22 @@ public class Ec2ImageCatalog {
             this.imagesByIdOrAlias = indexImages(this.images);
             this.imagesByPublicParameterName = indexPublicParameterNames(this.images);
         }
+    }
+
+    /** Overlay entries replace base entries with the same imageId in place; new ids are appended. */
+    private static Catalog merge(Catalog base, Catalog overlay) {
+        Catalog merged = new Catalog();
+        merged.defaultDockerImage = overlay.defaultDockerImage == null || overlay.defaultDockerImage.isBlank()
+                ? base.defaultDockerImage : overlay.defaultDockerImage;
+        Map<String, CatalogImage> byId = new LinkedHashMap<>();
+        for (CatalogImage image : base.images == null ? List.<CatalogImage>of() : base.images) {
+            byId.put(require(image.imageId, "imageId"), image);
+        }
+        for (CatalogImage image : overlay.images == null ? List.<CatalogImage>of() : overlay.images) {
+            byId.put(require(image.imageId, "imageId"), image);
+        }
+        merged.images = new ArrayList<>(byId.values());
+        return merged;
     }
 
     private static Catalog readFile(Path path) {

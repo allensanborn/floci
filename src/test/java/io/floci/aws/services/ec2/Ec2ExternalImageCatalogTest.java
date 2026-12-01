@@ -70,4 +70,68 @@ class Ec2ExternalImageCatalogTest {
         Files.writeString(invalid, "images: [not-valid");
         assertThrows(IllegalStateException.class, () -> new Ec2ImageCatalog(invalid).images());
     }
+
+    private Path overlay(String yaml) throws Exception {
+        Path file = directory.resolve("overlay.yaml");
+        Files.writeString(file, yaml);
+        return file;
+    }
+
+    @Test
+    void overlayAddsImageAlongsideBundledOnes() throws Exception {
+        Ec2ImageCatalog bundled = new Ec2ImageCatalog();
+        Ec2ImageCatalog merged = new Ec2ImageCatalog(null, overlay("""
+                images:
+                  - imageId: ami-overlay
+                    aliases: [ami-overlay-alias]
+                    dockerImage: example/overlay:1
+                    name: overlay
+                    description: overlay
+                    architecture: x86_64
+                    creationDate: '2026-01-01T00:00:00.000Z'
+                """));
+        assertEquals(bundled.images().size() + 1, merged.images().size());
+        assertEquals("example/overlay:1", merged.findByIdOrAlias("ami-overlay-alias").orElseThrow().dockerImage);
+        assertTrue(merged.findByIdOrAlias("ami-ubuntu2204").isPresent());
+        assertEquals(bundled.defaultDockerImage(), merged.defaultDockerImage());
+    }
+
+    @Test
+    void overlayEntryWithSameImageIdReplacesBundledEntryAndCanOverrideDefault() throws Exception {
+        Ec2ImageCatalog bundled = new Ec2ImageCatalog();
+        Ec2ImageCatalog merged = new Ec2ImageCatalog(null, overlay("""
+                defaultDockerImage: example/base:2
+                images:
+                  - imageId: ami-ubuntu2204
+                    dockerImage: example/ubuntu-with-packages:1
+                    name: custom-ubuntu
+                    description: custom
+                    architecture: x86_64
+                    creationDate: '2026-01-01T00:00:00.000Z'
+                """));
+        assertEquals(bundled.images().size(), merged.images().size());
+        assertEquals("example/ubuntu-with-packages:1", merged.findByIdOrAlias("ami-ubuntu2204").orElseThrow().dockerImage);
+        assertEquals("custom-ubuntu", merged.findByIdOrAlias("ami-ubuntu2204").orElseThrow().name);
+        assertEquals("example/base:2", merged.defaultDockerImage());
+    }
+
+    @Test
+    void overlayAliasCollidingWithAnotherImageFailsAndBadOverlayFileFails() throws Exception {
+        Ec2ImageCatalog colliding = new Ec2ImageCatalog(null, overlay("""
+                images:
+                  - imageId: ami-overlay
+                    aliases: [ami-ubuntu2204]
+                    dockerImage: example/overlay:1
+                    name: overlay
+                    description: overlay
+                    architecture: x86_64
+                    creationDate: '2026-01-01T00:00:00.000Z'
+                """));
+        assertThrows(IllegalStateException.class, colliding::images);
+        assertThrows(IllegalStateException.class,
+                () -> new Ec2ImageCatalog(null, directory.resolve("missing.yaml")).images());
+        Path invalid = directory.resolve("bad.yaml");
+        Files.writeString(invalid, "images: [not-valid");
+        assertThrows(IllegalStateException.class, () -> new Ec2ImageCatalog(null, invalid).images());
+    }
 }
