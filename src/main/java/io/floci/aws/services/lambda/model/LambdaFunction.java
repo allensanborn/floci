@@ -51,6 +51,7 @@ public class LambdaFunction {
     private String version = "$LATEST";
     private LambdaUrlConfig urlConfig;
     private Integer reservedConcurrentExecutions;
+    private String recursiveLoop;
     private List<String> architectures;
     private int ephemeralStorageSize = 512;
     private String tracingMode = "PassThrough";
@@ -175,6 +176,8 @@ public class LambdaFunction {
     public void setUrlConfig(LambdaUrlConfig urlConfig) { this.urlConfig = urlConfig; }
 
     public Integer getReservedConcurrentExecutions() { return reservedConcurrentExecutions; }
+    public String getRecursiveLoop() { return recursiveLoop; }
+    public void setRecursiveLoop(String recursiveLoop) { this.recursiveLoop = recursiveLoop; }
     public void setReservedConcurrentExecutions(Integer reservedConcurrentExecutions) { this.reservedConcurrentExecutions = reservedConcurrentExecutions; }
 
     public List<String> getArchitectures() { return architectures; }

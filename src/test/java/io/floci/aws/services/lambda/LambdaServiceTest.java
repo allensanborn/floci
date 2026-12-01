@@ -24,9 +24,12 @@ import io.floci.aws.services.s3.model.S3Object;
 import io.floci.aws.services.s3.model.S3ObjectUpdatedEvent;
 import io.floci.aws.testing.InMemoryStorageFactory;
 import io.floci.aws.testing.LambdaCodeFixtures;
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -66,6 +69,7 @@ import static io.floci.aws.testing.ThreadStates.awaitBlockedOrDone;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class LambdaServiceTest {
 
     private static final String REGION = "us-east-1";
@@ -1277,14 +1281,26 @@ class LambdaServiceTest {
     @Test
     void createFunctionRejectsOversizedDirectZipUploadWithAwsError() {
         Map<String, Object> request = baseRequest("oversized-zip");
-        byte[] oversized = new byte[(int) ZipExtractor.DIRECT_UPLOAD_MAX_COMPRESSED_BYTES + 1];
-        request.put("Code", Map.of("ZipFile", Base64.getEncoder().encodeToString(oversized)));
+        // Zero bytes, one more than the limit allows, as Base64: refused from its length, before it is decoded.
+        long chunks = ZipExtractor.DIRECT_UPLOAD_MAX_COMPRESSED_BYTES / 3 + 1;
+        request.put("Code", Map.of("ZipFile", "A".repeat((int) (chunks * 4))));
 
         AwsException error = assertThrows(AwsException.class,
                 () -> service.createFunction(REGION, request));
 
         assertEquals("RequestEntityTooLargeException", error.getErrorCode());
         assertEquals(413, error.getHttpStatus());
+    }
+
+    @Test
+    void anUploadsDecodedLengthIsReadFromItsBase64LengthPaddedOrNot() {
+        assertEquals(0, LambdaService.decodedLength(""));
+        assertEquals(3, LambdaService.decodedLength("AAAA"));
+        assertEquals(4, LambdaService.decodedLength("AAAAAA=="));
+        assertEquals(4, LambdaService.decodedLength("AAAAAA"));
+        assertEquals(5, LambdaService.decodedLength("AAAAAAA="));
+        byte[] limit = new byte[1024];
+        assertEquals(limit.length, LambdaService.decodedLength(Base64.getEncoder().encodeToString(limit)));
     }
 
     @Test
@@ -2583,7 +2599,7 @@ class LambdaServiceTest {
 
     @Test
     void anS3PackageOverTheCompressedLimitGetsTheExtractionError() {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         LambdaService s3Backed = s3BackedService(s3, mock(WarmPool.class), new ZipExtractor());
         long size = 250L * 1024 * 1024 + 1;
         when(s3.openObject("code-bucket", "function.zip", null)).thenReturn(new S3Service.ObjectRead(
@@ -2630,6 +2646,13 @@ class LambdaServiceTest {
         assertEquals(List.of("customer-code"), s3.listBuckets().stream().map(b -> b.getName()).toList());
     }
 
+    /** An S3 mock where one account owns every bucket, so a function and the upload name the same bucket. */
+    private static S3Service singleAccountS3() {
+        S3Service s3 = mock(S3Service.class);
+        when(s3.getBucketOwnerAccountId(anyString())).thenReturn("000000000000");
+        return s3;
+    }
+
     private static LambdaService s3BackedService(S3Service s3, WarmPool warmPool, ZipExtractor extractor) {
         return s3BackedService(s3, warmPool, extractor, null);
     }
@@ -2657,7 +2680,7 @@ class LambdaServiceTest {
 
     @Test
     void reactiveSyncHoldsThePublicationLockThroughExtraction() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         ZipExtractor extractor = spy(new ZipExtractor());
         LambdaService syncingService = s3BackedService(s3, warmPool, extractor);
@@ -2704,7 +2727,7 @@ class LambdaServiceTest {
 
     @Test
     void reactiveSyncDisabled_leavesTheFunctionOnItsDeployedCode() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         LambdaService syncingService = s3BackedService(s3, warmPool, new ZipExtractor(),
                 reactiveS3SyncConfig(false, false));
@@ -2723,7 +2746,7 @@ class LambdaServiceTest {
 
     @Test
     void asyncReactiveSync_returnsBeforeTheRedeployAndReportsInProgressUntilItFinishes() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         ZipExtractor extractor = spy(new ZipExtractor());
         LambdaService syncingService = s3BackedService(s3, warmPool, extractor, reactiveS3SyncConfig(true, true));
@@ -2755,7 +2778,7 @@ class LambdaServiceTest {
 
     @Test
     void asyncReactiveSync_coalescesUploadsThatArriveWhileOneIsRunning() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         ZipExtractor extractor = spy(new ZipExtractor());
         LambdaService syncingService = s3BackedService(s3, warmPool, extractor, reactiveS3SyncConfig(true, true));
@@ -2793,7 +2816,7 @@ class LambdaServiceTest {
 
     @Test
     void asyncReactiveSync_deploysAnUploadToANewSourceWhileTheOldOneIsStillQueued() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         LambdaService syncingService = s3BackedService(s3, warmPool, new ZipExtractor(),
                 reactiveS3SyncConfig(true, true));
@@ -2823,7 +2846,7 @@ class LambdaServiceTest {
 
     @Test
     void failedReactiveSync_reportsFailedUntilTheNextCodeUpdate() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         WarmPool warmPool = mock(WarmPool.class);
         LambdaService syncingService = s3BackedService(s3, warmPool, new ZipExtractor(),
                 reactiveS3SyncConfig(true, false));
@@ -2842,7 +2865,7 @@ class LambdaServiceTest {
 
     @Test
     void failedReactiveSync_isClearedByAConfigurationUpdate() throws Exception {
-        S3Service s3 = mock(S3Service.class);
+        S3Service s3 = singleAccountS3();
         LambdaService syncingService = s3BackedService(s3, mock(WarmPool.class), new ZipExtractor(),
                 reactiveS3SyncConfig(true, false));
         LambdaFunction latest = functionWhoseLastSyncFailed(syncingService, s3);
