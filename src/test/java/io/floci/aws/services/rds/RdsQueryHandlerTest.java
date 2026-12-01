@@ -4122,6 +4122,14 @@ class RdsQueryHandlerTest {
     }
 
     @Test
+    void modifyDbInstanceRefusesUnmanagingWithABlankPassword() {
+        Response response = modifyInstanceManage(true, "");
+
+        assertEquals(400, response.getStatus());
+        assertTrue(((String) response.getEntity()).contains("<Code>InvalidParameterCombination</Code>"));
+    }
+
+    @Test
     void modifyDbInstanceAcceptsUnmanagingWithAPassword() {
         assertEquals(200, modifyInstanceManage(true, "Other123!").getStatus());
     }

@@ -6969,7 +6969,8 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
      */
     static void validatePasswordNeededToUnmanage(Boolean manageMasterUserPassword, String masterPassword,
                                                  boolean currentlyManaged) {
-        if (Boolean.FALSE.equals(manageMasterUserPassword) && currentlyManaged && masterPassword == null) {
+        if (Boolean.FALSE.equals(manageMasterUserPassword) && currentlyManaged
+                && (masterPassword == null || masterPassword.isBlank())) {
             throw new AwsException("InvalidParameterCombination",
                     "You must specify MasterUserPassword when you stop managing the master user password "
                             + "with Amazon Web Services Secrets Manager.", 400);
