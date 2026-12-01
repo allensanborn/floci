@@ -433,7 +433,11 @@ class Ec2SecurityGroupCfnProvisionerTest {
         IpPermission external = tcp(80, "0.0.0.0/0");
         external.getIpRanges().add(new IpRange("10.0.0.0/8"));
         group.getIpPermissions().add(external);
-        when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of())).thenReturn(List.of(group));
+        SecurityGroup afterUpdate = group("sg-1", "web", "web tier", "vpc-1");
+        afterUpdate.getIpPermissions().add(external);
+        afterUpdate.getIpPermissions().add(tcp(8080, "0.0.0.0/0"));
+        when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of()))
+                .thenReturn(List.of(group), List.of(afterUpdate));
 
         provisioner.provision(r, props(WEB_80_8080), ctx("sg-1"));
         assertTrue(provisioner.rollbackUpdate(r));
@@ -466,8 +470,10 @@ class Ec2SecurityGroupCfnProvisionerTest {
     @Test
     void aFailedStepPutsAReusedGroupBackBeforeTheFailurePropagates() throws Exception {
         StackResource r = createdWeb();
+        SecurityGroup afterUpdate = webBeforeUpdate();
+        afterUpdate.getIpPermissions().add(tcp(8080, "0.0.0.0/0"));
         when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of()))
-                .thenReturn(List.of(webBeforeUpdate()));
+                .thenReturn(List.of(webBeforeUpdate()), List.of(afterUpdate));
         when(ec2.describeTags(eq("us-east-1"), any())).thenReturn(List.of(tagEntry("sg-1", "team", "core")));
         doThrow(new AwsException("InternalError", "ec2 is down", 500))
                 .when(ec2).createTags(eq("us-east-1"), eq(List.of("sg-1")), argThat(tags("owner")));
