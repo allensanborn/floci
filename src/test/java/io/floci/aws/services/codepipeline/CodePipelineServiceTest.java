@@ -20,10 +20,12 @@ import io.floci.aws.services.codepipeline.model.CodePipelinePipeline.TransitionS
 import io.floci.aws.services.lambda.LambdaService;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3Object;
+import io.floci.aws.testing.ParallelLocks;
 import io.floci.aws.testing.ThreadStates;
 import io.smallrye.config.SmallRyeConfigBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -65,6 +67,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(ParallelLocks.CONFIG_MAPPING)
 class CodePipelineServiceTest {
 
     private static final String REGION = "us-east-1";
@@ -72,12 +75,13 @@ class CodePipelineServiceTest {
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final CapturingStorageFactory storage = new CapturingStorageFactory();
+    private final LambdaService lambdaService = mock(LambdaService.class);
     private final CodePipelineService service = new CodePipelineService(
             storage,
             mapper,
             mock(CodeBuildService.class),
             mock(CodeDeployService.class),
-            mock(LambdaService.class),
+            lambdaService,
             mock(S3Service.class), configWithPollInterval(500L));
 
     @Test
@@ -1597,6 +1601,38 @@ class CodePipelineServiceTest {
             assertFalse(execution.isStopRequested());
         } finally {
             releaseApproval.countDown();
+            service.shutdown();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void queuedActionCannotRegisterAfterStopHasTraversedTheExecution(boolean abandon) throws Exception {
+        String pipeline = "stop-before-action-admission";
+        String executionId = "queued-execution";
+        try (ExecutorService workers = Executors.newSingleThreadExecutor()) {
+            JsonNode action = mapper.readTree("""
+                    {"name":"Invoke","actionTypeId":{"category":"Invoke","owner":"AWS","provider":"Lambda","version":"1"},
+                     "configuration":{"FunctionName":"function"}}
+                    """);
+            createExternalActionPipeline(service, pipeline, action.toString());
+            CodePipelineExecution execution = waitingExecution(storage, pipeline, executionId, 1, "External");
+            AtomicReference<Thread> worker = new AtomicReference<>();
+            Future<?> queued;
+            synchronized (execution) {
+                queued = workers.submit(() -> {
+                    worker.set(Thread.currentThread());
+                    service.runAction(new CodePipelinePipeline(), execution, "External", action);
+                });
+                ThreadStates.awaitBlockedOrDone(worker, queued);
+                assertFalse(queued.isDone());
+                stopExecution(service, pipeline, executionId, abandon);
+            }
+            queued.get(5, TimeUnit.SECONDS);
+            assertTrue(execution.getActionExecutions().isEmpty(), "No provider may be admitted after stop");
+            assertEquals("Stopping", execution.getStatus());
+            verify(lambdaService, never()).invoke(anyString(), anyString(), any(), any());
+        } finally {
             service.shutdown();
         }
     }

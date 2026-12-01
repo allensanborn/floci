@@ -670,7 +670,8 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             launch.started(containerId);
             // A cluster's HDFS is on a network of its own, which only its steps join; on YARN the executors there reach
             // the driver at the name its container has on it.
-            // With an address there, the cluster's instance metadata relay answers it as the cluster's primary node.
+            // With an address there, the cluster's instance metadata relay answers it as the cluster's primary node; a
+            // cluster that runs no HDFS still has that network, for its metadata.
             if (onYarn) {
                 lifecycleManager.ensureConnected(containerId, job.storage().hdfsNetwork(), driverHost(job),
                         job.storage().metadataAddress());
@@ -1537,7 +1538,12 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
 
     /** The JVM options that open to Hadoop's classes the packages it reaches into, which Java 8 ignores. */
     public static String yarnJavaOptions() {
-        return YARN_OPENED_PACKAGES.stream().map(name -> "--add-opens=java.base/" + name + "=ALL-UNNAMED")
+        return javaBaseOpens(YARN_OPENED_PACKAGES);
+    }
+
+    /** The JVM options that open these {@code java.base} packages to the classes on the class path. */
+    public static String javaBaseOpens(List<String> packages) {
+        return packages.stream().map(name -> "--add-opens=java.base/" + name + "=ALL-UNNAMED")
                 .collect(Collectors.joining(" "));
     }
 

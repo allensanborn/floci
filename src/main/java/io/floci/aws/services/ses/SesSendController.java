@@ -39,6 +39,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
+import static io.floci.aws.services.ses.SesV2Json.namesRawContent;
 import static io.floci.aws.services.ses.SesV2Json.readOptionBody;
 import static io.floci.aws.services.ses.SesV2Json.remapCvetException;
 import static io.floci.aws.services.ses.SesV2Json.remapV1Exception;
@@ -82,14 +83,16 @@ public class SesSendController {
     public Response sendEmail(@Context HttpHeaders headers, String body) {
         String region = regionResolver.resolveRegion(headers);
         try {
-            if (!accountService.isAccountSendingEnabled(region)) {
-                throw new AwsException("SendingPausedException",
-                        "Account sending is disabled.", 400);
+            if (!accountService.isAccountSendingEnabled(region) && !namesRawContent(objectMapper, body)) {
+                throw SesAccountService.sendingPaused();
             }
 
             JsonNode request = readOptionBody(objectMapper, body);
             SesV2RequestShapes.check("SendEmail", request);
             validateTrackingOverrides(request);
+            if (!request.path("Content").has("Raw") && !request.path("Content").has("Simple")) {
+                requireSupportedHeaderNames(request.path("Content").path("Template").path("Headers"));
+            }
 
             // FromEmailAddress is optional per the AWS v2 contract. Each content type below
             // enforces the sender requirement the way AWS does: Raw can take its From from the
@@ -157,6 +160,7 @@ public class SesSendController {
                         parseHeadersArray(simple.path("Headers"), "content.simple.headers");
                 List<MessageAttachment> attachments =
                         parseAttachmentsArray(simple.path("Attachments"), "content.simple.attachments");
+                requireSupportedHeaders(additionalHeaders);
                 requireNoNullAddress(toAddresses, ccAddresses, bccAddresses, replyToAddresses);
                 SendEmailRequest simpleRequest = sendRequest
                         .content(new EmailContent.Simple(subject, bodyText, bodyHtml, additionalHeaders,
@@ -221,22 +225,21 @@ public class SesSendController {
     public Response sendBulkEmail(@Context HttpHeaders headers, String body) {
         String region = regionResolver.resolveRegion(headers);
         try {
-            if (!accountService.isAccountSendingEnabled(region)) {
-                throw new AwsException("SendingPausedException",
-                        "Account sending is disabled.", 400);
-            }
-
             JsonNode request = readOptionBody(objectMapper, body);
             SesV2RequestShapes.check("SendBulkEmail", request);
             validateTrackingOverrides(request);
             JsonNode defaultTemplateName = request.path("DefaultContent").path("Template").path("TemplateName");
             if (defaultTemplateName.isTextual() && defaultTemplateName.textValue().isEmpty()) {
-                throw SmithyValidationErrors.badRequest("Value at 'defaultContent.template.templateName' failed to "
-                        + "satisfy constraint: Member must have length greater than or equal to 1");
+                throw SmithyValidationErrors.badRequest(SmithyValidationErrors.Violations.WITHOUT_VALUES
+                        .lengthTooShort("defaultContent.template.templateName", "", 1));
             }
             JsonNode bulkEntries = request.path("BulkEmailEntries");
             if (bulkEntries.isMissingNode() || bulkEntries.isNull()) {
                 throw SmithyValidationErrors.badRequest(SmithyValidationErrors.notNullWithoutValue("bulkEmailEntries"));
+            }
+            requireSupportedHeaderNames(request.path("DefaultContent").path("Template").path("Headers"));
+            for (JsonNode entry : bulkEntries) {
+                requireSupportedHeaderNames(entry.path("ReplacementHeaders"));
             }
             requireInlineTemplateFields(request.path("DefaultContent").path("Template"));
             String fromEmailAddress = request.path("FromEmailAddress").asText(null);
@@ -362,10 +365,7 @@ public class SesSendController {
         String region = regionResolver.resolveRegion(headers);
         String templateName = null;
         try {
-            if (!accountService.isAccountSendingEnabled(region)) {
-                throw new AwsException("SendingPausedException",
-                        "Account sending is disabled.", 400);
-            }
+            accountService.requireAccountSendingEnabled(region);
             JsonNode request = readOptionBody(objectMapper, body);
             SesV2RequestShapes.check("SendCustomVerificationEmail", request);
             templateName = request.path("TemplateName").asText(null);
@@ -521,6 +521,31 @@ public class SesSendController {
             index++;
         }
         return out;
+    }
+
+    private static void requireSupportedHeaders(List<MessageHeader> headers) {
+        for (MessageHeader header : headers) {
+            if (!MessageHeader.isSupportedName(header.name())) {
+                throw unsupportedHeader(header.name());
+            }
+        }
+    }
+
+    // A templated or bulk send that names a header SES sets itself is refused ahead of every check
+    // after the request shape: a missing sender, incomplete inline content, missing template data,
+    // the destination count and an all-empty bulk (probe-confirmed). The shape of each header is
+    // still checked where the headers are parsed.
+    private static void requireSupportedHeaderNames(JsonNode headersNode) {
+        for (JsonNode header : headersNode) {
+            JsonNode name = header.path("Name");
+            if (name.isTextual() && !MessageHeader.isSupportedName(name.textValue())) {
+                throw unsupportedHeader(name.textValue());
+            }
+        }
+    }
+
+    private static AwsException unsupportedHeader(String name) {
+        return new AwsException("BadRequestException", "Header <" + name + "> is not supported", 400);
     }
 
     /**

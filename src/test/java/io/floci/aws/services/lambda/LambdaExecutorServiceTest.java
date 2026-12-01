@@ -18,6 +18,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
@@ -96,10 +99,15 @@ class LambdaExecutorServiceTest {
         return owned;
     }
 
-    @Test
-    void asyncInvocationPastTheChainBound_isDroppedWithoutRunningTheFunction() {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = "Terminate")
+    void asyncInvocationPastTheChainBound_isDroppedWithoutRunningTheFunction(String recursiveLoop) {
         // AWS stops the next invocation in a chain of requests once the same originating event has
         // caused about this many, which is what keeps a destination cycle from running forever.
+        // An unset RecursiveLoop is Terminate.
+        fn.setRecursiveLoop(recursiveLoop);
+
         InvokeResult result = executor.invoke(fn, "{}".getBytes(), InvocationType.Event,
                 LambdaInvocationChain.MAX_DEPTH);
 
@@ -127,6 +135,53 @@ class LambdaExecutorServiceTest {
 
         assertEquals("TooManyRequestsException", ex.getErrorCode());
         verify(warmPool, never()).acquire(any());
+    }
+
+    @Test
+    void asyncInvocationPastTheChainBound_stillRunsWhenRecursiveLoopIsAllow() {
+        fn.setRecursiveLoop("Allow");
+
+        executor.invoke(fn, "{}".getBytes(), InvocationType.Event, LambdaInvocationChain.MAX_DEPTH);
+
+        verify(warmPool, timeout(5000).atLeastOnce()).acquire(fn);
+    }
+
+    @Test
+    void asyncInvocationPastTheChainBound_startsOffThePoolWhenRecursiveLoopIsAllow() {
+        // The pool's caller-runs fallback would nest an unbounded loop on one stack.
+        ManualRetries retries = new ManualRetries();
+        LambdaExecutorService scheduled = registerExecutor(new LambdaExecutorService(warmPool, new ObjectMapper(),
+                concurrencyLimiter, null, null, retries.clock, Duration.ZERO, Duration.ofSeconds(30), retries));
+        fn.setRecursiveLoop("Allow");
+        when(warmPool.acquire(fn)).thenThrow(new IllegalStateException("no container in this test"));
+
+        scheduled.invoke(fn, "{}".getBytes(), InvocationType.Event, LambdaInvocationChain.MAX_DEPTH);
+
+        assertEquals(List.of(0L), retries.delays);
+        verify(warmPool, never()).acquire(any());
+        retries.due.remove().run();
+        verify(warmPool).acquire(fn);
+    }
+
+    @Test
+    void aVersionPastTheChainBound_readsRecursiveLoopFromTheFunction() {
+        // A version's snapshot does not carry the setting; RecursiveLoop is function-wide.
+        fn.setRecursiveLoop("Allow");
+        LambdaFunction version = new LambdaFunction();
+        version.setFunctionName("test-fn");
+        version.setVersion("1");
+        version.setFunctionArn(fn.getFunctionArn() + ":1");
+        version.setTimeout(1);
+        LambdaService lambdaService = mock(LambdaService.class);
+        when(lambdaService.findLatest(version)).thenReturn(Optional.of(fn));
+        when(lambdaService.isLive(version)).thenReturn(true);
+        when(lambdaService.findEventInvokeConfig(version, null)).thenReturn(Optional.empty());
+        LambdaExecutorService versionExecutor = registerExecutor(new LambdaExecutorService(warmPool, new ObjectMapper(),
+                concurrencyLimiter, null, lambdaService));
+
+        versionExecutor.invoke(version, "{}".getBytes(), InvocationType.Event, LambdaInvocationChain.MAX_DEPTH);
+
+        verify(warmPool, timeout(5000).atLeastOnce()).acquire(version);
     }
 
     @Test
@@ -164,11 +219,18 @@ class LambdaExecutorServiceTest {
         RuntimeApiServer rtas = mock(RuntimeApiServer.class);
         ContainerHandle handle = new ContainerHandle("cid-bound", "test-fn", rtas, ContainerState.WARM);
         when(warmPool.acquire(any())).thenReturn(handle);
-        when(rtas.enqueue(any())).thenReturn(new CompletableFuture<>());
+        doAnswer(inv -> {
+            PendingInvocation invocation = inv.getArgument(0);
+            invocation.getResultFuture().complete(
+                    new InvokeResult(200, null, "{}".getBytes(), null, invocation.getRequestId()));
+            return invocation.getResultFuture();
+        }).when(rtas).enqueue(any(PendingInvocation.class));
 
-        executor.invoke(fn, "{}".getBytes(), InvocationType.RequestResponse, LambdaInvocationChain.MAX_DEPTH);
+        InvokeResult result = executor.invoke(fn, "{}".getBytes(), InvocationType.RequestResponse,
+                LambdaInvocationChain.MAX_DEPTH);
 
         verify(warmPool).acquire(fn);
+        assertNull(result.getFunctionError());
     }
 
     @Test
@@ -186,8 +248,9 @@ class LambdaExecutorServiceTest {
         assertEquals(200, result.getStatusCode());
         assertEquals("Unhandled", result.getFunctionError());
         String payload = new String(result.getPayload());
-        assertTrue(payload.contains("Function.TimedOut"), "payload should contain error type");
-        assertTrue(payload.contains("1 seconds"), "payload should contain timeout value");
+        assertTrue(payload.contains("\"errorType\":\"Function.TimedOut\""), payload);
+        assertTrue(payload.contains("Task timed out after 1 seconds"), payload);
+        assertNotNull(result.getRequestId());
     }
 
     @Test
@@ -346,24 +409,6 @@ class LambdaExecutorServiceTest {
         verify(warmPool, never()).release(handle);
         assertEquals("Unhandled", result.getFunctionError());
         assertTrue(new String(result.getPayload()).contains("Function.TimedOut"));
-    }
-
-    @Test
-    void timeoutResponse_containsCorrectErrorPayload() {
-        fn.setTimeout(2);
-        RuntimeApiServer rtas = mock(RuntimeApiServer.class);
-        ContainerHandle handle = new ContainerHandle("cid-3", "test-fn", rtas, ContainerState.WARM);
-
-        when(warmPool.acquire(any())).thenReturn(handle);
-        when(rtas.enqueue(any())).thenReturn(new CompletableFuture<>());
-
-        InvokeResult result = executor.invoke(fn, "{}".getBytes(), InvocationType.RequestResponse);
-
-        assertNotNull(result.getPayload());
-        String payload = new String(result.getPayload());
-        assertTrue(payload.contains("\"errorType\":\"Function.TimedOut\""));
-        assertTrue(payload.contains("Task timed out after 2 seconds"));
-        assertNotNull(result.getRequestId());
     }
 
     @Test

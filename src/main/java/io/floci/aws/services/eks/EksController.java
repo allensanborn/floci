@@ -17,6 +17,7 @@ import io.floci.aws.services.eks.model.CreateFargateProfileRequest;
 import io.floci.aws.services.eks.model.CreateNodeGroupRequest;
 import io.floci.aws.services.eks.model.CreatePodIdentityAssociationRequest;
 import io.floci.aws.services.eks.model.FargateProfile;
+import io.floci.aws.services.eks.model.KubernetesNetworkConfig;
 import io.floci.aws.services.eks.model.Nodegroup;
 import io.floci.aws.services.eks.model.PodIdentityAssociation;
 import io.floci.aws.services.eks.model.Update;
@@ -57,7 +58,7 @@ public class EksController {
      * ARN after {@code access-policies} makes a DELETE a disassociate, so an entry whose IAM path holds an
      * {@code access-policies} segment can still be deleted.
      */
-    public static final String ACCESS_POLICY_ARN = "arn(?::|%3[aA])[a-z-]+(?::|%3[aA])eks(?::|%3[aA])(?::|%3[aA])"
+    private static final String ACCESS_POLICY_ARN = "arn(?::|%3[aA])[a-z-]+(?::|%3[aA])eks(?::|%3[aA])(?::|%3[aA])"
             + "aws(?::|%3[aA])cluster-access-policy(?:/|%2[fF])[^/]+";
 
 
@@ -104,7 +105,7 @@ public class EksController {
                 throw new AwsException("SerializationException", e.getOriginalMessage(), 400);
             }
         }
-        Cluster cluster = eksService.createCluster(request);
+        Cluster cluster = eksService.createCluster(request, body);
         return Response.ok(Map.of("cluster", toClusterResponse(cluster))).build();
     }
 
@@ -140,9 +141,11 @@ public class EksController {
      */
     private Cluster toClusterResponse(Cluster cluster) {
         if (cluster == null || (!cluster.isExplicitVersion() && cluster.getNodeInstanceType() == null
-                && cluster.getNodePrivateIp() == null
+                && cluster.getNodePrivateIp() == null && cluster.getNodePodPrefixes() == null
                 && cluster.getClusterArgs() == null && cluster.getDefaultStorageClass() == null
-                && cluster.getJoinedInstanceIds() == null && cluster.getDockerNameRegion() == null)) {
+                && cluster.getJoinedInstanceIds() == null && cluster.getDockerNameRegion() == null
+                && cluster.getCreateRequest() == null && cluster.getClientRequestToken() == null
+                && cluster.getCreatedWithAutoModeCompute() == null)) {
             return cluster;
         }
         Cluster response = cluster.copy();
@@ -150,9 +153,13 @@ public class EksController {
         response.setExplicitVersion(false);
         response.setNodeInstanceType(null);
         response.setNodePrivateIp(null);
+        response.setNodePodPrefixes(null);
         response.setClusterArgs(null);
         response.setDefaultStorageClass(null);
         response.setJoinedInstanceIds(null);
+        response.setCreateRequest(null);
+        response.setClientRequestToken(null);
+        response.setCreatedWithAutoModeCompute(null);
         return response;
     }
 
@@ -371,7 +378,10 @@ public class EksController {
             }
             JsonNode network = body.path("kubernetesNetworkConfig");
             for (String member : (Iterable<String>) network::fieldNames) {
-                if (!"elasticLoadBalancing".equals(member)) {
+                // The Terraform AWS provider sends the cluster's current ipFamily and serviceIpv4Cidr with
+                // elasticLoadBalancing, as EKS accepts them unchanged; only a change is one Floci doesn't apply.
+                if (!"elasticLoadBalancing".equals(member)
+                        && !unchangedNetworkMember(name, member, network.get(member))) {
                     throw new AwsException("InvalidParameterException",
                             "Floci does not support updating kubernetesNetworkConfig." + member
                                     + " through UpdateClusterConfig yet", 400);
@@ -396,6 +406,25 @@ public class EksController {
             }
         }
         return Response.ok(Map.of("update", eksService.updateClusterConfig(name, request).get(0))).build();
+    }
+
+    /**
+     * Whether an UpdateClusterConfig {@code kubernetesNetworkConfig} member other than {@code elasticLoadBalancing}
+     * names the cluster's current value: {@code ipFamily} (case aside) or {@code serviceIpv4Cidr}.
+     */
+    private boolean unchangedNetworkMember(String name, String member, JsonNode value) {
+        if (!value.isTextual()) {
+            return false;
+        }
+        KubernetesNetworkConfig current = eksService.requireClusterInRequestRegion(name).getKubernetesNetworkConfig();
+        if (current == null) {
+            return false;
+        }
+        return switch (member) {
+            case "ipFamily" -> value.asText().equalsIgnoreCase(current.getIpFamily());
+            case "serviceIpv4Cidr" -> value.asText().equals(current.getServiceIpv4Cidr());
+            default -> false;
+        };
     }
 
     @GET
