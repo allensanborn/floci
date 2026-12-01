@@ -107,14 +107,35 @@ class CloudWatchMetricStreamsIntegrationTest {
     }
 
     @Test
-    void stoppingAnUnknownStreamIsInvalidParameterValue() {
+    void startAndStopSkipUnknownNamesAndAcceptAnEmptyList() {
+        putStream("skip-one");
+
         query("StopMetricStreams")
-                .formParam("Names.member.1", "no-such-stream")
-            .when()
-                .post("/")
+                .formParam("Names.member.1", "skip-one")
+                .formParam("Names.member.2", "skip-missing")
+            .when().post("/").then().statusCode(200);
+        assertState("skip-one", "stopped");
+
+        query("StartMetricStreams")
+                .formParam("Names.member.1", "skip-missing")
+                .formParam("Names.member.2", "skip-one")
+            .when().post("/").then().statusCode(200);
+        assertState("skip-one", "running");
+
+        json("StopMetricStreams", "{\"Names\": []}").when().post("/").then().statusCode(200);
+        json("StartMetricStreams", "{\"Names\": []}").when().post("/").then().statusCode(200);
+
+        query("GetMetricStream").formParam("Name", "skip-missing")
+            .when().post("/").then().statusCode(404);
+    }
+
+    private static void assertState(String name, String state) {
+        query("GetMetricStream")
+                .formParam("Name", name)
+            .when().post("/")
             .then()
-                .statusCode(400)
-                .body("ErrorResponse.Error.Code", equalTo("InvalidParameterValue"));
+                .statusCode(200)
+                .body("GetMetricStreamResponse.GetMetricStreamResult.State", equalTo(state));
     }
 
     @Test
