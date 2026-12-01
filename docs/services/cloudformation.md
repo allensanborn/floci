@@ -952,7 +952,7 @@ to the template.
 [#6606](https://github.com/floci-io/floci/issues/6606).
 
 RDS follows it too: an update that changes an RDS `ClusterSnapshot`'s `DBClusterIdentifier` or
-`DBClusterSnapshotIdentifier` is ignored, where AWS replaces the snapshot.
+`DBClusterSnapshotIdentifier` is ignored, where AWS replaces the snapshot. A changed `Tags` updates the snapshot's tags in place.
 
 A type whose provisioner arm does not read the engine's property changes (`ctx.changes`) needs a row
 with a reason in `src/test/resources/cloudformation/change-exempt.tsv`, and `CfnSchemaCoverageTest`

@@ -330,12 +330,23 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
 
     private void provisionClusterSnapshot(StackResource r, JsonNode props, CloudFormationTemplateEngine engine,
                                           String region) {
-        // Both properties are createOnly, so a re-run of an unchanged resource keeps its snapshot.
-        if (r.getPhysicalId() == null) {
+        // The identifiers are createOnly, so a re-run of an unchanged resource keeps its snapshot;
+        // Tags are writable and are brought to the template in place.
+        Map<String, String> desired = parseCfnTags(props != null ? props.get("Tags") : null, engine);
+        if (r.getPhysicalId() != null) {
+            Map<String, String> current = rdsService.listTagsForResource(r.getPhysicalId(), region);
+            List<String> stale = ProvisionContext.staleTagKeys(current, desired);
+            if (!stale.isEmpty()) {
+                rdsService.removeTagsFromResource(r.getPhysicalId(), stale, region);
+            }
+            if (!desired.isEmpty()) {
+                rdsService.addTagsToResource(r.getPhysicalId(), desired, region);
+            }
+        } else {
             DbClusterSnapshot snapshot = rdsService.createDbClusterSnapshot(
                     resolveOptional(props, "DBClusterSnapshotIdentifier", engine),
                     resolveOptional(props, "DBClusterIdentifier", engine),
-                    parseCfnTags(props != null ? props.get("Tags") : null, engine), region);
+                    desired, region);
             r.setPhysicalId(snapshot.getDbClusterSnapshotArn());          // Ref -> the snapshot ARN
             r.getAttributes().put("DBClusterSnapshotArn", snapshot.getDbClusterSnapshotArn());
         }

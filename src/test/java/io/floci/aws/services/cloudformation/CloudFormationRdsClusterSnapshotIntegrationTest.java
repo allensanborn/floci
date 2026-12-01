@@ -4,6 +4,7 @@ import io.floci.aws.testing.RdsMockProfile;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import io.restassured.path.xml.XmlPath;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -13,11 +14,13 @@ import static io.floci.aws.testing.CfnRequests.cfn;
 import static io.floci.aws.testing.CfnRequests.deploy;
 import static io.floci.aws.testing.CfnRequests.describe;
 import static io.floci.aws.testing.CfnRequests.output;
+import static io.floci.aws.testing.CfnRequests.physicalId;
 import static io.floci.aws.testing.RdsRequests.rds;
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** AWS::RDS::ClusterSnapshot is a real RDS snapshot: Ref and GetAtt are its ARN, and DeleteStack removes it. */
 @QuarkusTest
@@ -66,5 +69,41 @@ class CloudFormationRdsClusterSnapshotIntegrationTest {
         } finally {
             cfn("DeleteStack", stackName).header("Authorization", CFN_AUTH).when().post("/");
         }
+    }
+
+    @Test
+    void updateStackThatChangesOnlyTagsUpdatesTheSnapshotTagsInPlace() {
+        String suffix = Long.toString(System.nanoTime(), 36);
+        String stackName = "cfn-rds-snap-tags-" + suffix;
+        String clusterId = "cfn-snap-tags-cluster-" + suffix;
+        String snapshotId = "cfn-snap-tags-" + suffix;
+        try {
+            deploy("CreateStack", stackName, tagsTemplate(clusterId, snapshotId, "a", "1"), CFN_AUTH,
+                    "CREATE_COMPLETE");
+            String arn = physicalId(stackName, "Snap", CFN_AUTH);
+
+            deploy("UpdateStack", stackName, tagsTemplate(clusterId, snapshotId, "b", "2"), CFN_AUTH,
+                    "UPDATE_COMPLETE");
+
+            assertEquals(arn, physicalId(stackName, "Snap", CFN_AUTH));
+            String tags = rds("ListTagsForResource").formParam("ResourceName", arn)
+                    .when().post("/").then().statusCode(200).extract().asString();
+            assertTrue(tags.contains("<Key>b</Key>") && tags.contains("<Value>2</Value>"), tags);
+            assertFalse(tags.contains("<Key>a</Key>"), tags);
+        } finally {
+            cfn("DeleteStack", stackName).header("Authorization", CFN_AUTH).when().post("/");
+        }
+    }
+
+    private static String tagsTemplate(String clusterId, String snapshotId, String key, String value) {
+        return """
+                {"Resources": {
+                  "Cluster": {"Type": "AWS::RDS::DBCluster", "Properties": {
+                    "DBClusterIdentifier": "%s", "Engine": "aurora-postgresql",
+                    "MasterUsername": "dbadmin", "MasterUserPassword": "password123"}},
+                  "Snap": {"Type": "AWS::RDS::ClusterSnapshot", "Properties": {
+                    "DBClusterIdentifier": {"Ref": "Cluster"}, "DBClusterSnapshotIdentifier": "%s",
+                    "Tags": [{"Key": "%s", "Value": "%s"}]}}}}
+                """.formatted(clusterId, snapshotId, key, value);
     }
 }
