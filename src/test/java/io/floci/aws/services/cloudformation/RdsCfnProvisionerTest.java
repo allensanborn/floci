@@ -1657,6 +1657,24 @@ class RdsCfnProvisionerTest {
     }
 
     @Test
+    void updateStackResolvesAnIntrinsicMasterUserSecretBeforeReadingItsKey() {
+        conditions = Map.of("Yes", true);
+        updateClusterVerifyingSecretArguments(
+                ",\"ManageMasterUserPassword\":true,\"MasterUserSecret\":"
+                        + "{\"Fn::If\":[\"Yes\",{\"KmsKeyId\":\"key-1\"},{\"Ref\":\"AWS::NoValue\"}]}",
+                true, "key-1");
+    }
+
+    @Test
+    void updateStackSendsNoSecretKeyWhenMasterUserSecretResolvesToNoValue() {
+        conditions = Map.of("No", false);
+        updateClusterVerifyingSecretArguments(
+                ",\"ManageMasterUserPassword\":true,\"MasterUserSecret\":"
+                        + "{\"Fn::If\":[\"No\",{\"KmsKeyId\":\"key-1\"},{\"Ref\":\"AWS::NoValue\"}]}",
+                true, null);
+    }
+
+    @Test
     void updateStackSendsNoSecretKeyWhenMasterUserSecretOmitsIt() {
         updateClusterVerifyingSecretArguments(",\"ManageMasterUserPassword\":true,\"MasterUserSecret\":{}",
                 true, null);

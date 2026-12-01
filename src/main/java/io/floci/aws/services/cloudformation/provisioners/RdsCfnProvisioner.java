@@ -1423,7 +1423,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
 
     /** The {@code MasterUserSecret.KmsKeyId} property, which is where the template names the secret's key. */
     private String masterUserSecretKmsKeyId(JsonNode props, CloudFormationTemplateEngine engine) {
-        JsonNode secret = props == null ? null : props.get("MasterUserSecret");
+        JsonNode secret = props == null ? null : engine.resolveNodeOmittingNoValue(props.get("MasterUserSecret"));
         return secret == null || !secret.has("KmsKeyId") ? null
                 : resolveOptional(secret, "KmsKeyId", engine);
     }
