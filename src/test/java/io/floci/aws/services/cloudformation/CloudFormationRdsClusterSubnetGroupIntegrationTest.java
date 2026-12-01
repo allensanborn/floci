@@ -9,8 +9,8 @@ import io.restassured.path.xml.XmlPath;
 import io.restassured.specification.RequestSpecification;
 import org.junit.jupiter.api.Test;
 
+import static io.floci.aws.testing.CfnRequests.deploy;
 import static io.floci.aws.testing.RdsRequests.rds;
-import static io.restassured.RestAssured.given;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
@@ -35,7 +35,7 @@ class CloudFormationRdsClusterSubnetGroupIntegrationTest {
         String subnetA = subnet(vpc, "10.91.1.0/24", "us-east-1a");
         String subnetB = subnet(vpc, "10.91.2.0/24", "us-east-1b");
         try {
-            stack("CreateStack", stackName, """
+            deploy("CreateStack", stackName, """
                     {"Resources": {
                       "Subnets": {"Type": "AWS::RDS::DBSubnetGroup", "Properties": {
                         "DBSubnetGroupName": "%s", "DBSubnetGroupDescription": "d",
@@ -44,8 +44,7 @@ class CloudFormationRdsClusterSubnetGroupIntegrationTest {
                         "DBClusterIdentifier": "%s", "Engine": "aurora-postgresql",
                         "MasterUsername": "dbadmin", "MasterUserPassword": "password123",
                         "DBSubnetGroupName": {"Ref": "Subnets"}}}}}
-                    """.formatted(groupName, subnetA, subnetB, clusterId));
-            assertEquals("CREATE_COMPLETE", CfnStackWaits.awaitTerminal(stackName).status());
+                    """.formatted(groupName, subnetA, subnetB, clusterId), CFN_AUTH, "CREATE_COMPLETE");
 
             // Read back through separate describe calls, not the stack outputs.
             XmlPath cluster = rds("DescribeDBClusters").formParam("DBClusterIdentifier", clusterId)
@@ -55,8 +54,7 @@ class CloudFormationRdsClusterSubnetGroupIntegrationTest {
                     .when().post("/").then().statusCode(200).extract().xmlPath();
             assertEquals(vpc, group.getString("**.find { it.name() == 'DBSubnetGroup' }.VpcId"));
         } finally {
-            stack("DeleteStack", stackName, null);
-            CfnStackWaits.awaitStackDeleted(stackName);
+            CfnStackWaits.deleteStack(stackName, CFN_AUTH);
         }
     }
 
@@ -70,17 +68,5 @@ class CloudFormationRdsClusterSubnetGroupIntegrationTest {
     private static RequestSpecification ec2Query(String action) {
         return Ec2Requests.ec2(action, "test", "us-east-1")
                 .contentType("application/x-www-form-urlencoded").formParam("Version", "2016-11-15");
-    }
-
-    private static void stack(String action, String stackName, String template) {
-        RequestSpecification request = given()
-                .contentType("application/x-www-form-urlencoded")
-                .header("Authorization", CFN_AUTH)
-                .formParam("Action", action)
-                .formParam("StackName", stackName);
-        if (template != null) {
-            request.formParam("TemplateBody", template);
-        }
-        request.when().post("/").then().statusCode(200);
     }
 }
