@@ -108,7 +108,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -142,7 +141,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -516,17 +514,18 @@ class EksClusterManagerTest {
 
         manager.startCluster(cluster);
 
-        verify(builder).withLabels(Map.of(
-                "io.floci", "aws",
-                "io.floci.service", "eks",
-                "io.floci.resource-id", "my-cluster",
-                "io.floci.account", "000000000000",
-                "io.floci.region", "us-east-1",
-                "io.floci.eks.node-capacity", "m5.large:unbounded",
-                "io.floci.eks.default-storage-class", "false",
-                "io.floci.eks.shared-mounts", "true",
-                "io.floci.eks.pod-network", "flannel",
-                "io.floci.eks.service-lb", "true"));
+        verify(builder).withLabels(Map.ofEntries(
+                Map.entry("io.floci", "aws"),
+                Map.entry("io.floci.service", "eks"),
+                Map.entry("io.floci.resource-id", "my-cluster"),
+                Map.entry("io.floci.account", "000000000000"),
+                Map.entry("io.floci.region", "us-east-1"),
+                Map.entry("io.floci.eks.node-capacity", "m5.large:unbounded"),
+                Map.entry("io.floci.eks.default-storage-class", "false"),
+                Map.entry("io.floci.eks.shared-mounts", "true"),
+                Map.entry("io.floci.eks.pod-network", "flannel"),
+                Map.entry("io.floci.eks.service-lb", "true"),
+                Map.entry("io.floci.eks.egress-selector", "disabled")));
     }
 
     @ParameterizedTest
@@ -814,6 +813,55 @@ class EksClusterManagerTest {
             return containerFromJson("{\"Id\":\"" + id + "\",\"Labels\":{"
                     + "\"io.floci.eks.node-capacity\":\"m5.large:unbounded\",\"io.floci.eks.shared-mounts\":\"true\""
                     + (serviceLb == null ? "" : ",\"io.floci.eks.service-lb\":\"" + serviceLb + "\"") + "}}");
+        }
+
+        /**
+         * A node from before its API server dialled kubelets directly, of a cluster with Auto Mode compute on, is
+         * replaced on its volume: the Auto Mode nodes whose own kubelet registers them can't be reached through
+         * k3s's agent tunnel.
+         */
+        @Test
+        void replacesATunnellingSurvivorOfAClusterWithAutoModeCompute() {
+            when(lifecycleManager.findByName("floci-eks-demo")).thenReturn(Optional.of(survivorWithEgress("cid-old",
+                    null)));
+            when(lifecycleManager.adopt(eq("cid-old"), eq(List.of(6443)), any()))
+                    .thenReturn(new ContainerInfo("cid-old", Map.of(), Map.of(6443, 6440)));
+            stubFreshStart("cid-new", 6440);
+
+            Cluster cluster = computeCluster(true);
+            manager.restoreCluster(cluster);
+
+            assertEquals("cid-new", cluster.getContainerId());
+            verify(lifecycleManager, never()).removeVolume(anyString());
+        }
+
+        /** A node that dials kubelets directly is kept, as is any node of a cluster without Auto Mode compute. */
+        @ParameterizedTest
+        @CsvSource(value = {"true,disabled", "false,NULL"}, nullValues = "NULL")
+        void keepsASurvivorThatDialsKubeletsDirectlyOrHasNoAutoModeCompute(boolean compute, String egress) {
+            when(lifecycleManager.findByName("floci-eks-demo")).thenReturn(Optional.of(survivorWithEgress("cid-1",
+                    egress)));
+            when(lifecycleManager.adopt(eq("cid-1"), eq(List.of(6443)), any()))
+                    .thenReturn(new ContainerInfo("cid-1", Map.of(), Map.of(6443, 6440)));
+
+            Cluster cluster = computeCluster(compute);
+            manager.restoreCluster(cluster);
+
+            assertEquals("cid-1", cluster.getContainerId());
+            verify(lifecycleManager, never()).create(any());
+        }
+
+        private Cluster computeCluster(boolean compute) {
+            Cluster cluster = cluster();
+            cluster.setComputeConfig(new ComputeConfig(compute, List.of("general-purpose"),
+                    "arn:aws:iam::000000000000:role/auto-node"));
+            return cluster;
+        }
+
+        private Container survivorWithEgress(String id, String egress) {
+            return containerFromJson("{\"Id\":\"" + id + "\",\"Labels\":{"
+                    + "\"io.floci.eks.node-capacity\":\"m5.large:unbounded\",\"io.floci.eks.shared-mounts\":\"true\""
+                    + (egress == null ? "" : ",\"io.floci.eks.egress-selector\":\"" + egress + "\"") + "}}");
         }
 
         /** A node runs ServiceLB unless load balancing is on: one started otherwise is replaced on its volume. */
@@ -1780,8 +1828,8 @@ class EksClusterManagerTest {
 
         /**
          * A node this process recreates, as one restarted after it exited by itself whose survivor can't be adopted,
-         * still holds the endpoint's port from its adoption: the reservation is given back first, so the new
-         * container takes that port rather than finding it taken by its own cluster.
+         * still holds the endpoint's port from its adoption: it keeps it, rather than finding it taken by its own
+         * cluster, without ever releasing it for another to take.
          */
         @Test
         void recreatingANodeThisProcessAdoptedKeepsTheApiServerPortItHolds() {
@@ -1790,11 +1838,9 @@ class EksClusterManagerTest {
             when(lifecycleManager.adopt("cid-1", List.of(6443), Optional.empty()))
                     .thenThrow(new RuntimeException("the survivor did not start"));
             stubFreshStart("cid-new", 6440);
-            Set<Integer> reserved = new HashSet<>(Set.of(6457));
-            doAnswer(invocation -> reserved.remove(invocation.<Integer>getArgument(0))).when(portAllocator)
-                    .release(anyInt());
-            when(portAllocator.allocateIfFree(6457)).thenAnswer(invocation -> reserved.add(6457)
-                    ? OptionalInt.of(6457) : OptionalInt.empty());
+            // The allocator refuses the port to anyone else, as this process reserved it for the cluster.
+            when(portAllocator.allocateIfFree(6457)).thenReturn(OptionalInt.empty());
+            when(portAllocator.keepIfFree(6457)).thenReturn(OptionalInt.of(6457));
             Cluster cluster = cluster();
             cluster.setEndpoint("https://localhost:6457");
             cluster.setHostPort(6457);
@@ -1806,6 +1852,8 @@ class EksClusterManagerTest {
             assertEquals("https://localhost:6457", cluster.getEndpoint());
             verify(builder).withPortBinding(6443, 6457);
             verify(portAllocator, never()).allocate(6440, 6499);
+            // Kept in one step, never released for another cluster to take.
+            verify(portAllocator, never()).release(6457);
         }
 
         @Test

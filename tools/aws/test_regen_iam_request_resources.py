@@ -4326,6 +4326,47 @@ def test_a_namespace_gives_each_format_the_ones_strictly_within_it():
         "svc": {"one": ["route"], "same": ["route"]}}
 
 
+REST_API = "arn:${Partition}:apigateway:${Region}::/restapis/${RestApiId}"
+REST_STAGE = "arn:${Partition}:apigateway:${Region}::/restapis/${ApiId}/stages/${StageName}"
+DOMAIN_NAME = "arn:${Partition}:apigateway:${Region}::/domainnames/${DomainName}"
+ROUTING_RULE = "arn:${Partition}:apigateway:${Region}:${Account}:/domainnames/${DomainName}/routingrules/${RuleId}"
+
+
+def test_a_type_whose_path_continues_a_parent_s_has_the_parent_s_format_in_its_names():
+    """A type whose resource path continues a parent's past a `/` is under it, the parent's variables standing where the
+    type's do, whatever the account part; a path that continues the parent's otherwise, or with a literal where the
+    parent has a variable, or of another Region, is not."""
+    assert r.parent_format(REST_API, REST_STAGE) == "arn:${Partition}:apigateway:${Region}::/restapis/${ApiId}"
+    assert r.parent_format(DOMAIN_NAME, ROUTING_RULE) == DOMAIN_NAME
+    assert r.parent_format(DOMAIN_NAME, "arn:${Partition}:apigateway:${Region}::/domainnames/${DomainName}"
+                                        "+${DomainIdentifier}/basepathmappings/${BasePath}") is None
+    assert r.parent_format(REST_API, "arn:${Partition}:apigateway:${Region}::/restapis/models/${ModelName}/template") \
+        is None
+    assert r.parent_format(REST_API, REST_API) is None
+    assert r.parent_format(REST_API, REST_STAGE.replace("${Region}", "us-east-1")) is None
+
+
+def test_the_types_under_a_parent_the_source_names_inherit_its_tags(tmp_path, monkeypatch):
+    """Each type under a parent the tag inheritance source names is given it, the parents' own types and the types
+    under no named parent nothing; a parent the namespace lacks is refused."""
+    source = tmp_path / "apigateway-tag-inheritance.json"
+    monkeypatch.setattr(r, "TAG_INHERITANCE_SOURCES", {"apigateway": source})
+    vendored = {"_source": {"fetcher": "tools/aws/fetch_apigateway_tag_inheritance.py"},
+                "parents": [{"type": "RestApi"}, {"type": "DomainName"}]}
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    formats = {"apigateway": {"RestApi": REST_API, "DomainName": DOMAIN_NAME, "RoutingRule": ROUTING_RULE,
+                              "Api": "arn:${Partition}:apigateway:${Region}::/apis/${ApiId}",
+                              "Route": "arn:${Partition}:apigateway:${Region}::/apis/${ApiId}/routes/${RouteId}"}}
+    assert r.tag_parents(formats, {"apigateway": {"Stage (REST API resources)": REST_STAGE}}) == {"apigateway": {
+        "RoutingRule": {"type": "DomainName", "arn": DOMAIN_NAME},
+        "Stage (REST API resources)": {"type": "RestApi",
+                                       "arn": "arn:${Partition}:apigateway:${Region}::/restapis/${ApiId}"}}}
+    vendored["parents"].append({"type": "UsagePlan"})
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    with pytest.raises(ValueError, match="fetch_apigateway_tag_inheritance"):
+        r.tag_parents(formats, {})
+
+
 def test_a_built_document_gives_the_nested_formats_and_the_check_derives_them_again(isolated, tmp_path):
     """The table gives each type the types whose formats lie within its own, and the check derives them again from
     the formats, reporting a file that gives others."""
@@ -4339,6 +4380,10 @@ def test_a_built_document_gives_the_nested_formats_and_the_check_derives_them_ag
     assert r.validate(with_apis_named(document)) == [] and r.derive(document, tmp_path) == []
     document["narrowerFormats"] = {"svc": {"accelerator": ["listener"]}}
     assert any("narrowerFormats differ from the formats" in problem for problem in r.derive(document, tmp_path))
+    assert document["tagParents"] == {}
+    document["tagParents"] = {"svc": {"listener": {"type": "accelerator", "arn": formats["accelerator"]}}}
+    assert any("tagParents differ from the tag inheritance sources" in problem
+               for problem in r.derive(document, tmp_path))
 
 
 def test_a_vendored_arn_format_replaces_the_reference_wildcard_alone(tmp_path, monkeypatch):
@@ -4362,6 +4407,75 @@ def test_a_vendored_arn_format_replaces_the_reference_wildcard_alone(tmp_path, m
         source.write_text(json.dumps(vendored), encoding="utf-8")
         with pytest.raises(ValueError, match="fetch_dms_arn_formats"):
             r.arn_formats([document], {"dms"})
+
+
+def test_a_vendored_arn_format_replaces_an_account_wildcard(tmp_path, monkeypatch):
+    """A vendored ARN format takes the place of the Service Reference's where the reference has a wildcard in the
+    account's place, AWS Backup's recovery point, the vendored one having a variable there; one with more changed, or
+    for a format with no wildcard, is refused."""
+    source = tmp_path / "backup-arn-formats.json"
+    monkeypatch.setitem(r.ARN_FORMAT_SOURCES, "backup", source)
+    document = {"Name": "backup", "Resources": [
+        {"Name": "recoveryPoint",
+         "ARNFormats": ["arn:${Partition}:${Vendor}:${Region}:*:${ResourceType}:${RecoveryPointId}"]},
+        {"Name": "backupPlan", "ARNFormats": ["arn:${Partition}:backup:${Region}:${Account}:backup-plan:${Id}"]}]}
+    vendored = {"_source": {"fetcher": "tools/aws/fetch_backup_arn_formats.py"}, "arnFormats": {
+        "recoveryPoint": "arn:${Partition}:${Vendor}:${Region}:${Account}:${ResourceType}:${RecoveryPointId}"}}
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    assert r.arn_formats([document], {"backup"})["backup"] == {
+        "backupPlan": "arn:${Partition}:backup:${Region}:${Account}:backup-plan:${Id}",
+        "recoveryPoint": "arn:${Partition}:${Vendor}:${Region}:${Account}:${ResourceType}:${RecoveryPointId}"}
+    for kind, written in (
+            ("recoveryPoint", "arn:${Partition}:backup:${Region}:${Account}:${ResourceType}:${RecoveryPointId}"),
+            ("recoveryPoint", "arn:${Partition}:${Vendor}:${Region}:1${Account}:${ResourceType}:${RecoveryPointId}"),
+            ("backupPlan", "arn:${Partition}:backup:${Region}:${Account}:backup-plan:${Id}")):
+        vendored["arnFormats"] = {kind: written}
+        source.write_text(json.dumps(vendored), encoding="utf-8")
+        with pytest.raises(ValueError, match="fetch_backup_arn_formats"):
+            r.arn_formats([document], {"backup"})
+
+
+RECOVERY_POINT_FORMAT = "arn:${Partition}:${Vendor}:${Region}:${Account}:${ResourceType}:${RecoveryPointId}"
+EBS_RECOVERY_POINT = "arn:${Partition}:ec2:${Region}::snapshot/${RecoveryPointId}"
+
+
+def test_a_member_the_passed_roles_table_gives_as_a_role_is_no_resource_of_the_action(tmp_path, monkeypatch):
+    """A row read as an ARN from a member the passed-roles table gives as a role the operation passes is dropped, its
+    ARN being iam:PassRole's resource, not the action's; another operation's rows, and rows of other members, stay."""
+    passed = tmp_path / "iam-passed-roles.json"
+    passed.write_text(json.dumps({"operations": {"backup:StartRestoreJob": {
+        "passedTo": ["backup"], "roles": [{"member": "IamRoleArn", "passedTo": "backup"}]}}}), encoding="utf-8")
+    monkeypatch.setattr(r, "PASSED_ROLES", passed)
+    resources = [{"types": ["recoveryPoint"], "arn": "IamRoleArn"},
+                 {"types": ["recoveryPoint"], "arn": "RecoveryPointArn"},
+                 {"type": "recoveryPoint", "fill": {"RecoveryPointId": "IamRoleArn"}}]
+    assert r.without_passed_roles(resources, "backup:StartRestoreJob") == resources[1:]
+    assert r.without_passed_roles(resources, "backup:StartCopyJob") == resources
+
+
+def test_a_source_s_alternate_formats_are_kept_where_the_type_s_format_does_not_fit_them(tmp_path, monkeypatch):
+    """An ARN format source's alternate formats of a type are kept where the type's own format does not fit them
+    already, and count when one type's formats lie within another's; one of a type the namespace lacks, or not an
+    ARN's, is refused."""
+    source = tmp_path / "backup-arn-formats.json"
+    monkeypatch.setattr(r, "ARN_FORMAT_SOURCES", {"backup": source})
+    vendored = {"_source": {"fetcher": "tools/aws/fetch_backup_arn_formats.py"}, "alternateFormats": {
+        "recoveryPoint": [EBS_RECOVERY_POINT, "arn:${Partition}:backup:${Region}:${Account}:recovery-point:${Id}"]}}
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    formats = {"backup": {"recoveryPoint": RECOVERY_POINT_FORMAT,
+                          "backupVault": "arn:${Partition}:backup:${Region}:${Account}:backup-vault:${Name}"},
+               "ec2": {"snapshot": "arn:${Partition}:ec2:${Region}::snapshot/${SnapshotId}"}}
+    alternates = r.alternate_formats(formats)
+    assert alternates == {"backup": {"recoveryPoint": [EBS_RECOVERY_POINT]}}
+    assert r.narrower_formats({"backup": formats["backup"]}, {}, alternates) == {
+        "backup": {"recoveryPoint": ["backupVault"]}}
+    assert r.narrower_formats({"backup": {**formats["backup"], "snapshot": formats["ec2"]["snapshot"]}}, {},
+                              alternates)["backup"]["recoveryPoint"] == ["backupVault", "snapshot"]
+    for kind, written in (("unknown", [EBS_RECOVERY_POINT]), ("recoveryPoint", ["snapshot/${Id}"])):
+        vendored["alternateFormats"] = {kind: written}
+        source.write_text(json.dumps(vendored), encoding="utf-8")
+        with pytest.raises(ValueError, match="fetch_backup_arn_formats"):
+            r.alternate_formats(formats)
 
 
 def test_a_create_aws_answers_with_a_minted_arn_leaves_what_it_makes_open(tmp_path, monkeypatch):
