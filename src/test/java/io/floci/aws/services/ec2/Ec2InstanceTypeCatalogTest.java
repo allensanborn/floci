@@ -4,6 +4,10 @@ import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -23,7 +27,7 @@ class Ec2InstanceTypeCatalogTest {
     Ec2InstanceTypeCatalog instanceTypeCatalog;
 
     @Test
-    void catalogContainsCurrentTypesAndLargeGravitonTypes() {
+    void catalogContainsCurrentTypesAndCapturedInstanceTypes() throws IOException {
         Set<String> instanceTypes = instanceTypeCatalog.instanceTypes().stream()
                 .map(instanceType -> instanceType.instanceType)
                 .collect(Collectors.toSet());
@@ -55,59 +59,15 @@ class Ec2InstanceTypeCatalogTest {
                 "m8gd.medium",
                 "m8gd.large",
                 "m8gd.2xlarge"));
-        for (String family : List.of("c6g", "c6gn", "c7g", "c8g", "m6g", "m7g", "m8g")) {
-            for (String size : List.of("medium", "large", "xlarge", "2xlarge", "4xlarge", "8xlarge", "12xlarge", "16xlarge")) {
-                expected.add(family + "." + size);
+        for (String resource : List.of("/ec2/graviton-instance-types.csv", "/ec2/x86-instance-types.csv")) {
+            try (BufferedReader rows = new BufferedReader(new InputStreamReader(
+                    getClass().getResourceAsStream(resource), StandardCharsets.UTF_8))) {
+                rows.lines().skip(1)
+                        .filter(row -> !row.isBlank() && !row.startsWith("#"))
+                        .map(row -> row.substring(0, row.indexOf(',')))
+                        .forEach(expected::add);
             }
         }
-        expected.addAll(List.of(
-                "m5.xlarge",
-                "m5.2xlarge",
-                "m5.4xlarge",
-                "m5.8xlarge",
-                "m5.12xlarge",
-                "m5.16xlarge",
-                "m5.24xlarge"));
-        expected.addAll(List.of(
-                "t3.large",
-                "t3.xlarge",
-                "t3.2xlarge",
-                "t3a.micro",
-                "t3a.small",
-                "t3a.medium",
-                "t3a.large",
-                "t3a.xlarge",
-                "t3a.2xlarge"));
-        expected.addAll(List.of(
-                "c5.large",
-                "c5.xlarge",
-                "c5.2xlarge",
-                "c5.4xlarge",
-                "c5.9xlarge",
-                "c5.12xlarge",
-                "c5.18xlarge",
-                "c5.24xlarge",
-                "c4.large",
-                "c6i.large",
-                "c6i.xlarge",
-                "c6i.2xlarge",
-                "c6i.4xlarge"));
-        expected.addAll(List.of(
-                "m5d.large",
-                "m5d.xlarge",
-                "m5d.2xlarge",
-                "m5d.4xlarge",
-                "m6i.large",
-                "m6i.xlarge",
-                "m6i.2xlarge",
-                "m6i.4xlarge",
-                "m8i.large"));
-        expected.addAll(List.of(
-                "i3.large",
-                "i4i.metal",
-                "g4dn.2xlarge",
-                "p4d.24xlarge"));
-        expected.addAll(List.of("c8g.24xlarge", "c8g.48xlarge", "m8g.24xlarge", "m8g.48xlarge"));
         assertEquals(expected, instanceTypes);
     }
 
