@@ -858,13 +858,13 @@ public class CloudWatchMetricsJsonHandler {
         return Response.ok(objectMapper.createObjectNode()).build();
     }
 
-    /** The service speaks the Query protocol's ValidationError; JSON clients get ValidationException. */
+    /** The service speaks the Query protocol's ValidationError; JSON and CBOR bodies name it ValidationException. */
     private static void metricStreamsAsException(Runnable call) {
         try {
             call.run();
         } catch (AwsException e) {
             throw "ValidationError".equals(e.getErrorCode())
-                    ? new AwsException("ValidationException", e.getMessage(), e.getHttpStatus())
+                    ? CloudWatchMetricsException.validationError(e)
                     : e;
         }
     }

@@ -137,6 +137,7 @@ class CloudWatchMetricStreamsIntegrationTest {
                 .body("ErrorResponse.Error.Code", equalTo("ValidationError"))
                 .body("ErrorResponse.Error.Message", equalTo(message));
         json("StartMetricStreams", "{}").when().post("/").then().statusCode(400)
+                .header("x-amzn-query-error", equalTo("ValidationError;Sender"))
                 .body("__type", equalTo("ValidationException"))
                 .body("message", equalTo(message));
     }
@@ -151,6 +152,7 @@ class CloudWatchMetricStreamsIntegrationTest {
                 .body("ErrorResponse.Error.Code", equalTo("ValidationError"))
                 .body("ErrorResponse.Error.Message", equalTo(message));
         json("StopMetricStreams", "{\"Names\": [\"" + name + "\"]}").when().post("/").then().statusCode(400)
+                .header("x-amzn-query-error", equalTo("ValidationError;Sender"))
                 .body("__type", equalTo("ValidationException"))
                 .body("message", equalTo(message));
     }
