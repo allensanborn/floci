@@ -126,7 +126,7 @@ class IamPolicyStatementShapeIntegrationTest {
                 .formParam("PolicyDocument", "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\","
                         + "\"Resource\":\"*\"}]}"), "Policy statement must contain actions.");
         expectMalformed(iam("CreatePolicy").formParam("PolicyName", unique("shape-case"))
-                .formParam("PolicyDocument", CASE_VARIANT_EFFECT), "The policy failed legacy parsing");
+                .formParam("PolicyDocument", CASE_VARIANT_EFFECT), SYNTAX);
         // a lone statement object is a valid Statement
         String lone = "{\"Version\":\"2012-10-17\",\"Statement\":{\"Effect\":\"Allow\","
                 + "\"Action\":\"s3:ListBucket\",\"Resource\":\"*\"}}";

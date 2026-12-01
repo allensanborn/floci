@@ -3,7 +3,10 @@ package io.floci.aws.services.eks;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.RequestContext;
+import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.eks.model.Addon;
 import io.floci.aws.services.eks.model.AddonInfo;
@@ -16,6 +19,7 @@ import io.floci.aws.services.eks.model.Update;
 import io.floci.aws.services.eks.model.UpdateAddonRequest;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.model.IamRole;
+import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -259,6 +263,107 @@ class EksAddonServiceTest {
     }
 
     @Test
+    void updatesAreListedWhateverTheClustersStatus() {
+        Fixture fixture = fixture();
+        fixture.service.recordUpdate(fixture.cluster, "LoggingUpdate", List.of(), null);
+        fixture.cluster.setStatus(ClusterStatus.UPDATING);
+
+        assertEquals(1, fixture.service.listUpdateIds(fixture.cluster, null, null, null, null).items().size());
+    }
+
+    @Test
+    void updatesPageOldestFirstWhateverTheLexicalOrderOfTheirIds() {
+        Fixture fixture = fixture();
+        String prefix = fixture.cluster.getArn() + "/" + fixture.cluster.getCreatedAt() + "/";
+        // Created in the order z, m, a: oldest first is not the lexical order of the ids.
+        List<String> ids = List.of("z-update", "m-update", "a-update");
+        for (int i = 0; i < ids.size(); i++) {
+            fixture.updatesStorage.put(prefix + ids.get(i), new EksAddonService.StoredUpdate(
+                    new Update(ids.get(i), "Successful", "LoggingUpdate", List.of(), 1_700_000_000.0 + i, List.of()),
+                    null, null));
+        }
+
+        PaginatedResult<String> first = fixture.service.listUpdateIds(fixture.cluster, null, null, 2, null);
+        assertEquals(List.of("z-update", "m-update"), first.items());
+        PaginatedResult<String> second = fixture.service.listUpdateIds(fixture.cluster, null, null, 2, first.nextToken());
+        assertEquals(List.of("a-update"), second.items());
+    }
+
+    @Test
+    void anUpdateToAnAddonNamedWithSpacesIsListedUnderTheTrimmedName() {
+        Fixture fixture = fixture();
+        fixture.service.recordUpdate(fixture.cluster, "AddonUpdate", List.of(), " vpc-cni ");
+
+        assertEquals(1, fixture.service.listUpdateIds(fixture.cluster, "vpc-cni", null, null, null).items().size());
+        assertEquals(1, fixture.service.listUpdateIds(fixture.cluster, " VPC-CNI", null, null, null).items().size());
+        assertEquals(0, fixture.service.listUpdateIds(fixture.cluster, null, null, null, null).items().size());
+    }
+
+    @Test
+    void hasAddonFindsAnInstalledAddonWhateverTheCaseOfTheName() {
+        Fixture fixture = fixture();
+        fixture.cluster.setVersion("1.29");
+        fixture.service.create(fixture.cluster, new CreateAddonRequest(
+                "eks-pod-identity-agent", null, null, null, null, null, null, null));
+
+        assertTrue(fixture.service.hasAddon(fixture.cluster, " EKS-Pod-Identity-Agent "));
+        assertFalse(fixture.service.hasAddon(fixture.cluster, "coredns"));
+    }
+
+    /** The node asks whether the agent is stored when it starts, which can be while the cluster is not ACTIVE. */
+    @Test
+    void anAddonIsInstalledWhileItIsStoredWhateverTheClustersStatus() {
+        Fixture fixture = fixture();
+        fixture.cluster.setVersion("1.29");
+        fixture.service.create(fixture.cluster, new CreateAddonRequest(
+                "eks-pod-identity-agent", null, null, null, null, null, null, null));
+        Cluster sameName = new Cluster();
+        sameName.setName("test-cluster");
+        sameName.setArn(fixture.cluster.getArn());
+        sameName.setCreatedAt(Instant.parse("2026-09-21T12:00:00Z"));
+
+        assertTrue(fixture.service.isInstalled(fixture.cluster, "eks-pod-identity-agent"));
+        assertTrue(fixture.service.isInstalled(fixture.cluster, " EKS-Pod-Identity-Agent "));
+        assertFalse(fixture.service.isInstalled(fixture.cluster, "coredns"));
+        assertFalse(fixture.service.isInstalled(fixture.cluster, null));
+        assertFalse(fixture.service.isInstalled(null, "eks-pod-identity-agent"));
+        // A cluster recreated under the same name starts without the earlier one's add-ons.
+        assertFalse(fixture.service.isInstalled(sameName, "eks-pod-identity-agent"));
+
+        fixture.cluster.setStatus(ClusterStatus.UPDATING);
+        assertTrue(fixture.service.isInstalled(fixture.cluster, "eks-pod-identity-agent"));
+
+        fixture.cluster.setStatus(ClusterStatus.ACTIVE);
+        fixture.service.delete(fixture.cluster, "eks-pod-identity-agent", false);
+        assertFalse(fixture.service.isInstalled(fixture.cluster, "eks-pod-identity-agent"));
+    }
+
+    /**
+     * Restoring a cluster at startup asks whether an add-on is installed with no request, so the request context
+     * holds the default account; the add-on is still found in the cluster's account.
+     */
+    @Test
+    void anAddonIsFoundInTheClustersAccountWhateverTheRequestsAccount() {
+        RequestContext request = new RequestContext();
+        @SuppressWarnings("unchecked")
+        Instance<RequestContext> context = mock(Instance.class);
+        when(context.get()).thenReturn(request);
+        AccountAwareStorageBackend<EksAddonService.StoredAddon> storage =
+                new AccountAwareStorageBackend<>(new InMemoryStorage<>(), context, "000000000000");
+        Fixture fixture = fixture();
+        fixture.cluster.setVersion("1.29");
+        EksAddonService service = new EksAddonService(storage, new InMemoryStorage<>(), new InMemoryStorage<>(),
+                fixture.catalog(), fixture.iam(), fixture.podIdentityAssociations());
+
+        request.setAccountId(ACCOUNT);
+        service.create(fixture.cluster(), new CreateAddonRequest(
+                "eks-pod-identity-agent", null, null, null, null, null, null, null));
+        request.setAccountId("000000000000");
+
+        assertTrue(service.isInstalled(fixture.cluster(), "eks-pod-identity-agent"));
+    }
+
+    @Test
     void listAddonsWithPagination() {
         Fixture fixture = fixture();
         fixture.cluster.setVersion("1.29");
@@ -313,6 +418,28 @@ class EksAddonServiceTest {
 
         fixture.cluster.setCreatedAt(fixture.cluster.getCreatedAt().plusSeconds(10));
         assertTrue(fixture.service.list(fixture.cluster, null, null).addons().isEmpty());
+    }
+
+    @Test
+    void deletedAuthorizationArnIsHiddenFromReadsReplacedOnRecreationAndPurgedWithCluster() {
+        Fixture fixture = fixture();
+        fixture.cluster.setVersion("1.29");
+        CreateAddonRequest request = new CreateAddonRequest("vpc-cni", null, null, null, null, null, null, null);
+        String original = fixture.service.create(fixture.cluster, request).addonArn();
+        fixture.service.delete(fixture.cluster, "vpc-cni", false);
+        assertEquals(Optional.of(original), fixture.service.authorizationArn(fixture.cluster, "vpc-cni"));
+        assertTrue(fixture.service.list(fixture.cluster, null, null).addons().isEmpty());
+        assertThrows(AwsException.class, () -> fixture.service.describe(fixture.cluster, "vpc-cni"));
+        String replacement = fixture.service.create(fixture.cluster, request).addonArn();
+        assertNotEquals(original, replacement);
+        assertEquals(Optional.of(replacement), fixture.service.authorizationArn(fixture.cluster, "vpc-cni"));
+        fixture.service.delete(fixture.cluster, "vpc-cni", false);
+        Instant previousCreation = fixture.cluster.getCreatedAt();
+        fixture.cluster.setCreatedAt(previousCreation.plusSeconds(10));
+        assertTrue(fixture.service.authorizationArn(fixture.cluster, "vpc-cni").isEmpty());
+        fixture.cluster.setCreatedAt(previousCreation);
+        fixture.service.deleteClusterAddons(fixture.cluster);
+        assertTrue(fixture.service.authorizationArn(fixture.cluster, "vpc-cni").isEmpty());
     }
 
     @Test
@@ -732,7 +859,7 @@ class EksAddonServiceTest {
         InMemoryStorage<String, EksPodIdentityAssociationService.StoredAssociation> assocStorage = new InMemoryStorage<>();
         EksPodIdentityAssociationService podIdentityAssociations = new EksPodIdentityAssociationService(
                 assocStorage, iam, new RegionResolver("us-east-1", "000000000000"));
-        EksAddonService service = new EksAddonService(storage, updatesStorage, catalog, iam, podIdentityAssociations);
+        EksAddonService service = new EksAddonService(storage, updatesStorage, new InMemoryStorage<>(), catalog, iam, podIdentityAssociations);
 
         return new Fixture(cluster, iam, role, storage, updatesStorage, catalog, podIdentityAssociations, service);
     }
