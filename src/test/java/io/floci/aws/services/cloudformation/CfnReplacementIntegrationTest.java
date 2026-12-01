@@ -4,6 +4,7 @@ import io.floci.aws.services.cloudformation.model.Stack;
 import io.floci.aws.testing.AwsTestClients;
 import io.floci.aws.testing.CfnStackWaits;
 import io.floci.aws.testing.DockerAvailability;
+import io.floci.aws.testing.EcrRegistryWarmup;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
 import jakarta.inject.Inject;
@@ -114,6 +115,10 @@ class CfnReplacementIntegrationTest {
             "True", true, "repl-sng-b");
 
     private static final String EKS_CLUSTER = "\"RoleArn\": \"arn:aws:iam::000000000000:role/repl-eks\", ";
+    private static final String EKS_NODEGROUP_CLUSTER = "\"Cluster\": {\"Type\": \"AWS::EKS::Cluster\","
+            + " \"Properties\": {\"RoleArn\": \"arn:aws:iam::000000000000:role/repl-eks\"}}";
+    private static final String EKS_NODEGROUP = "\"ClusterName\": {\"Ref\": \"Cluster\"},"
+            + " \"Subnets\": [\"subnet-aaaa1111\"], ";
     private static final String SQS_TYPE = "AWS::SQS::Queue";
     private static final String S3_TYPE = "AWS::S3::Bucket";
     private static final String DDB_KEYS = "\"BillingMode\": \"PAY_PER_REQUEST\","
@@ -132,6 +137,18 @@ class CfnReplacementIntegrationTest {
 
     static Stream<Row> rows() {
         String app = appConfigApplication("replacement-orders");
+        String nameParam = json("'Name': {'Type': 'String', 'Default': 'repl-name-@V@'}");
+        String iotThingName = json("'ThingName': {'Ref': 'Name'}");
+        String iotPolicy = json("'PolicyName': {'Ref': 'Name'},"
+                + " 'PolicyDocument': {'Version': '2012-10-17',"
+                + " 'Statement': [{'Effect': 'Allow', 'Action': 'iot:Connect', 'Resource': '*'}]}");
+        String alarmByRef = json("'AlarmRule': 'TRUE', 'AlarmName': {'Ref': 'Name'}");
+        String ssmByRef = json("'Type': 'String', 'Value': 'v', 'Name': {'Ref': 'Name'}");
+        String scheduleGroupByRef = json("'Name': {'Ref': 'Name'}");
+        String scheduleQueue = json("'Queue': {'Type': 'AWS::SQS::Queue'}");
+        String schedule = json("'FlexibleTimeWindow': {'Mode': 'OFF'}, 'ScheduleExpression': 'rate(5 minutes)',"
+                + " 'Target': {'Arn': {'Fn::GetAtt': ['Queue', 'Arn']},"
+                + " 'RoleArn': {'Fn::Sub': 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/scheduler'}}");
         return Stream.of(
                 createOnlyRow("AppConfig profile Type", app, "", PROFILE_TYPE,
                         PROFILE + "\"LocationUri\": \"hosted\", \"Type\": \"AWS.Freeform\"",
@@ -180,6 +197,28 @@ class CfnReplacementIntegrationTest {
                         "Subject", "True", true, null),
                 createOnlyRow("ECR repository RepositoryName removed", "", "", "AWS::ECR::Repository",
                         "\"RepositoryName\": \"repl-ecr-named\"", "", "True", false, null),
+                createOnlyRow("IoT thing ThingName", "", nameParam, "AWS::IoT::Thing",
+                        iotThingName, iotThingName, "True", false, null),
+                createOnlyRow("IoT policy PolicyName", "", nameParam, "AWS::IoT::Policy",
+                        iotPolicy, iotPolicy, "True", false, null),
+                createOnlyRow("IoT thing ThingName removed", "", "", "AWS::IoT::Thing",
+                        "\"ThingName\": \"repl-iot-named\"", "", "True", false, null),
+                createOnlyRow("CloudWatch composite alarm AlarmName", "", nameParam,
+                        "AWS::CloudWatch::CompositeAlarm", alarmByRef, alarmByRef, "True", false, null),
+                createOnlyRow("CloudWatch composite alarm AlarmName removed", "", "", "AWS::CloudWatch::CompositeAlarm",
+                        json("'AlarmRule': 'TRUE', 'AlarmName': 'repl-alarm-named'"), json("'AlarmRule': 'TRUE'"),
+                        "True", false, null),
+                createOnlyRow("SSM parameter Name", "", nameParam, "AWS::SSM::Parameter",
+                        ssmByRef, ssmByRef, "True", false, null),
+                createOnlyRow("SSM parameter Name removed", "", "", "AWS::SSM::Parameter",
+                        json("'Type': 'String', 'Value': 'v', 'Name': '/repl/ssm-named'"),
+                        json("'Type': 'String', 'Value': 'v'"), "True", false, null),
+                createOnlyRow("Scheduler schedule group Name", "", nameParam, "AWS::Scheduler::ScheduleGroup",
+                        scheduleGroupByRef, scheduleGroupByRef, "True", false, null),
+                createOnlyRow("Scheduler schedule group Name removed", "", "", "AWS::Scheduler::ScheduleGroup",
+                        json("'Name': 'repl-group-named'"), "", "True", false, null),
+                createOnlyRow("Scheduler schedule Name removed", scheduleQueue, "", "AWS::Scheduler::Schedule",
+                        schedule + json(", 'Name': 'repl-schedule-named'"), schedule, "True", false, null),
                 createOnlyRow("DynamoDB table explicit TableName removed", "", "", "AWS::DynamoDB::Table",
                         DDB_KEYS + ", \"TableName\": \"repl-ddb-removed\"", DDB_KEYS, "True", false, null),
                 new Row("log group given a Properties block that sets its name",
@@ -252,6 +291,16 @@ class CfnReplacementIntegrationTest {
                         "\"RoleArn\": \"arn:aws:iam::000000000000:role/repl-eks-@V@\"",
                         "\"RoleArn\": \"arn:aws:iam::000000000000:role/repl-eks-@V@\"",
                         "True", false, null),
+                createOnlyRow("EKS nodegroup Tags", EKS_NODEGROUP_CLUSTER, "", "AWS::EKS::Nodegroup",
+                        EKS_NODEGROUP + "\"NodeRole\": \"arn:aws:iam::000000000000:role/repl-ng\","
+                                + " \"Tags\": [{\"Key\": \"team\", \"Value\": \"@V@\"}]",
+                        EKS_NODEGROUP + "\"NodeRole\": \"arn:aws:iam::000000000000:role/repl-ng\","
+                                + " \"Tags\": [{\"Key\": \"team\", \"Value\": \"@V@\"}]",
+                        "False", false, null),
+                createOnlyRow("EKS nodegroup NodeRole", EKS_NODEGROUP_CLUSTER, "", "AWS::EKS::Nodegroup",
+                        EKS_NODEGROUP + "\"NodeRole\": \"arn:aws:iam::000000000000:role/repl-ng-@V@\"",
+                        EKS_NODEGROUP + "\"NodeRole\": \"arn:aws:iam::000000000000:role/repl-ng-@V@\"",
+                        "True", false, null),
                 new Row("deployed parameter renamed, same value",
                         locationStack(stringParameter("NameA", HOSTED), "", REF_A, "d"),
                         locationStack(stringParameter("NameB", HOSTED), "", REF_B, "e"),
@@ -277,6 +326,9 @@ class CfnReplacementIntegrationTest {
     void aChangeSetReportsReplacementExactlyWhenTheUpdateChangesThePhysicalId(Row row) throws Exception {
         if (row.needsDocker()) {
             Assumptions.assumeTrue(DockerAvailability.isAvailable(), "Docker is required for the cache data plane");
+        }
+        if (row.before().contains("\"AWS::ECR::Repository\"")) {
+            EcrRegistryWarmup.warm();
         }
         String stack = "repl-" + Long.toString(System.nanoTime(), 36);
         try (CloudFormationClient client = AwsTestClients.create(
@@ -644,6 +696,7 @@ class CfnReplacementIntegrationTest {
 
     @Test
     void aRenamedEcrRepositoryLeavesNoRepositoryUnderTheOldName() throws Exception {
+        EcrRegistryWarmup.warm();
         String suffix = Long.toString(System.nanoTime(), 36);
         String stack = "repl-ecr-" + suffix;
         String first = "repl-ecr-a-" + suffix;
@@ -676,6 +729,7 @@ class CfnReplacementIntegrationTest {
     @Test
     void aRenamedEcrRepositoryThatStillHoldsAnImageIsKept() throws Exception {
         Assumptions.assumeTrue(DockerAvailability.isAvailable(), "Docker is required for the registry data plane");
+        EcrRegistryWarmup.warm();
         String suffix = Long.toString(System.nanoTime(), 36);
         String stack = "repl-ecr-full-" + suffix;
         String first = "repl-ecr-full-a-" + suffix;

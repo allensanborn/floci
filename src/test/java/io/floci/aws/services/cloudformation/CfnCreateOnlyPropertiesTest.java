@@ -30,7 +30,7 @@ class CfnCreateOnlyPropertiesTest {
     @Test
     void s3VectorsCreateOnlyPropertiesMatchTheRegistrySchemas() {
         assertEquals(Set.of("DataType", "Dimension", "DistanceMetric", "EncryptionConfiguration", "IndexName",
-                        "MetadataConfiguration", "VectorBucketArn", "VectorBucketName"),
+                        "MetadataConfiguration/NonFilterableMetadataKeys", "VectorBucketArn", "VectorBucketName"),
                 CfnCreateOnlyProperties.getCreateOnlyProperties("AWS::S3Vectors::Index"));
         assertEquals(Set.of("VectorBucketName", "EncryptionConfiguration"),
                 CfnCreateOnlyProperties.getCreateOnlyProperties("AWS::S3Vectors::VectorBucket"));
@@ -38,6 +38,25 @@ class CfnCreateOnlyPropertiesTest {
         assertTrue(CfnCreateOnlyProperties.isCreateOnly("AWS::S3Vectors::VectorBucket", "EncryptionConfiguration"));
         assertFalse(CfnCreateOnlyProperties.isCreateOnly("AWS::S3Vectors::Index", "Tags"));
         assertFalse(CfnCreateOnlyProperties.isCreateOnly("AWS::S3Vectors::VectorBucket", "Tags"));
+    }
+
+    @Test
+    void healthCheckEndpointTypeChangesRequireReplacement() throws IOException {
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode previous = mapper.readTree("""
+                {"HealthCheckConfig":{"EndpointType":"first","Port":80}}
+                """);
+        JsonNode endpointChanged = mapper.readTree("""
+                {"HealthCheckConfig":{"EndpointType":"second","Port":80}}
+                """);
+        JsonNode portChanged = mapper.readTree("""
+                {"HealthCheckConfig":{"EndpointType":"first","Port":443}}
+                """);
+
+        assertTrue(CfnCreateOnlyProperties.createOnlyValueChanged(
+                "AWS::Route53::HealthCheck", previous, endpointChanged));
+        assertFalse(CfnCreateOnlyProperties.createOnlyValueChanged(
+                "AWS::Route53::HealthCheck", previous, portChanged));
     }
 
     @Test
