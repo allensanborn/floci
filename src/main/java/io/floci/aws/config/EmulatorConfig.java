@@ -4065,6 +4065,9 @@ public interface EmulatorConfig {
         /** Optional full EC2 catalog file for locally built guest images. */
         Optional<String> imageCatalogPath();
 
+        /** Optional YAML file whose images are added to the catalog, replacing entries with the same imageId. */
+        Optional<String> imageCatalogOverlayPath();
+
         /** Optional JSON file of additional regional AWS-managed prefix lists. */
         Optional<String> managedPrefixListCatalogPath();
 

@@ -1863,6 +1863,20 @@ This setting does not install, start or authenticate kubelet, or set up worker
 networking. The image and its bootstrap configuration must do that. If kubelet
 fails to join, Floci will not synthesize a Ready Node to hide the failure.
 
+### Image catalog overlay
+
+Set `FLOCI_SERVICES_EC2_IMAGE_CATALOG_OVERLAY_PATH`
+(`floci.services.ec2.image-catalog-overlay-path`) to a YAML file in the same schema to
+add images to the catalog instead of replacing it. The base is the bundled catalog, or
+the file named by `image-catalog-path` when that is set, in which case the overlay is
+layered on that file and not on the bundled catalog. An overlay entry whose `imageId`
+matches a base entry replaces it whole, so it must restate any `publicParameterNames`
+and `aliases` it wants to keep; otherwise that image's `/aws/service/...` SSM names stop
+resolving. Any other entry is appended. `defaultDockerImage`
+is optional in the overlay and overrides the base value when present. The merged catalog
+is validated as usual, so an alias or public parameter name used by two images fails.
+A missing or invalid overlay file fails on first catalog use, like `image-catalog-path`.
+
 ### Public IPv4 addresses
 
 Whether an instance has an automatic public IPv4 address is decided by the same rule with and
