@@ -392,7 +392,7 @@ class IamPolicyDocumentWriteIntegrationTest {
                     .formParam("PolicyDocument", document),
                     "Syntax errors in policy.");
             expectMalformed(inlinePolicyWrite(userName, "write-effect-wording", document),
-                    document == undefined ? "Syntax errors in policy." : "The policy failed legacy parsing");
+                    document.equals(undefined) ? "Syntax errors in policy." : "The policy failed legacy parsing");
         }
     }
 
