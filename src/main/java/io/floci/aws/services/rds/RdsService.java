@@ -3022,7 +3022,11 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
             throw new AwsException("InvalidDBClusterStateFault",
                     "DB cluster " + clusterId + " is not available.", 400);
         }
-        if (cluster.getEngine() != DatabaseEngine.POSTGRES) {
+        // A cluster with no container (mock mode, or no Docker daemon) has no data to dump, so any engine gets a
+        // metadata snapshot with an empty dump. With a container only the Postgres dump exists, and it fails
+        // rather than snapshot a database empty; an empty snapshot of a real MySQL database would lose its data.
+        boolean live = !config.services().rds().mock() && cluster.getContainerId() != null;
+        if (live && cluster.getEngine() != DatabaseEngine.POSTGRES) {
             throw new AwsException("InvalidDBClusterStateFault",
                     "Operation CreateDBClusterSnapshot is not supported for engine " + cluster.getEngine() + ".", 400);
         }
@@ -3031,7 +3035,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
         snapshot.setTags(tags != null ? new LinkedHashMap<>(tags) : new LinkedHashMap<>());
 
         String sqlDump = "";
-        if (!config.services().rds().mock()) {
+        if (live) {
             try {
                 sqlDump = containerManager.createPostgresSnapshot(cluster.getContainerId(), cluster.getMasterUsername());
             } catch (Exception e) {
@@ -3192,7 +3196,8 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
             cluster.getTags().putAll(tags);
             putClusterForScope(accountId, effectiveRegion, clusterId, cluster);
         }
-        if (!config.services().rds().mock()) {
+        // An empty dump is a snapshot of a cluster that had no container: there is nothing to restore.
+        if (!config.services().rds().mock() && !sqlDump.isEmpty()) {
             try {
                 containerManager.restorePostgresSnapshot(cluster.getContainerId(), cluster.getMasterUsername(), sqlDump);
             } catch (Exception e) {
@@ -3399,7 +3404,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
         }
         return Optional.ofNullable(findClusterSnapshotForScope(accountId, region, snapshotId))
                 .orElseThrow(() -> new AwsException("DBClusterSnapshotNotFoundFault",
-                        "DBClusterSnapshot " + snapshotId + " not found.", 404));
+                        "DBClusterSnapshot not found: " + snapshotId, 404));
     }
 
     private static void requireClusterSnapshotAvailable(DbClusterSnapshot snapshot, String operation) {
@@ -3493,7 +3498,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
         if (clusterSnapshot) {
             if (!ours) {
                 throw new AwsException("DBClusterSnapshotNotFoundFault",
-                        "DBClusterSnapshot " + snapshotId + " not found.", 404);
+                        "DBClusterSnapshot not found: " + snapshotId, 404);
             }
             DbClusterSnapshot snapshot = requireClusterSnapshot(accountId, effectiveRegion, snapshotId);
             requireExportable(snapshot.getStatus(), snapshot.getEngine(), sourceArn);
