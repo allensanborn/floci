@@ -410,9 +410,7 @@ public class CodeDeployService {
 
     public void deleteApplication(String region, String name) {
         // AWS: DeleteApplication on an unknown name succeeds (no not-found error in its model).
-        if (applicationsFor(region).remove(name) == null) {
-            return;
-        }
+        applicationsFor(region).remove(name);
         persistRegion(applications, region);
         tags.remove(applicationArn(region, name));
         // As on AWS, the application's deployment groups go with it.

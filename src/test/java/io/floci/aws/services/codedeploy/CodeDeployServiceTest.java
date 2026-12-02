@@ -137,7 +137,7 @@ class CodeDeployServiceTest {
     }
 
     @Test
-    void onPremisesRegistrationAndDeregistrationUseTheDeploymentClock() {
+    void onPremisesRegistrationUsesTheDeploymentClock() {
         Clock clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
         CodeDeployService target = newService(Duration.ofHours(1), clock);
         double registered = EpochSeconds.fromInstant(clock.instant());
