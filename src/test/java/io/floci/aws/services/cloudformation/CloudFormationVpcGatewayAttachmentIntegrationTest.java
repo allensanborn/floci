@@ -135,10 +135,10 @@ class CloudFormationVpcGatewayAttachmentIntegrationTest {
         // The superseded pair is released.
         if (!oldIgw.equals(newIgw)) {
             String oldIgwId = physicalIdByLogicalId(resourcesXml, oldIgw);
-            assertThat(igwBody(oldIgwId), not(containsString(vpcId)));
+            assertThat(existingIgwBody(oldIgwId), not(containsString(vpcId)));
         } else {
             String oldVpcId = physicalIdByLogicalId(resourcesXml, oldVpc);
-            assertThat(igwBody(igwId), not(containsString(oldVpcId)));
+            assertThat(existingIgwBody(igwId), not(containsString(oldVpcId)));
         }
     }
 
@@ -229,6 +229,11 @@ class CloudFormationVpcGatewayAttachmentIntegrationTest {
         boolean notFound = response.statusCode() == 400 && body.contains("InvalidInternetGatewayID.NotFound");
         assertThat("DescribeInternetGateways " + igwId + ": " + body, response.statusCode() == 200 || notFound);
         return body;
+    }
+
+    /** The describe body of a gateway that must still exist: anything but 200 fails. */
+    private static String existingIgwBody(String igwId) {
+        return describeIgw(igwId).then().statusCode(200).extract().asString();
     }
 
     private static Response describeIgw(String igwId) {
