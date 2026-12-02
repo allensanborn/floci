@@ -135,10 +135,10 @@ class CloudFormationVpcGatewayAttachmentIntegrationTest {
         // The superseded pair is released.
         if (!oldIgw.equals(newIgw)) {
             String oldIgwId = physicalIdByLogicalId(resourcesXml, oldIgw);
-            assertThat(describeIgw(oldIgwId).then().extract().asString(), not(containsString(vpcId)));
+            assertThat(igwBody(oldIgwId), not(containsString(vpcId)));
         } else {
             String oldVpcId = physicalIdByLogicalId(resourcesXml, oldVpc);
-            assertThat(describeIgw(igwId).then().extract().asString(), not(containsString(oldVpcId)));
+            assertThat(igwBody(igwId), not(containsString(oldVpcId)));
         }
     }
 
@@ -204,7 +204,7 @@ class CloudFormationVpcGatewayAttachmentIntegrationTest {
         long deadline = System.currentTimeMillis() + 10_000;
         while (System.currentTimeMillis() < deadline) {
             // Once the gateway is deleted, describing it by id is NotFound, as AWS answers.
-            xml = describeIgw(igwId).then().extract().asString();
+            xml = igwBody(igwId);
             if (!xml.contains(vpcId)) {
                 return xml;
             }
@@ -220,6 +220,15 @@ class CloudFormationVpcGatewayAttachmentIntegrationTest {
             Thread.currentThread().interrupt();
             throw new AssertionError("interrupted while awaiting an asynchronous stack operation", e);
         }
+    }
+
+    /** The describe body, accepting only a found gateway or the NotFound a deleted one answers; anything else fails. */
+    private static String igwBody(String igwId) {
+        Response response = describeIgw(igwId);
+        String body = response.then().extract().asString();
+        boolean notFound = response.statusCode() == 400 && body.contains("InvalidInternetGatewayID.NotFound");
+        assertThat("DescribeInternetGateways " + igwId + ": " + body, response.statusCode() == 200 || notFound);
+        return body;
     }
 
     private static Response describeIgw(String igwId) {
