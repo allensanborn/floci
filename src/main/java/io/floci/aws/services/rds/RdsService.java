@@ -3022,10 +3022,10 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
             throw new AwsException("InvalidDBClusterStateFault",
                     "DB cluster " + clusterId + " is not available.", 400);
         }
-        // Mock mode has no data to dump, so any engine gets a metadata snapshot with an empty dump. Outside it
-        // only the Postgres dump exists, and a cluster whose container is down (no Docker daemon after a restart)
-        // may still have a volume of data, so the dump fails rather than snapshot it empty, as for an instance.
-        boolean live = !config.services().rds().mock();
+        // A cluster with no container (mock mode, or no Docker daemon) has no data to dump, so any engine gets a
+        // metadata snapshot with an empty dump. With a container only the Postgres dump exists, and it fails
+        // rather than snapshot a database empty; an empty snapshot of a real MySQL database would lose its data.
+        boolean live = !config.services().rds().mock() && cluster.getContainerId() != null;
         if (live && cluster.getEngine() != DatabaseEngine.POSTGRES) {
             throw new AwsException("InvalidDBClusterStateFault",
                     "Operation CreateDBClusterSnapshot is not supported for engine " + cluster.getEngine() + ".", 400);

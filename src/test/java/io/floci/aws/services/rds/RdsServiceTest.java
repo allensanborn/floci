@@ -8789,9 +8789,10 @@ class RdsServiceTest {
     }
 
     @Test
-    void clusterSnapshotOfAClusterWhoseContainerIsDownIsRefusedNotTakenEmpty() {
-        createClusterWithoutContainer("down-cluster", "aurora-postgresql");
-        when(config.services().rds().mock()).thenReturn(false);
+    void clusterSnapshotOfAClusterWhoseDumpFailsIsRefusedNotTakenEmpty() {
+        DbCluster cluster = rdsService.createDbCluster("down-cluster", "aurora-postgresql", "16.3",
+                "admin", "password", "dbname", false, null);
+        assertNotNull(cluster.getContainerId());
         when(containerManager.createPostgresSnapshot(any(), any())).thenThrow(new IllegalStateException("no container"));
 
         AwsException refused = assertThrows(AwsException.class,
@@ -8799,6 +8800,18 @@ class RdsServiceTest {
 
         assertEquals("InvalidDBClusterStateFault", refused.getErrorCode());
         assertTrue(rdsService.describeDbClusterSnapshots(null, null, null).isEmpty());
+    }
+
+    @Test
+    void clusterSnapshotOfAMysqlClusterWithNoContainerOutsideMockModeHoldsNoData() {
+        createClusterWithoutContainer("bare-mysql", "aurora-mysql");
+        when(config.services().rds().mock()).thenReturn(false);
+
+        DbClusterSnapshot snapshot = rdsService.createDbClusterSnapshot("bare-snap", "bare-mysql", Map.of());
+
+        assertEquals("available", snapshot.getStatus());
+        assertEquals(1, rdsService.describeDbClusterSnapshots("bare-snap", null, null).size());
+        verify(containerManager, never()).createPostgresSnapshot(any(), any());
     }
 
     @Test
