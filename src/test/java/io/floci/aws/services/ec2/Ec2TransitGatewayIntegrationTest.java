@@ -155,8 +155,8 @@ class Ec2TransitGatewayIntegrationTest {
             .formParam("TransitGatewayIds.1", transitGatewayId)
             .header("Authorization", AUTH_HEADER)
         .when().post("/")
-        .then().statusCode(400)
-            .body("Response.Errors.Error.Code", equalTo("InvalidTransitGatewayID.NotFound"));
+        .then().statusCode(200)
+            .body("DescribeTransitGatewaysResponse.transitGatewaySet.item.state", equalTo("deleted"));
 
         // The gateway created in the options test is untouched by this delete.
         given()

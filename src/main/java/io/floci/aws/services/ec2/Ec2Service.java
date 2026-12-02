@@ -2966,7 +2966,15 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     List<TransitGateway> describeTransitGateways(String region, List<String> transitGatewayIds,
                                                  List<Map.Entry<String, List<String>>> filters) {
         transitGatewayIds.forEach(Ec2Service::requireWellFormedTransitGatewayId);
-        List<TransitGateway> all = visibleTransitGateways(region);
+        List<TransitGateway> all = new ArrayList<>(visibleTransitGateways(region));
+        // A deleted gateway stays describable by id, in state deleted; unfiltered it is gone.
+        for (String transitGatewayId : transitGatewayIds) {
+            TransitGateway deleted =
+                    deletedTransitGateways.get(callerAccountId() + "::" + key(region, transitGatewayId));
+            if (deleted != null && all.stream().noneMatch(g -> g.getTransitGatewayId().equals(transitGatewayId))) {
+                all.add(deleted);
+            }
+        }
 
         for (String transitGatewayId : transitGatewayIds) {
             if (all.stream().noneMatch(gateway -> gateway.getTransitGatewayId().equals(transitGatewayId))) {
@@ -3344,12 +3352,20 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     /**
-     * TransitGatewayMaxResults is 5 to 1000 in the EC2 model. AWS answers InvalidParameterValue for
-     * a value outside it, and the message ends in a space with no range after it. Null means the
-     * request left it out.
+     * TransitGatewayMaxResults is 5 to 1000 in the EC2 model. Above it AWS answers
+     * InvalidParameterValue with no range in the message; 1 to 4 is InvalidMaxResults and zero or
+     * a negative value InvalidParameter, each in its own wording. Null means the request left it out.
      */
     public static void requireTransitGatewayMaxResults(Integer maxResults) {
-        if (maxResults != null && (maxResults < 5 || maxResults > 1000)) {
+        if (maxResults != null && maxResults < 1) {
+            throw new AwsException("InvalidParameter",
+                    "value " + maxResults + " for MaxResults is less than required minimum 5", 400);
+        }
+        if (maxResults != null && maxResults < 5) {
+            throw new AwsException("InvalidMaxResults", "Value ( " + maxResults
+                    + " ) for parameter maxResults is invalid. Expecting a value greater than or equal to 5.", 400);
+        }
+        if (maxResults != null && maxResults > 1000) {
             throw new AwsException("InvalidParameterValue",
                     "Value (" + maxResults + ") for parameter MaxResults is invalid. ", 400);
         }

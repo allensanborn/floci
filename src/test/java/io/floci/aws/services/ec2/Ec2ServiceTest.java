@@ -9340,9 +9340,9 @@ class Ec2ServiceTest {
 
         assertEquals("deleted", deleted.getState());
         assertTrue(routeTables.scan(k -> true).isEmpty(), "the default route table goes with the gateway");
-        AwsException gone = assertThrows(AwsException.class,
-                () -> service.describeTransitGateways("us-east-1", List.of(id), Map.of()));
-        assertEquals("InvalidTransitGatewayID.NotFound", gone.getErrorCode());
+        assertEquals("deleted",
+                service.describeTransitGateways("us-east-1", List.of(id), Map.of()).get(0).getState());
+        assertTrue(service.describeTransitGateways("us-east-1", List.of(), Map.of()).isEmpty());
     }
 
     /**

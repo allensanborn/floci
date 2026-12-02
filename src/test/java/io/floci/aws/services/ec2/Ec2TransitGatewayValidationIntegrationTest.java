@@ -73,8 +73,10 @@ class Ec2TransitGatewayValidationIntegrationTest {
             call(action, "MaxResults", "1000").statusCode(200);
             refused(call(action, "MaxResults", "100000"), "InvalidParameterValue",
                     "Value (100000) for parameter MaxResults is invalid. ");
-            refused(call(action, "MaxResults", "4"), "InvalidParameterValue",
-                    "Value (4) for parameter MaxResults is invalid. ");
+            refused(call(action, "MaxResults", "4"), "InvalidMaxResults",
+                    "Value ( 4 ) for parameter maxResults is invalid. Expecting a value greater than or equal to 5.");
+            refused(call(action, "MaxResults", "0"), "InvalidParameter",
+                    "value 0 for MaxResults is less than required minimum 5");
         }
     }
 
@@ -151,6 +153,19 @@ class Ec2TransitGatewayValidationIntegrationTest {
                 "Cannot accept " + attachmentId + " as the source of the peering request.");
 
         Assertions.assertEquals("pendingAcceptance", peeringState(attachmentId));
+    }
+
+    @Test
+    void aDeletedGatewayIsStillDescribedByIdButNotInTheUnfilteredList() {
+        String gateway = createGateway();
+        call("DeleteTransitGateway", "TransitGatewayId", gateway).statusCode(200);
+
+        call("DescribeTransitGateways", "TransitGatewayIds.1", gateway).statusCode(200)
+                .body("DescribeTransitGatewaysResponse.transitGatewaySet.item.transitGatewayId", equalTo(gateway))
+                .body("DescribeTransitGatewaysResponse.transitGatewaySet.item.state", equalTo("deleted"));
+        call("DescribeTransitGateways").statusCode(200)
+                .body("DescribeTransitGatewaysResponse.transitGatewaySet.item.findAll "
+                        + "{ it.transitGatewayId == '" + gateway + "' }.size()", equalTo(0));
     }
 
     @Test

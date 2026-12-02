@@ -561,8 +561,8 @@ class Ec2TransitGatewayPeeringAttachmentIntegrationTest {
             .formParam("TransitGatewayIds.1", victimTgw)
             .header("Authorization", EAST)
         .when().post("/")
-        .then().statusCode(400)
-            .body("Response.Errors.Error.Code", equalTo("InvalidTransitGatewayID.NotFound"));
+        .then().statusCode(200)
+            .body("DescribeTransitGatewaysResponse.transitGatewaySet.item.state", equalTo("deleted"));
 
         given()
             .formParam("Action", "DeleteTransitGatewayPeeringAttachment")
