@@ -105,6 +105,23 @@ class Ec2InternetGatewayDependencyIntegrationTest {
     }
 
     @Test
+    void missingRequiredIdsAre400MissingParameterAndAnUnknownVpcIsNotFoundOnDetach() {
+        for (String action : new String[] {"DeleteInternetGateway", "AttachInternetGateway", "DetachInternetGateway"}) {
+            ec2(action, "000000000000", "us-east-1").formParam("VpcId", vpc("198.51.107.0/24"))
+                    .when().post("/").then().statusCode(400)
+                    .body("Response.Errors.Error.Code", equalTo("MissingParameter"))
+                    .body("Response.Errors.Error.Message",
+                            equalTo("The request must contain the parameter InternetGatewayId"));
+        }
+        ec2("AttachInternetGateway", "000000000000", "us-east-1").formParam("InternetGatewayId", igw())
+                .when().post("/").then().statusCode(400)
+                .body("Response.Errors.Error.Code", equalTo("MissingParameter"));
+        String gw = igw();
+        call("DetachInternetGateway", gw, "vpc-0123456789abcdef0", 400, "InvalidVpcID.NotFound",
+                "The vpc ID 'vpc-0123456789abcdef0' does not exist");
+    }
+
+    @Test
     void validationIsAnsweredBeforeDryRun() {
         String vpc1 = vpc("198.51.105.0/24");
         String vpc2 = vpc("198.51.106.0/24");
