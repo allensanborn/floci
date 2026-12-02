@@ -63,7 +63,7 @@ public final class SecurityGroupPolicy {
         return true;
     }
 
-    static String normalizeProtocol(String protocol) {
+    public static String normalizeProtocol(String protocol) {
         if (protocol == null) {
             return null;
         }

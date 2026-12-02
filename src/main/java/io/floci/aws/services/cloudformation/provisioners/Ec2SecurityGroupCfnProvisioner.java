@@ -9,6 +9,7 @@ import io.floci.aws.core.common.AwsException;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.ec2.Ec2Service;
+import io.floci.aws.services.ec2.SecurityGroupPolicy;
 import io.floci.aws.services.ec2.model.IpPermission;
 import io.floci.aws.services.ec2.model.IpRange;
 import io.floci.aws.services.ec2.model.Ipv6Range;
@@ -415,7 +416,7 @@ public class Ec2SecurityGroupCfnProvisioner implements CfnResourceProvisioner {
      */
     private static String permissionKey(IpPermission p, UnaryOperator<String> peerGroupId) {
         return String.join("|",
-                String.valueOf(p.getIpProtocol()),
+                String.valueOf(SecurityGroupPolicy.normalizeProtocol(p.getIpProtocol())),
                 String.valueOf(p.getFromPort()),
                 String.valueOf(p.getToPort()),
                 p.getIpRanges().stream().map(IpRange::getCidrIp).filter(Objects::nonNull).sorted()

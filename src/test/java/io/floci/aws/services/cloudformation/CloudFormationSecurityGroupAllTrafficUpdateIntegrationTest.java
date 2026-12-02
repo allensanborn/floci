@@ -62,12 +62,12 @@ class CloudFormationSecurityGroupAllTrafficUpdateIntegrationTest {
                     .outputValue();
             Set<String> before = ruleIds(ec2, groupId);
 
-            // The first added rule is valid and lands; its twin, spelled with the protocol number, is refused as a duplicate, so the rollback finds
-            // one authorized rule present and one never added.
+            // The new rule lands, then the reserved aws: tag is refused, so the rollback has to take
+            // the rule back out to leave the group as it was.
             cfn.updateStack(r -> r.stackName(stackName).templateBody(partial("""
                     ,
-                    {"IpProtocol": "tcp", "FromPort": 81, "ToPort": 81, "CidrIp": "10.8.0.0/16"},
-                    {"IpProtocol": "6", "FromPort": 81, "ToPort": 81, "CidrIp": "10.8.0.0/16"}""")));
+                    {"IpProtocol": "tcp", "FromPort": 81, "ToPort": 81, "CidrIp": "10.8.0.0/16"}""",
+                    ", \"Tags\": [{\"Key\": \"aws:reserved\", \"Value\": \"x\"}]")));
             CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_ROLLBACK_COMPLETE");
 
             assertEquals(before, ruleIds(ec2, groupId));
@@ -79,6 +79,10 @@ class CloudFormationSecurityGroupAllTrafficUpdateIntegrationTest {
     }
 
     private static String partial(String more) {
+        return partial(more, "");
+    }
+
+    private static String partial(String more, String tags) {
         return """
                 {
                   "Resources": {
@@ -87,11 +91,11 @@ class CloudFormationSecurityGroupAllTrafficUpdateIntegrationTest {
                       "GroupDescription": "partial", "VpcId": {"Ref": "Vpc"},
                       "SecurityGroupIngress": [
                         {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "CidrIp": "10.1.0.0/16"}%s
-                      ]}}
+                      ]%s}}
                   },
                   "Outputs": {"GroupId": {"Value": {"Ref": "Group"}}}
                 }
-                """.formatted(more);
+                """.formatted(more, tags);
     }
 
     private static Set<String> ruleIds(Ec2Client ec2, String groupId) {
