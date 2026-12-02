@@ -107,7 +107,7 @@ public class AmazonMqConfigurationService {
             throw new AwsException("BadRequestException", "Data must be base64 encoded.", 400);
         }
         synchronized (lock) {
-            if (deleted.contains(regionResolver.getAccountId() + ":" + id)) {
+            if (deleted.contains(tombstone(id))) {
                 throw new AwsException("ConflictException", "Concurrent update to Configuration [" + id
                         + "]. Retry to create a new revision.", 409);
             }
@@ -120,11 +120,15 @@ public class AmazonMqConfigurationService {
         }
     }
 
+    private String tombstone(String id) {
+        return regionResolver.getAccountId() + ":" + regionResolver.getRegion() + ":" + id;
+    }
+
     public void delete(String id) {
         synchronized (lock) {
             describe(id);
             storage.delete(id);
-            deleted.add(regionResolver.getAccountId() + ":" + id);
+            deleted.add(tombstone(id));
         }
     }
 

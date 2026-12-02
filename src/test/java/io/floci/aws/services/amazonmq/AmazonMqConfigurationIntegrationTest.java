@@ -260,6 +260,19 @@ class AmazonMqConfigurationIntegrationTest {
     }
 
     @Test
+    void deletedIdTombstoneIsScopedByRegion() {
+        String id = create("mq-cfg-gone-region");
+        signedFor("mq").when().delete("/v1/configurations/{id}", id).then().statusCode(200);
+        String body = "{\"data\": \"" + b64("<broker/>") + "\"}";
+        signedFor("mq", "eu-west-1").body(body)
+        .when().put("/v1/configurations/{id}", id).then().statusCode(404)
+            .body("__type", equalTo("NotFoundException"));
+        signedFor("mq").body(body)
+        .when().put("/v1/configurations/{id}", id).then().statusCode(409)
+            .body("__type", equalTo("ConflictException"));
+    }
+
+    @Test
     void invalidNameMessageMatchesAws() {
         signedFor("mq").body("{\"name\": \"bad name!\", \"engineType\": \"ACTIVEMQ\"}")
         .when().post("/v1/configurations").then().statusCode(400)
