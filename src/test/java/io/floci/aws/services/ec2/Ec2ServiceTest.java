@@ -1,6 +1,7 @@
 package io.floci.aws.services.ec2;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.ListNetworksCmd;
 import io.floci.aws.config.EmulatorConfig;
@@ -15,6 +16,10 @@ import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.cloudformation.model.StackResource;
+import io.floci.aws.services.cloudformation.provisioners.Ec2SecurityGroupRuleCfnProvisioner;
+import io.floci.aws.services.cloudformation.provisioners.ProvisionContext;
+import io.floci.aws.services.cloudformation.provisioners.ProvisionContexts;
 import io.floci.aws.services.ec2.model.Address;
 import io.floci.aws.services.ec2.model.BlockDeviceMapping;
 import io.floci.aws.services.ec2.model.EbsBlockDevice;
@@ -11828,6 +11833,33 @@ class Ec2ServiceTest {
                 .getFirst().getIpPermissions().clear();
 
         assertTrue(service.unchangedRule("us-east-1", ruleId, groupId, cidrPermission("tcp", 22, 22)).isEmpty());
+    }
+
+    @Test
+    void reprovisioningARuleWhosePermissionTheGroupDroppedKeepsTheFreshPermission() throws Exception {
+        Ec2Service service = mockModeService();
+        String vpcId = service.createVpc("us-east-1", "10.79.0.0/16", false).getVpcId();
+        String groupId = service.createSecurityGroup("us-east-1", "tf", "x", vpcId).getGroupId();
+        String ruleId = service.authorizeSecurityGroupIngress("us-east-1", groupId,
+                List.of(cidrPermission("tcp", 22, 22))).getFirst().getSecurityGroupRuleId();
+        service.describeSecurityGroups("us-east-1", List.of(groupId), List.of(), Map.of())
+                .getFirst().getIpPermissions().clear();
+        StackResource resource = new StackResource();
+        resource.setLogicalId("Ssh");
+        resource.setResourceType("AWS::EC2::SecurityGroupIngress");
+        resource.setPhysicalId(ruleId);
+        resource.setAttributes(new HashMap<>());
+
+        new Ec2SecurityGroupRuleCfnProvisioner(service).provision(resource, new ObjectMapper().readTree(
+                "{\"GroupId\": \"" + groupId + "\", \"IpProtocol\": \"tcp\", \"FromPort\": 22,"
+                        + " \"ToPort\": 22, \"CidrIp\": \"0.0.0.0/0\", \"Description\": \"v2\"}"),
+                new ProvisionContext(ProvisionContexts.passthroughEngine(), "us-east-1", "000000000000",
+                        "stack", ruleId));
+
+        List<IpPermission> held = service.describeSecurityGroups("us-east-1", List.of(groupId), List.of(), Map.of())
+                .getFirst().getIpPermissions();
+        assertEquals(1, held.size());
+        assertEquals("0.0.0.0/0", held.getFirst().getIpRanges().getFirst().getCidrIp());
     }
 
     @Test

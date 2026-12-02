@@ -9753,6 +9753,22 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         return true;
     }
 
+    /**
+     * Retires the rule a re-provision replaced, after its successor was authorized. A predecessor that
+     * names the same permission is a record the group no longer held, so only the record goes:
+     * revoking it would take the successor's permission with it.
+     */
+    public void deleteSupersededRule(String region, String previousRuleId, SecurityGroupRule successor) {
+        boolean samePermission = securityGroupRules.get(key(region, previousRuleId))
+                .filter(prev -> ruleKey(prev).equals(ruleKey(successor)))
+                .isPresent();
+        if (samePermission) {
+            securityGroupRules.delete(key(region, previousRuleId));
+        } else {
+            deleteSecurityGroupRule(region, previousRuleId);
+        }
+    }
+
     /** Deletes the rule record and its peer in the group's permissions. Callers hold the group lock. */
     private void removeRuleFromGroup(String region, SecurityGroupRule rule) {
         securityGroupRules.delete(key(region, rule.getSecurityGroupRuleId()));

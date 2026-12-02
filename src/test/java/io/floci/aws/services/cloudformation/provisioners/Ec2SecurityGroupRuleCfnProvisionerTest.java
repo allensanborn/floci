@@ -241,7 +241,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
 
         InOrder order = inOrder(ec2);
         order.verify(ec2).authorizeSecurityGroupIngress(eq("us-east-1"), eq("sg-123"), anyList());
-        order.verify(ec2).deleteSecurityGroupRule("us-east-1", "sgr-old");
+        order.verify(ec2).deleteSupersededRule(eq("us-east-1"), eq("sgr-old"), any());
         assertEquals("sgr-new", r.getPhysicalId());
     }
 

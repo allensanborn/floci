@@ -86,7 +86,7 @@ public class Ec2SecurityGroupRuleCfnProvisioner implements CfnResourceProvisione
                     ? ec2Service.authorizeSecurityGroupIngress(ctx.region(), groupId, List.of(perm))
                     : ec2Service.authorizeSecurityGroupEgress(ctx.region(), groupId, List.of(perm));
             if (hasPrevious) {
-                ec2Service.deleteSecurityGroupRule(ctx.region(), previousRuleId);
+                ec2Service.deleteSupersededRule(ctx.region(), previousRuleId, rules.get(0));
             }
         }
         // Ref and Fn::GetAtt Id both return the rule id, as they do in CloudFormation. The logical
