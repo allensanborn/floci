@@ -9521,7 +9521,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         // 6 and tcp name the same protocol, so they share a key even though each is stored as written.
         return Arrays.asList(SecurityGroupPolicy.normalizeProtocol(r.getIpProtocol()), all ? -1 : r.getFromPort(), all ? -1 : r.getToPort(),
                 r.getCidrIpv4(), r.getCidrIpv6(), r.getPrefixListId(),
-                ref == null ? null : ref.getGroupId()).toString();
+                ref == null ? null : ref.getGroupId(), ref == null ? null : ref.getUserId()).toString();
     }
 
     private static boolean sameProtocol(String a, String b) {
