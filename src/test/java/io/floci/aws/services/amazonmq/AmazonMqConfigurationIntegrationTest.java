@@ -55,6 +55,42 @@ class AmazonMqConfigurationIntegrationTest {
             .body("configurations.id", hasItem(id));
     }
 
+    @Test
+    void configurationsAreScopedByAccount() {
+        String id = create("mq-cfg-account");
+        String arn = signedFor("mq").when().get("/v1/configurations/{id}", id).path("arn");
+        String other = "AWS4-HMAC-SHA256 Credential=000000000002/20260101/us-east-1/mq/aws4_request, "
+                + "SignedHeaders=host, Signature=x";
+
+        given().contentType("application/json").header("Authorization", other)
+        .when().get("/v1/configurations/{id}", id).then().statusCode(404);
+        given().contentType("application/json").header("Authorization", other)
+        .when().get("/v1/configurations").then().statusCode(200)
+            .body("configurations.id", not(hasItem(id)));
+        given().contentType("application/json").header("Authorization", other)
+        .when().delete("/v1/configurations/{id}", id).then().statusCode(404);
+        given().contentType("application/json").header("Authorization", other)
+        .when().get("/v1/tags/{arn}", arn).then().statusCode(404);
+        signedFor("mq").when().get("/v1/configurations/{id}", id).then().statusCode(200);
+        // A deleted id is a conflict for its own account only; another account never held it.
+        signedFor("mq").when().delete("/v1/configurations/{id}", id).then().statusCode(200);
+        given().contentType("application/json").header("Authorization", other)
+            .body("{\"data\": \"" + b64("<broker/>") + "\"}")
+        .when().put("/v1/configurations/{id}", id).then().statusCode(404);
+    }
+
+    @Test
+    void authenticationStrategyIsAnEnum() {
+        signedFor("mq")
+            .body("{\"name\": \"mq-cfg-auth\", \"engineType\": \"ACTIVEMQ\", \"authenticationStrategy\": \"KERBEROS\"}")
+        .when().post("/v1/configurations").then().statusCode(400)
+            .body("__type", equalTo("BadRequestException"));
+        signedFor("mq")
+            .body("{\"name\": \"mq-cfg-auth\", \"engineType\": \"ACTIVEMQ\", \"authenticationStrategy\": \"LDAP\"}")
+        .when().post("/v1/configurations").then().statusCode(200)
+            .body("authenticationStrategy", equalTo("LDAP"));
+    }
+
     private static String b64(String s) {
         return Base64.getEncoder().encodeToString(s.getBytes(StandardCharsets.UTF_8));
     }

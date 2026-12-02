@@ -28,6 +28,7 @@ import java.util.UUID;
 public class AmazonMqConfigurationService {
 
     private static final Set<String> ENGINES = Set.of("ACTIVEMQ", "RABBITMQ");
+    private static final Set<String> AUTH_STRATEGIES = Set.of("SIMPLE", "LDAP", "CONFIG_MANAGED");
     private static final String DEFAULT_ACTIVEMQ_VERSION = "5.17.6";
     static final int DEFAULT_PAGE = 20;
     static final int MAX_PAGE = 100;
@@ -55,6 +56,10 @@ public class AmazonMqConfigurationService {
         }
         if (engineType == null || !ENGINES.contains(engineType.toUpperCase())) {
             throw new AwsException("BadRequestException", "EngineType must be ACTIVEMQ or RABBITMQ.", 400);
+        }
+        if (authenticationStrategy != null && !AUTH_STRATEGIES.contains(authenticationStrategy)) {
+            throw new AwsException("BadRequestException",
+                    "AuthenticationStrategy must be SIMPLE, LDAP or CONFIG_MANAGED.", 400);
         }
         String type = engineType.toUpperCase();
         // AWS defaults EngineVersion to the latest for the engine; these are fixed stand-ins.
@@ -102,7 +107,7 @@ public class AmazonMqConfigurationService {
             throw new AwsException("BadRequestException", "Data must be base64 encoded.", 400);
         }
         synchronized (lock) {
-            if (deleted.contains(id)) {
+            if (deleted.contains(regionResolver.getAccountId() + ":" + id)) {
                 throw new AwsException("ConflictException", "Concurrent update to Configuration [" + id
                         + "]. Retry to create a new revision.", 409);
             }
@@ -119,7 +124,7 @@ public class AmazonMqConfigurationService {
         synchronized (lock) {
             describe(id);
             storage.delete(id);
-            deleted.add(id);
+            deleted.add(regionResolver.getAccountId() + ":" + id);
         }
     }
 
