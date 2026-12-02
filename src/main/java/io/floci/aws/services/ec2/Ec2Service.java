@@ -12728,8 +12728,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     /**
-     * As above; with {@code dryRun} the gateway must exist, and the request is then answered with
-     * DryRunOperation, the gateway kept.
+     * As above; with {@code dryRun} the gateway must exist and be detached, and the request is then answered
+     * with DryRunOperation, the gateway kept.
      */
     public void deleteInternetGateway(String region, String igwId, boolean dryRun) {
         ensureDefaultResources(region);
@@ -12737,13 +12737,12 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             throw new AwsException("InvalidInternetGatewayId.Malformed",
                     "The internet-gateway ID '" + igwId + "' is malformed", 400);
         }
-        getRequiredInternetGateway(region, igwId);
-        if (dryRun) {
-            throw dryRunOperation();
-        }
-        if (!internetGateways.get(key(region, igwId)).get().getAttachments().isEmpty()) {
+        if (!getRequiredInternetGateway(region, igwId).getAttachments().isEmpty()) {
             throw new AwsException("DependencyViolation",
                     "The internetGateway '" + igwId + "' has dependencies and cannot be deleted.", 400);
+        }
+        if (dryRun) {
+            throw dryRunOperation();
         }
         internetGateways.delete(key(region, igwId));
     }
@@ -12784,20 +12783,20 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     /**
-     * As above; with {@code dryRun} the gateway must exist, and the request is then answered with
-     * DryRunOperation, nothing detached.
+     * As above; with {@code dryRun} the gateway must exist and be attached to the VPC, and the request is then
+     * answered with DryRunOperation, nothing detached.
      */
     public void detachInternetGateway(String region, String igwId, String vpcId, boolean dryRun) {
         ensureDefaultResources(region);
         InternetGateway igw = getRequiredInternetGateway(region, igwId);
-        if (dryRun) {
-            throw dryRunOperation();
-        }
-
-        if (!igw.getAttachments().removeIf(a -> a.getVpcId().equals(vpcId))) {
+        if (igw.getAttachments().stream().noneMatch(a -> a.getVpcId().equals(vpcId))) {
             throw new AwsException("Gateway.NotAttached",
                     "resource " + igwId + " is not attached to network " + vpcId, 400);
         }
+        if (dryRun) {
+            throw dryRunOperation();
+        }
+        igw.getAttachments().removeIf(a -> a.getVpcId().equals(vpcId));
         internetGateways.put(key(region, igwId), igw);
     }
 
