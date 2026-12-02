@@ -88,6 +88,7 @@ action_count_sources:
   amazonmq:
     sources:
       - { path: services/amazonmq/AmazonMqController.java, mode: rest }
+      - { path: services/amazonmq/AmazonMqTagHandler.java, mode: tag_handler }
     exclude_actions:                    # BadRequestException for RabbitMQ brokers, as on AWS
       - CreateUser
       - DescribeUser

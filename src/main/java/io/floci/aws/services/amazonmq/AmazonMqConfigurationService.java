@@ -16,6 +16,7 @@ import jakarta.inject.Inject;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,9 @@ public class AmazonMqConfigurationService {
     static final int MAX_PAGE = 100;
 
     private final Object lock = new Object();
+    // Ids of deleted configurations: AWS answers UpdateConfiguration on one with a conflict, not not-found.
+    // shortcut: in memory only, so after a restart a deleted id reads as never issued.
+    private final Set<String> deleted = new HashSet<>();
 
     private final StorageBackend<String, MqConfiguration> storage;
     private final RegionResolver regionResolver;
@@ -47,7 +51,7 @@ public class AmazonMqConfigurationService {
                                   String authenticationStrategy, Map<String, String> tags) {
         if (name == null || !name.matches("[A-Za-z0-9._~-]{1,150}")) {
             throw new AwsException("BadRequestException",
-                    "Configuration name must be 1-150 characters of letters, digits, '.', '_', '~' or '-'.", 400);
+                    "Make sure your Configuration name only contains valid characters.", 400);
         }
         if (engineType == null || !ENGINES.contains(engineType.toUpperCase())) {
             throw new AwsException("BadRequestException", "EngineType must be ACTIVEMQ or RABBITMQ.", 400);
@@ -57,9 +61,6 @@ public class AmazonMqConfigurationService {
         String version = engineVersion != null && !engineVersion.isBlank() ? engineVersion
                 : "ACTIVEMQ".equals(type) ? DEFAULT_ACTIVEMQ_VERSION : AmazonMqService.DEFAULT_ENGINE_VERSION;
         synchronized (lock) {
-            if (inRegion().stream().anyMatch(c -> c.name.equals(name))) {
-                throw new AwsException("ConflictException", "Configuration already exists: " + name, 409);
-            }
             MqConfiguration c = new MqConfiguration();
             c.id = "c-" + UUID.randomUUID();
             c.arn = AwsArnUtils.Arn.of("mq", regionResolver.getRegion(), regionResolver.getAccountId(),
@@ -83,7 +84,7 @@ public class AmazonMqConfigurationService {
 
     public MqConfiguration describe(String id) {
         return storage.get(id).filter(this::isCurrentRegion).orElseThrow(() -> new AwsException("NotFoundException",
-                "Configuration not found: " + id, 404));
+                "Configuration ID [" + id + "] can't be found. Make sure it exists.", 404));
     }
 
     public PaginatedResult<MqConfiguration> list(Integer maxResults, String nextToken) {
@@ -101,7 +102,13 @@ public class AmazonMqConfigurationService {
             throw new AwsException("BadRequestException", "Data must be base64 encoded.", 400);
         }
         synchronized (lock) {
-            MqConfiguration c = describe(id);
+            if (deleted.contains(id)) {
+                throw new AwsException("ConflictException", "Concurrent update to Configuration [" + id
+                        + "]. Retry to create a new revision.", 409);
+            }
+            MqConfiguration c = storage.get(id).filter(this::isCurrentRegion).orElseThrow(() -> new AwsException(
+                    "NotFoundException", "Configuration ID [" + id
+                    + "] could not be found. Check the ID and try again.", 404));
             c.revisions.add(revision(c.latest().revision + 1, description, data));
             storage.put(id, c);
             return c;
@@ -112,6 +119,7 @@ public class AmazonMqConfigurationService {
         synchronized (lock) {
             describe(id);
             storage.delete(id);
+            deleted.add(id);
         }
     }
 
@@ -156,7 +164,7 @@ public class AmazonMqConfigurationService {
     private MqConfiguration byArn(String arn) {
         return inRegion().stream().filter(c -> c.arn.equals(arn)).findFirst()
                 .orElseThrow(() -> new AwsException("NotFoundException",
-                        "Resource not found: " + arn, 404));
+                        "Resource was not found", 404));
     }
 
     // The region lives in the ARN, as MskService does for its configurations.

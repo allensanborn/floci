@@ -15,6 +15,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 /**
  * Amazon MQ and MSK both serve {@code /v1/configurations}; the SigV4 signing service decides which one answers.
@@ -192,10 +193,59 @@ class AmazonMqConfigurationIntegrationTest {
     }
 
     @Test
-    void duplicateNameConflicts() {
-        create("mq-cfg-dup");
-        signedFor("mq").body("{\"name\": \"mq-cfg-dup\", \"engineType\": \"ACTIVEMQ\", \"engineVersion\": \"5.17.6\"}")
-        .when().post("/v1/configurations").then().statusCode(409);
+    void duplicateNameIsAllowedWithDistinctIds() {
+        String first = create("mq-cfg-dup");
+        String second = create("mq-cfg-dup");
+        assertNotEquals(first, second);
+        signedFor("mq").when().get("/v1/configurations").then().statusCode(200)
+            .body("configurations.findAll { it.name == 'mq-cfg-dup' }.size()", equalTo(2));
+    }
+
+    @Test
+    void notFoundAndConflictMessagesMatchAws() {
+        String bogus = "c-00000000-0000-0000-0000-000000000000";
+        signedFor("mq").when().get("/v1/configurations/{id}", bogus).then().statusCode(404)
+            .body("message", equalTo("Configuration ID [" + bogus + "] can't be found. Make sure it exists."));
+        signedFor("mq").body("{\"data\": \"" + b64("<broker/>") + "\"}")
+        .when().put("/v1/configurations/{id}", bogus).then().statusCode(404)
+            .body("__type", equalTo("NotFoundException"))
+            .body("message", equalTo("Configuration ID [" + bogus
+                    + "] could not be found. Check the ID and try again."));
+
+        String id = create("mq-cfg-gone");
+        signedFor("mq").when().delete("/v1/configurations/{id}", id).then().statusCode(200);
+        signedFor("mq").when().get("/v1/configurations/{id}", id).then().statusCode(404)
+            .body("message", equalTo("Configuration ID [" + id + "] can't be found. Make sure it exists."));
+        signedFor("mq").body("{\"data\": \"" + b64("<broker/>") + "\"}")
+        .when().put("/v1/configurations/{id}", id).then().statusCode(409)
+            .body("__type", equalTo("ConflictException"))
+            .body("message", equalTo("Concurrent update to Configuration [" + id
+                    + "]. Retry to create a new revision."));
+    }
+
+    @Test
+    void invalidNameMessageMatchesAws() {
+        signedFor("mq").body("{\"name\": \"bad name!\", \"engineType\": \"ACTIVEMQ\"}")
+        .when().post("/v1/configurations").then().statusCode(400)
+            .body("__type", equalTo("BadRequestException"))
+            .body("message", equalTo("Make sure your Configuration name only contains valid characters."));
+    }
+
+    @Test
+    void tagsOnMissingArnAreNotFound() {
+        signedFor("mq").body("{\"tags\": {\"k\": \"v\"}}")
+        .when().post("/v1/tags/{arn}", "arn:aws:mq:us-east-1:000000000000:configuration:c-nope")
+        .then().statusCode(404)
+            .body("__type", equalTo("NotFoundException"))
+            .body("message", equalTo("Resource was not found"));
+    }
+
+    @Test
+    void updateResponseIncludesAuthenticationStrategy() {
+        String id = create("mq-cfg-updauth");
+        signedFor("mq").body("{\"data\": \"" + b64("<broker/>") + "\"}")
+        .when().put("/v1/configurations/{id}", id).then().statusCode(200)
+            .body("authenticationStrategy", equalTo("SIMPLE"));
     }
 
     @Test

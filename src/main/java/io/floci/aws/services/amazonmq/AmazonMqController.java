@@ -82,6 +82,7 @@ public class AmazonMqController {
         MqConfiguration c = configurations.update(id, str(request, "data"), str(request, "description"));
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("arn", c.arn);
+        putIfPresent(body, "authenticationStrategy", c.authenticationStrategy);
         body.put("created", c.created);
         body.put("id", c.id);
         body.put("latestRevision", revisionView(c.latest()));
