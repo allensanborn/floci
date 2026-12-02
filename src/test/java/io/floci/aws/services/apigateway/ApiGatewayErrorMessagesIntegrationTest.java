@@ -87,6 +87,24 @@ class ApiGatewayErrorMessagesIntegrationTest {
     }
 
     @Test
+    void writersOnAMissingMethodNameTheMethod() {
+        String ir = "/restapis/{a}/resources/{r}/methods/POST/integration/responses/200";
+        refused("PUT", "{\"selectionPattern\":\"\"}", 404, "NotFoundException",
+                "Invalid Method identifier specified", ir, apiId, resourceId);
+        refused("PATCH", "{\"patchOperations\":[]}", 404, "NotFoundException",
+                "Invalid Method identifier specified",
+                "/restapis/{a}/resources/{r}/methods/POST/integration", apiId, resourceId);
+        refused("PATCH", "{\"patchOperations\":[]}", 404, "NotFoundException",
+                "Invalid Method identifier specified", ir, apiId, resourceId);
+        given().delete(ir, apiId, resourceId).then().statusCode(404)
+                .body("message", equalTo("Invalid Method identifier specified"));
+        // The method exists but has no integration: the integration is named.
+        refused("PUT", "{\"selectionPattern\":\"\"}", 404, "NotFoundException",
+                "Invalid Integration identifier specified",
+                "/restapis/{a}/resources/{r}/methods/GET/integration/responses/200", apiId, resourceId);
+    }
+
+    @Test
     void basePathMappingDistinguishesMissingDomainFromMissingMapping() {
         given().contentType(JSON)
                 .body("{\"domainName\":\"msg.example.com\",\"regionalCertificateArn\":\"" + CERT

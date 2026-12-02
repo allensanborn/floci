@@ -858,12 +858,18 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
     }
 
     public Integration getIntegration(String region, String apiId, String resourceId, String httpMethod) {
-        // A method that does not exist has no integration either, and AWS names the integration.
+        // Only the Get operations name the integration for a missing method; the writers use methodIntegration.
         MethodConfig method = getResource(region, apiId, resourceId).getResourceMethods().get(httpMethod.toUpperCase());
         if (method == null || method.getMethodIntegration() == null) {
             throw ApiGatewayErrors.notFound("Integration");
         }
         return method.getMethodIntegration();
+    }
+
+    /** The integration of a method that must exist: a missing method is named before a missing integration. */
+    private Integration methodIntegration(String region, String apiId, String resourceId, String httpMethod) {
+        getMethod(region, apiId, resourceId, httpMethod);
+        return getIntegration(region, apiId, resourceId, httpMethod);
     }
 
     public void deleteIntegration(String region, String apiId, String resourceId, String httpMethod) {
@@ -882,7 +888,7 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
     public IntegrationResponse putIntegrationResponse(String region, String apiId, String resourceId,
                                                       String httpMethod, String statusCode,
                                                       Map<String, Object> request) {
-        Integration integration = getIntegration(region, apiId, resourceId, httpMethod);
+        Integration integration = methodIntegration(region, apiId, resourceId, httpMethod);
         @SuppressWarnings("unchecked")
         Map<String, String> respParams = (Map<String, String>) request.get("responseParameters");
         @SuppressWarnings("unchecked")
@@ -912,7 +918,7 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
 
     public void deleteIntegrationResponse(String region, String apiId, String resourceId,
                                           String httpMethod, String statusCode) {
-        Integration integration = getIntegration(region, apiId, resourceId, httpMethod);
+        Integration integration = methodIntegration(region, apiId, resourceId, httpMethod);
         if (integration.getIntegrationResponses().remove(statusCode) == null) {
             throw new AwsException("NotFoundException", "Invalid Response status code specified", 404);
         }
@@ -920,6 +926,7 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
     }
 
     public IntegrationResponse updateIntegrationResponse(String region, String apiId, String resourceId, String httpMethod, String statusCode, List<Map<String, String>> patchOperations) {
+        getMethod(region, apiId, resourceId, httpMethod);
         IntegrationResponse response = getIntegrationResponse(region, apiId, resourceId, httpMethod, statusCode);
         String selectionPattern = response.selectionPattern();
         if (patchOperations != null) {
@@ -4237,7 +4244,7 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
     }
 
     public Integration updateIntegration(String region, String apiId, String resourceId, String httpMethod, List<Map<String, String>> patchOperations) {
-        Integration integration = getIntegration(region, apiId, resourceId, httpMethod);
+        Integration integration = methodIntegration(region, apiId, resourceId, httpMethod);
         if (patchOperations != null) {
             String nextType = integration.getType();
             String nextTransferMode = integration.getResponseTransferMode();
