@@ -114,8 +114,8 @@ final class GlueErrors {
     }
 
     /**
-     * BatchDeleteConnection's per-entry error: the code is InternalException, which the check rejects
-     * the entity-miss code in favour of, and the message is GetConnection's sentence.
+     * BatchDeleteConnection's per-entry error: the code is InternalException, not the entity-miss
+     * code, and the message is GetConnection's sentence.
      */
     static GlueService.ErrorDetail batchConnectionMiss(String name, String accountId) {
         return new GlueService.ErrorDetail("InternalException", connectionNotFound(name, accountId).getMessage());
@@ -126,7 +126,7 @@ final class GlueErrors {
         return notFound("Connection with name " + name + " in account " + accountId + " is not found");
     }
 
-    /** UpdateConnection, and the per-entry error BatchDeleteConnection reports. */
+    /** UpdateConnection. */
     static AwsException connectionNotFoundNamed(String name) {
         return notFound("Connection not found: " + name);
     }

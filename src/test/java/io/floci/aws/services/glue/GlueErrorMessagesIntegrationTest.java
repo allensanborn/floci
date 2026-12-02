@@ -1,5 +1,6 @@
 package io.floci.aws.services.glue;
 
+import io.floci.aws.testing.GlueRequests;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.test.junit.QuarkusTest;
 import org.junit.jupiter.api.BeforeAll;
@@ -7,7 +8,6 @@ import org.junit.jupiter.api.Test;
 
 import java.util.UUID;
 
-import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -18,8 +18,8 @@ import static org.hamcrest.Matchers.equalTo;
 @QuarkusTest
 class GlueErrorMessagesIntegrationTest {
 
-    private static final String CONTENT_TYPE = "application/x-amz-json-1.1";
     private static final String ACCOUNT = "000000000000";
+    private static final String REGION = "us-east-1";
     private static final String ROLE = "arn:aws:iam::000000000000:role/my-role";
     private static final String NOT_FOUND = "EntityNotFoundException";
     private static final String EXISTS = "AlreadyExistsException";
@@ -35,14 +35,11 @@ class GlueErrorMessagesIntegrationTest {
     }
 
     private static void ok(String target, String body) {
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "AWSGlue." + target).body(body)
-                .when().post("/").then().statusCode(200);
+        GlueRequests.call(target, ACCOUNT, REGION, body).statusCode(200);
     }
 
     private static void fails(String target, String body, String code, String message) {
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "AWSGlue." + target).body(body)
-                .when().post("/")
-                .then()
+        GlueRequests.call(target, ACCOUNT, REGION, body)
                 .statusCode(400)
                 .body("__type", equalTo(code))
                 .body("message", equalTo(message));
@@ -117,10 +114,9 @@ class GlueErrorMessagesIntegrationTest {
         fails("DeleteTableVersion", "{" + key + ",\"VersionId\":\"0\"}", NOT_FOUND, "Table version not found.");
         fails("GetTableVersion", "{" + key + ",\"VersionId\":\"9999\"}", NOT_FOUND, "Version not found.");
         fails("DeleteTableVersion", "{" + key + ",\"VersionId\":\"9999\"}", NOT_FOUND, "Version not found.");
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "AWSGlue.BatchDeleteTableVersion")
-                .body("{" + key + ",\"VersionIds\":[\"9999\"]}")
-                .when().post("/")
-                .then().statusCode(200)
+        GlueRequests.call("BatchDeleteTableVersion", ACCOUNT, REGION,
+                "{" + key + ",\"VersionIds\":[\"9999\"]}")
+                .statusCode(200)
                 .body("Errors[0].ErrorDetail.ErrorCode", equalTo(NOT_FOUND))
                 .body("Errors[0].ErrorDetail.ErrorMessage", equalTo("Version not found."));
     }
@@ -164,10 +160,9 @@ class GlueErrorMessagesIntegrationTest {
         String real = createJob();
         fails("GetJobRun", "{\"JobName\":\"" + real + "\",\"RunId\":\"jr_nope\"}", NOT_FOUND,
                 "Job run not found for the given job name and runId.");
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "AWSGlue.BatchStopJobRun")
-                .body("{\"JobName\":\"" + real + "\",\"JobRunIds\":[\"jr_nope\"]}")
-                .when().post("/")
-                .then().statusCode(200)
+        GlueRequests.call("BatchStopJobRun", ACCOUNT, REGION,
+                "{\"JobName\":\"" + real + "\",\"JobRunIds\":[\"jr_nope\"]}")
+                .statusCode(200)
                 .body("Errors[0].ErrorDetail.ErrorMessage", equalTo("Job run not found for the given job name and runId."));
     }
 
@@ -205,10 +200,9 @@ class GlueErrorMessagesIntegrationTest {
         fails("UpdateConnection", "{\"Name\":\"" + name + "\",\"ConnectionInput\":" + input + "}", NOT_FOUND,
                 "Connection not found: " + name);
         fails("DeleteConnection", "{\"ConnectionName\":\"" + name + "\"}", NOT_FOUND, "Connection not found");
-        given().contentType(CONTENT_TYPE).header("X-Amz-Target", "AWSGlue.BatchDeleteConnection")
-                .body("{\"ConnectionNameList\":[\"" + name + "\"]}")
-                .when().post("/")
-                .then().statusCode(200)
+        GlueRequests.call("BatchDeleteConnection", ACCOUNT, REGION,
+                "{\"ConnectionNameList\":[\"" + name + "\"]}")
+                .statusCode(200)
                 .body("Errors." + name + ".ErrorCode", equalTo("InternalException"))
                 .body("Errors." + name + ".ErrorMessage", equalTo("Connection with name " + name + " in account " + ACCOUNT + " is not found"));
     }
