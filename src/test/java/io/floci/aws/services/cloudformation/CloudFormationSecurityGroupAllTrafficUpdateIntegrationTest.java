@@ -52,7 +52,7 @@ class CloudFormationSecurityGroupAllTrafficUpdateIntegrationTest {
     }
 
     @Test
-    void aFailedAuthorizeRollsBackWithoutRevokingRulesItNeverAdded() {
+    void aRejectedTagRollsBackAnUpdateAndLeavesTheRulesAsTheyWere() {
         String stackName = "cfn-sg-partial-" + UUID.randomUUID();
         CloudFormationClient cfn = AwsTestClients.create(CloudFormationClient.builder(), "test", Region.US_EAST_1);
         Ec2Client ec2 = AwsTestClients.create(Ec2Client.builder(), "test", Region.US_EAST_1);
@@ -62,8 +62,9 @@ class CloudFormationSecurityGroupAllTrafficUpdateIntegrationTest {
                     .outputValue();
             Set<String> before = ruleIds(ec2, groupId);
 
-            // The new rule lands, then the reserved aws: tag is refused, so the rollback has to take
-            // the rule back out to leave the group as it was.
+            // The reserved aws: tag is refused before any rule is authorized, so the rollback has to
+            // leave the group's rules as they were. The partial-authorize case is a unit test in
+            // Ec2SecurityGroupCfnProvisionerTest: no inline template value fails inside the authorize loop.
             cfn.updateStack(r -> r.stackName(stackName).templateBody(partial("""
                     ,
                     {"IpProtocol": "tcp", "FromPort": 81, "ToPort": 81, "CidrIp": "10.8.0.0/16"}""",
