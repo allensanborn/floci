@@ -11765,4 +11765,87 @@ class Ec2ServiceTest {
         context.setAccountId("111111111111");
         assertEquals(capacityId, service.capacityReservationAssociations(region).get(instanceId));
     }
+
+    @Test
+    void portlessIcmpv6RuleIsStoredAndItsRepeatRejectedAsDuplicate() {
+        Ec2Service service = mockModeService();
+        String vpcId = service.createVpc("us-east-1", "10.77.0.0/16", false).getVpcId();
+        String groupId = service.createSecurityGroup("us-east-1", "tf", "x", vpcId).getGroupId();
+        IpPermission perm = new IpPermission();
+        perm.setIpProtocol("icmpv6");
+        perm.getIpv6Ranges().add(new Ipv6Range("2001:db8::/64", null));
+
+        service.authorizeSecurityGroupIngress("us-east-1", groupId, List.of(perm));
+        AwsException duplicate = assertThrows(AwsException.class,
+                () -> service.authorizeSecurityGroupIngress("us-east-1", groupId, List.of(perm)));
+        assertEquals("InvalidPermission.Duplicate", duplicate.getErrorCode());
+    }
+
+    @Test
+    void sourcelessAllTrafficRevokeMatchesARuleStoredWithoutPorts() {
+        Ec2Service service = mockModeService();
+        String vpcId = service.createVpc("us-east-1", "10.78.0.0/16", false).getVpcId();
+        String groupId = service.createSecurityGroup("us-east-1", "tf", "x", vpcId).getGroupId();
+        // Records written before all-traffic rules carried -1 ports hold none.
+        service.describeSecurityGroupRules("us-east-1", List.of(groupId), List.of()).stream()
+                .filter(SecurityGroupRule::isEgress).forEach(r -> {
+                    r.setFromPort(null);
+                    r.setToPort(null);
+                });
+        IpPermission all = new IpPermission();
+        all.setIpProtocol("-1");
+
+        service.revokeSecurityGroupEgress("us-east-1", groupId, List.of(all));
+
+        assertTrue(service.describeSecurityGroupRules("us-east-1", List.of(groupId), List.of()).isEmpty());
+    }
+
+    @Test
+    void ruleRecordTheGroupNoLongerCarriesDoesNotBlockAuthorizingItAgain() {
+        Ec2Service service = mockModeService();
+        String vpcId = service.createVpc("us-east-1", "10.79.0.0/16", false).getVpcId();
+        String groupId = service.createSecurityGroup("us-east-1", "tf", "x", vpcId).getGroupId();
+        service.authorizeSecurityGroupIngress("us-east-1", groupId, List.of(cidrPermission("tcp", 22, 22)));
+        // A revoke from before rule records were removed with their permission left the record behind.
+        service.describeSecurityGroups("us-east-1", List.of(groupId), List.of(), Map.of())
+                .getFirst().getIpPermissions().clear();
+
+        service.authorizeSecurityGroupIngress("us-east-1", groupId, List.of(cidrPermission("tcp", 22, 22)));
+
+        assertEquals(1, service.describeSecurityGroups("us-east-1", List.of(groupId), List.of(), Map.of())
+                .getFirst().getIpPermissions().size());
+    }
+
+    @Test
+    void ruleDescriptionUpdateLeavesAPeerOfAnotherOwnerAlone() {
+        Ec2Service service = mockModeService();
+        String vpcId = service.createVpc("us-east-1", "10.80.0.0/16", false).getVpcId();
+        String groupId = service.createSecurityGroup("us-east-1", "tf", "x", vpcId).getGroupId();
+        IpPermission perm = basePermission();
+        perm.getUserIdGroupPairs().add(pair("sg-peer", "111111111111", "mine"));
+        perm.getUserIdGroupPairs().add(pair("sg-peer", "222222222222", "theirs"));
+        service.authorizeSecurityGroupIngress("us-east-1", groupId, List.of(perm));
+
+        service.updateSecurityGroupRuleDescriptionsIngress("us-east-1", groupId,
+                List.of(permissionOf(pair("sg-peer", "111111111111", "changed"))));
+
+        List<UserIdGroupPair> pairs = service.describeSecurityGroups("us-east-1", List.of(groupId), List.of(), Map.of())
+                .getFirst().getIpPermissions().getFirst().getUserIdGroupPairs();
+        assertEquals("changed", pairs.get(0).getDescription());
+        assertEquals("theirs", pairs.get(1).getDescription());
+    }
+
+    private static UserIdGroupPair pair(String groupId, String owner, String description) {
+        UserIdGroupPair pair = new UserIdGroupPair();
+        pair.setGroupId(groupId);
+        pair.setUserId(owner);
+        pair.setDescription(description);
+        return pair;
+    }
+
+    private static IpPermission permissionOf(UserIdGroupPair pair) {
+        IpPermission perm = basePermission();
+        perm.getUserIdGroupPairs().add(pair);
+        return perm;
+    }
 }

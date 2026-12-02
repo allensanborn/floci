@@ -9519,7 +9519,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         boolean all = carriesNoPorts(r.getIpProtocol());
         ReferencedSecurityGroup ref = r.getReferencedGroupInfo();
         // 6 and tcp name the same protocol, so they share a key even though each is stored as written.
-        return Arrays.asList(SecurityGroupPolicy.normalizeProtocol(r.getIpProtocol()), all ? -1 : r.getFromPort(), all ? -1 : r.getToPort(),
+        return Arrays.asList(SecurityGroupPolicy.normalizeProtocol(r.getIpProtocol()), all ? Integer.valueOf(-1) : r.getFromPort(),
+                all ? Integer.valueOf(-1) : r.getToPort(),
                 r.getCidrIpv4(), r.getCidrIpv6(), r.getPrefixListId(),
                 ref == null ? null : ref.getGroupId(), ref == null ? null : ref.getUserId()).toString();
     }
@@ -9544,8 +9545,12 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     private List<SecurityGroupRule> heldRules(String region, String groupId, boolean egress) {
+        SecurityGroup sg = getRequiredSecurityGroup(region, groupId);
+        List<IpPermission> carried = egress ? sg.getIpPermissionsEgress() : sg.getIpPermissions();
+        // A record whose permission the group dropped (a revoke from before records went with it) is not held.
         return securityGroupRules.scan(k -> k.startsWith(region + "::")).stream()
-                .filter(r -> groupId.equals(r.getGroupId()) && r.isEgress() == egress).toList();
+                .filter(r -> groupId.equals(r.getGroupId()) && r.isEgress() == egress
+                        && findRecordedPermission(carried, r) != null).toList();
     }
 
     private void rejectDuplicates(String region, String groupId, List<SecurityGroupRule> added, boolean egress) {
@@ -9663,8 +9668,9 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             List<SecurityGroupRule> named = hasSources(perm) ? buildRules(groupId, perm, egress) : List.of();
             List<SecurityGroupRule> matches = named.isEmpty()
                     ? held.stream().filter(r -> sameProtocol(r.getIpProtocol(), shape.getIpProtocol())
-                            && Objects.equals(r.getFromPort(), shape.getFromPort())
-                            && Objects.equals(r.getToPort(), shape.getToPort())).toList()
+                            && (carriesNoPorts(shape.getIpProtocol())
+                                    || Objects.equals(r.getFromPort(), shape.getFromPort())
+                                            && Objects.equals(r.getToPort(), shape.getToPort()))).toList()
                     : named.stream().map(n -> held.stream()
                             .filter(r -> ruleKey(r).equals(ruleKey(n))).findFirst().orElse(null))
                             .filter(Objects::nonNull).toList();
@@ -9992,6 +9998,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
 
     private void describeRecordedPeer(List<IpPermission> perms, SecurityGroupRule rule) {
         String refGroup = rule.getReferencedGroupInfo() == null ? null : rule.getReferencedGroupInfo().getGroupId();
+        String refOwner = rule.getReferencedGroupInfo() == null ? null : rule.getReferencedGroupInfo().getUserId();
         for (IpPermission perm : perms) {
             if (!sameProtocol(perm.getIpProtocol(), rule.getIpProtocol())
                     || !carriesNoPorts(rule.getIpProtocol()) && (!Objects.equals(perm.getFromPort(), rule.getFromPort())
@@ -10004,7 +10011,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                     .forEach(r -> r.setDescription(rule.getDescription()));
             perm.getPrefixListIds().stream().filter(l -> l.getPrefixListId().equals(rule.getPrefixListId()))
                     .forEach(l -> l.setDescription(rule.getDescription()));
-            perm.getUserIdGroupPairs().stream().filter(p -> refGroup != null && refGroup.equals(p.getGroupId()))
+            perm.getUserIdGroupPairs().stream().filter(p -> refGroup != null && refGroup.equals(p.getGroupId())
+                            && Objects.equals(refOwner, p.getUserId()))
                     .forEach(p -> p.setDescription(rule.getDescription()));
         }
     }
