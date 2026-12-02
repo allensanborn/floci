@@ -134,4 +134,39 @@ class Ec2ExternalImageCatalogTest {
         Files.writeString(invalid, "images: [not-valid");
         assertThrows(IllegalStateException.class, () -> new Ec2ImageCatalog(null, invalid).images());
     }
+
+    @Test
+    void overlayLayersOnFileBaseNotOnBundledCatalog() throws Exception {
+        Path base = directory.resolve("base.yaml");
+        Files.writeString(base, """
+                defaultDockerImage: example/base:1
+                images:
+                  - imageId: ami-file-base
+                    dockerImage: example/file-base:1
+                    name: file-base
+                    description: file base
+                    architecture: x86_64
+                    creationDate: '2026-01-01T00:00:00.000Z'
+                """);
+        Ec2ImageCatalog merged = new Ec2ImageCatalog(base, overlay("""
+                images:
+                  - imageId: ami-file-base
+                    dockerImage: example/file-base:2
+                    name: file-base
+                    description: replaced
+                    architecture: x86_64
+                    creationDate: '2026-01-01T00:00:00.000Z'
+                  - imageId: ami-overlay
+                    dockerImage: example/overlay:1
+                    name: overlay
+                    description: overlay
+                    architecture: x86_64
+                    creationDate: '2026-01-01T00:00:00.000Z'
+                """));
+        assertEquals(2, merged.images().size());
+        assertEquals("example/file-base:2", merged.findByIdOrAlias("ami-file-base").orElseThrow().dockerImage);
+        assertTrue(merged.findByIdOrAlias("ami-overlay").isPresent());
+        assertTrue(merged.findByIdOrAlias("ami-ubuntu2204").isEmpty());
+        assertEquals("example/base:1", merged.defaultDockerImage());
+    }
 }
