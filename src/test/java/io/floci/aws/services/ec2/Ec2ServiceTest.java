@@ -11817,6 +11817,20 @@ class Ec2ServiceTest {
     }
 
     @Test
+    void ruleRecordTheGroupNoLongerCarriesIsNotUnchanged() {
+        Ec2Service service = mockModeService();
+        String vpcId = service.createVpc("us-east-1", "10.78.0.0/16", false).getVpcId();
+        String groupId = service.createSecurityGroup("us-east-1", "tf", "x", vpcId).getGroupId();
+        String ruleId = service.authorizeSecurityGroupIngress("us-east-1", groupId,
+                List.of(cidrPermission("tcp", 22, 22))).getFirst().getSecurityGroupRuleId();
+        assertTrue(service.unchangedRule("us-east-1", ruleId, groupId, cidrPermission("tcp", 22, 22)).isPresent());
+        service.describeSecurityGroups("us-east-1", List.of(groupId), List.of(), Map.of())
+                .getFirst().getIpPermissions().clear();
+
+        assertTrue(service.unchangedRule("us-east-1", ruleId, groupId, cidrPermission("tcp", 22, 22)).isEmpty());
+    }
+
+    @Test
     void ruleDescriptionUpdateLeavesAPeerOfAnotherOwnerAlone() {
         Ec2Service service = mockModeService();
         String vpcId = service.createVpc("us-east-1", "10.80.0.0/16", false).getVpcId();
