@@ -201,4 +201,43 @@ class SecurityGroupRuleShapeIntegrationTest {
                 "DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item.find { it.cidrIpv4 == '" + PEER + "' }.description"),
                 equalTo("by name"));
     }
+
+    @Test
+    void ipPermissionsFormResolvesGroupNameAndRequiresAGroup() {
+        String name = "sg-" + UUID.randomUUID();
+        String groupId = call("CreateSecurityGroup").formParam("GroupName", name)
+                .formParam("GroupDescription", "rules").post("/").then().statusCode(200)
+                .extract().path("CreateSecurityGroupResponse.groupId");
+        permission(call("AuthorizeSecurityGroupIngress").formParam("GroupId", groupId), "tcp", "22", PEER)
+                .formParam("IpPermissions.1.IpRanges.1.Description", "initial")
+                .post("/").then().statusCode(200);
+
+        permission(call("UpdateSecurityGroupRuleDescriptionsIngress").formParam("GroupName", name), "tcp", "22", PEER)
+                .formParam("IpPermissions.1.IpRanges.1.Description", "by name")
+                .post("/").then().statusCode(200);
+        assertThat(rules(groupId).getString(
+                "DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item.find { it.cidrIpv4 == '" + PEER + "' }.description"),
+                equalTo("by name"));
+
+        permission(call("UpdateSecurityGroupRuleDescriptionsIngress"), "tcp", "22", PEER)
+                .post("/").then().statusCode(400).body(containsString("MissingParameter"));
+    }
+
+    @Test
+    void ruleIdFormWithoutDescriptionClearsIt() {
+        String groupId = newGroup(230);
+        permission(call("AuthorizeSecurityGroupIngress").formParam("GroupId", groupId), "tcp", "22", PEER)
+                .formParam("IpPermissions.1.IpRanges.1.Description", "initial")
+                .post("/").then().statusCode(200);
+        String ruleId = rules(groupId).getString(
+                "DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item.find { it.cidrIpv4 == '" + PEER + "' }.securityGroupRuleId");
+
+        call("UpdateSecurityGroupRuleDescriptionsIngress").formParam("GroupId", groupId)
+                .formParam("SecurityGroupRuleDescription.1.SecurityGroupRuleId", ruleId)
+                .post("/").then().statusCode(200);
+
+        assertThat(rules(groupId).getString(
+                "DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item.find { it.cidrIpv4 == '" + PEER + "' }.description"),
+                equalTo(""));
+    }
 }

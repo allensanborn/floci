@@ -4001,12 +4001,13 @@ public class Ec2QueryHandler {
         if (!updates.isEmpty()) {
             service.updateSecurityGroupRuleDescriptionsByIds(region, p.getFirst("GroupId"), p.getFirst("GroupName"),
                     updates, egress);
-        } else if (egress) {
-            service.updateSecurityGroupRuleDescriptionsEgress(region, p.getFirst("GroupId"),
-                    parseIpPermissions(p, "IpPermissions"));
         } else {
-            service.updateSecurityGroupRuleDescriptionsIngress(region, p.getFirst("GroupId"),
-                    parseIpPermissions(p, "IpPermissions"));
+            String groupId = service.requireGroupId(region, p.getFirst("GroupId"), p.getFirst("GroupName"));
+            if (egress) {
+                service.updateSecurityGroupRuleDescriptionsEgress(region, groupId, parseIpPermissions(p, "IpPermissions"));
+            } else {
+                service.updateSecurityGroupRuleDescriptionsIngress(region, groupId, parseIpPermissions(p, "IpPermissions"));
+            }
         }
         return booleanResponse(response);
     }

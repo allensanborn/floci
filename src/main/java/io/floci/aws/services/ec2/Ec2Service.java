@@ -9239,13 +9239,18 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                                 "The security group '" + groupName + "' does not exist in the default VPC", 400));
     }
 
-    public void updateSecurityGroupRuleDescriptionsByIds(String region, String groupId, String groupName,
-                                                         List<Map<String, String>> ruleUpdates, boolean egress) {
+    /** The group a request names by GroupId or GroupName; MissingParameter when it names neither. */
+    public String requireGroupId(String region, String groupId, String groupName) {
         if ((groupId == null || groupId.isBlank()) && (groupName == null || groupName.isBlank())) {
             throw new AwsException("MissingParameter", "The request must contain GroupId or GroupName", 400);
         }
         ensureDefaultResources(region);
-        String id = resolveGroupId(region, groupId, groupName);
+        return resolveGroupId(region, groupId, groupName);
+    }
+
+    public void updateSecurityGroupRuleDescriptionsByIds(String region, String groupId, String groupName,
+                                                         List<Map<String, String>> ruleUpdates, boolean egress) {
+        String id = requireGroupId(region, groupId, groupName);
         for (Map<String, String> update : ruleUpdates) {
             String ruleId = update.get("SecurityGroupRuleId");
             SecurityGroupRule rule = securityGroupRules.get(key(region, ruleId)).orElse(null);
@@ -9254,15 +9259,11 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                         "The security group rule ID '" + ruleId + "' does not exist", 400);
             }
         }
-        modifySecurityGroupRules(region, id, ruleUpdates, false);
+        modifySecurityGroupRules(region, id, ruleUpdates, false, true);
     }
 
     public String deleteSecurityGroup(String region, String groupId, String groupName, boolean dryRun) {
-        if ((groupId == null || groupId.isBlank()) && (groupName == null || groupName.isBlank())) {
-            throw new AwsException("MissingParameter", "The request must contain GroupId or GroupName", 400);
-        }
-        ensureDefaultResources(region);
-        String selectedId = resolveGroupId(region, groupId, groupName);
+        String selectedId = requireGroupId(region, groupId, groupName);
         synchronized (attachmentTopologyLock(region)) {
             synchronized (lockFor(key(region, selectedId))) {
                 SecurityGroup selected = getRequiredSecurityGroup(region, selectedId);
@@ -9900,11 +9901,17 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      */
     public void modifySecurityGroupRules(String region, String groupId, List<Map<String, String>> ruleUpdates,
                                          boolean dryRun) {
+        modifySecurityGroupRules(region, groupId, ruleUpdates, dryRun, false);
+    }
+
+    /** {@code clearOmitted}: an update without Description clears it (UpdateSecurityGroupRuleDescriptions), else keeps it. */
+    private void modifySecurityGroupRules(String region, String groupId, List<Map<String, String>> ruleUpdates,
+                                          boolean dryRun, boolean clearOmitted) {
         ensureDefaultResources(region);
         synchronized (attachmentTopologyLock(region)) {
             synchronized (lockFor(key(region, groupId))) {
                 SecurityGroup group = getRequiredSecurityGroup(region, groupId);
-                List<RuleDescriptionUpdate> updates = requireRuleDescriptionUpdates(region, groupId, ruleUpdates);
+                List<RuleDescriptionUpdate> updates = requireRuleDescriptionUpdates(region, groupId, ruleUpdates, clearOmitted);
                 if (dryRun) {
                     throw dryRunOperation();
                 }
@@ -9922,7 +9929,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     private List<RuleDescriptionUpdate> requireRuleDescriptionUpdates(String region, String groupId,
-                                                                    List<Map<String, String>> ruleUpdates) {
+                                                                    List<Map<String, String>> ruleUpdates,
+                                                                    boolean clearOmitted) {
         List<RuleDescriptionUpdate> updates = new ArrayList<>();
         for (Map<String, String> update : ruleUpdates) {
             String ruleId = update.get("SecurityGroupRuleId");
@@ -9932,7 +9940,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                         "The security group rule ID '" + ruleId + "' does not exist", 400);
             }
             String description = update.get("Description");
-            if (description != null) {
+            if (description != null || clearOmitted) {
                 updates.add(new RuleDescriptionUpdate(rule, description));
             }
         }
