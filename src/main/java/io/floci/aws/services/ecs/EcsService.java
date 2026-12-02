@@ -3252,7 +3252,7 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
         synchronized (serviceLock(key)) {
             EcsServiceModel svc = services.get(key);
             if (svc == null) {
-                throw new AwsException("ServiceNotFoundException", "Service " + name + " not found.", 404);
+                throw new AwsException("ServiceNotFoundException", "Service not found.", 400);
             }
             synchronized (svc) {
                 if ("INACTIVE".equals(svc.getStatus())) {
@@ -3276,7 +3276,7 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
         synchronized (serviceLock(key)) {
             EcsServiceModel svc = services.get(key);
             if (svc == null) {
-                throw new AwsException("ServiceNotFoundException", "Service not found.", 404);
+                throw new AwsException("ServiceNotFoundException", "Service not found.", 400);
             }
             synchronized (svc) {
                 if ("INACTIVE".equals(svc.getStatus())) {
@@ -3569,7 +3569,7 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
             EcsServiceModel svc = services.get(key);
             if (svc == null) {
                 // AWS answers DeleteService on a missing service with an empty message
-                throw new AwsException("ServiceNotFoundException", "", 404);
+                throw new AwsException("ServiceNotFoundException", "", 400);
             }
             if ("INACTIVE".equals(svc.getStatus())) {
                 return svc;
@@ -6876,7 +6876,7 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
     private EcsServiceModel resolveServiceOrThrow(String clusterName, String serviceId, String region) {
         EcsServiceModel svc = resolveService(clusterName, serviceId, region);
         if (svc == null) {
-            throw new AwsException("ServiceNotFoundException", "Service not found: " + serviceId, 404);
+            throw new AwsException("ServiceNotFoundException", "Service not found.", 400);
         }
         return svc;
     }

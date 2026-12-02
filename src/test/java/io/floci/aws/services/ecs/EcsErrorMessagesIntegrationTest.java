@@ -77,10 +77,14 @@ class EcsErrorMessagesIntegrationTest {
     void missingServiceIsWordedPerOperation() {
         ok("CreateCluster", "{\"clusterName\":\"errmsg-svc-cluster\"}");
         expectError("UpdateService", "{\"cluster\":\"errmsg-svc-cluster\",\"service\":\"nope\",\"desiredCount\":1}",
-                404, "ServiceNotFoundException", "Service not found.");
+                400, "ServiceNotFoundException", "Service not found.");
+        expectError("ListServiceDeployments", "{\"cluster\":\"errmsg-svc-cluster\",\"service\":\"nope\"}",
+                400, "ServiceNotFoundException", "Service not found.");
+        expectError("DescribeTaskSets", "{\"cluster\":\"errmsg-svc-cluster\",\"service\":\"nope\"}",
+                400, "ServiceNotFoundException", "Service not found.");
         // AWS answers DeleteService on a missing service with an empty message
         expectError("DeleteService", "{\"cluster\":\"errmsg-svc-cluster\",\"service\":\"nope\"}",
-                404, "ServiceNotFoundException", "");
+                400, "ServiceNotFoundException", "");
     }
 
     // ── Missing task definition ───────────────────────────────────────────────
