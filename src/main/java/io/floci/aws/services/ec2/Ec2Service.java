@@ -9223,23 +9223,46 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         deleteSecurityGroup(region, groupId, null, false);
     }
 
+    /** The group id a request names by GroupId, or by GroupName within the default VPC. */
+    private String resolveGroupId(String region, String groupId, String groupName) {
+        if (groupId != null && !groupId.isBlank()) {
+            return groupId;
+        }
+        Vpc defaultVpc = vpcs.scan(k -> k.startsWith(region + "::")).stream()
+                .filter(Vpc::isDefault).findFirst().orElseThrow(() ->
+                        new AwsException("VPCIdNotSpecified", "No default VPC for this user", 400));
+        return securityGroups.scan(k -> k.startsWith(region + "::")).stream()
+                .filter(group -> defaultVpc.getVpcId().equals(group.getVpcId())
+                        && groupName.equals(group.getGroupName()))
+                .map(SecurityGroup::getGroupId).findFirst().orElseThrow(() ->
+                        new AwsException("InvalidGroup.NotFound",
+                                "The security group '" + groupName + "' does not exist in the default VPC", 400));
+    }
+
+    public void updateSecurityGroupRuleDescriptionsByIds(String region, String groupId, String groupName,
+                                                         List<Map<String, String>> ruleUpdates, boolean egress) {
+        if ((groupId == null || groupId.isBlank()) && (groupName == null || groupName.isBlank())) {
+            throw new AwsException("MissingParameter", "The request must contain GroupId or GroupName", 400);
+        }
+        ensureDefaultResources(region);
+        String id = resolveGroupId(region, groupId, groupName);
+        for (Map<String, String> update : ruleUpdates) {
+            String ruleId = update.get("SecurityGroupRuleId");
+            SecurityGroupRule rule = securityGroupRules.get(key(region, ruleId)).orElse(null);
+            if (rule != null && rule.isEgress() != egress) {
+                throw new AwsException("InvalidSecurityGroupRuleId.NotFound",
+                        "The security group rule ID '" + ruleId + "' does not exist", 400);
+            }
+        }
+        modifySecurityGroupRules(region, id, ruleUpdates, false);
+    }
+
     public String deleteSecurityGroup(String region, String groupId, String groupName, boolean dryRun) {
         if ((groupId == null || groupId.isBlank()) && (groupName == null || groupName.isBlank())) {
             throw new AwsException("MissingParameter", "The request must contain GroupId or GroupName", 400);
         }
         ensureDefaultResources(region);
-        String selectedId = groupId;
-        if (selectedId == null || selectedId.isBlank()) {
-            Vpc defaultVpc = vpcs.scan(k -> k.startsWith(region + "::")).stream()
-                    .filter(Vpc::isDefault).findFirst().orElseThrow(() ->
-                            new AwsException("VPCIdNotSpecified", "No default VPC for this user", 400));
-            selectedId = securityGroups.scan(k -> k.startsWith(region + "::")).stream()
-                    .filter(group -> defaultVpc.getVpcId().equals(group.getVpcId())
-                            && groupName.equals(group.getGroupName()))
-                    .map(SecurityGroup::getGroupId).findFirst().orElseThrow(() ->
-                            new AwsException("InvalidGroup.NotFound",
-                                    "The security group '" + groupName + "' does not exist in the default VPC", 400));
-        }
+        String selectedId = resolveGroupId(region, groupId, groupName);
         synchronized (attachmentTopologyLock(region)) {
             synchronized (lockFor(key(region, selectedId))) {
                 SecurityGroup selected = getRequiredSecurityGroup(region, selectedId);
@@ -9461,7 +9484,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         rule.setEgress(egress);
         rule.setIpProtocol(perm.getIpProtocol());
         // AWS reports "all traffic" with ports -1 on a rule, while the group's permission carries none.
-        boolean all = "-1".equals(perm.getIpProtocol());
+        boolean all = carriesNoPorts(perm.getIpProtocol());
         rule.setFromPort(all ? Integer.valueOf(-1) : perm.getFromPort());
         rule.setToPort(all ? Integer.valueOf(-1) : perm.getToPort());
         return rule;
@@ -9476,15 +9499,23 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         // Names fold in case and "all" becomes -1; a protocol number stays as written, as on AWS.
         String protocol = perm.getIpProtocol() == null ? null : perm.getIpProtocol().toLowerCase(Locale.ROOT);
         perm.setIpProtocol("all".equals(protocol) ? "-1" : protocol);
-        if ("-1".equals(perm.getIpProtocol())) {
+        if (carriesNoPorts(perm.getIpProtocol())) {
             perm.setFromPort(null);
             perm.setToPort(null);
         }
     }
 
+    /** All traffic and every numbered protocol but tcp, udp, icmp and icmpv6 are stored without ports, as on AWS. */
+    private static boolean carriesNoPorts(String protocol) {
+        return switch (String.valueOf(SecurityGroupPolicy.normalizeProtocol(protocol))) {
+            case "tcp", "udp", "icmp", "icmpv6", "null" -> false;
+            default -> true;
+        };
+    }
+
     /** Identity of a rule within one group and direction: protocol, ports and its one source. */
     private static String ruleKey(SecurityGroupRule r) {
-        boolean all = "-1".equals(r.getIpProtocol());
+        boolean all = carriesNoPorts(r.getIpProtocol());
         ReferencedSecurityGroup ref = r.getReferencedGroupInfo();
         // 6 and tcp name the same protocol, so they share a key even though each is stored as written.
         return Arrays.asList(SecurityGroupPolicy.normalizeProtocol(r.getIpProtocol()), all ? -1 : r.getFromPort(), all ? -1 : r.getToPort(),
@@ -9523,8 +9554,12 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 String peer = Stream.of(rule.getCidrIpv4(), rule.getCidrIpv6(), rule.getPrefixListId(),
                         ref == null ? null : ref.getGroupId()).filter(Objects::nonNull).findFirst().orElse("");
                 String shape = "-1".equals(rule.getIpProtocol()) ? "ALL"
-                        : String.valueOf(rule.getIpProtocol()).toUpperCase(Locale.ROOT) + ", from port: " + rule.getFromPort()
-                                + ", to port: " + rule.getToPort();
+                        : String.valueOf(rule.getIpProtocol()).toUpperCase(Locale.ROOT)
+                                + (carriesNoPorts(rule.getIpProtocol()) ? ""
+                                        : (isIcmpProtocol(rule.getIpProtocol()) ? ", type: " : ", from port: ")
+                                                + rule.getFromPort()
+                                                + (isIcmpProtocol(rule.getIpProtocol()) ? ", code: " : ", to port: ")
+                                                + rule.getToPort());
                 throw new AwsException("InvalidPermission.Duplicate",
                         "the specified rule \"peer: " + peer + ", " + shape + ", ALLOW\" already exists", 400);
             }
@@ -9751,7 +9786,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     /** Locates a source while the caller holds the group lock through its subsequent mutation. */
     private RecordedPermission findRecordedPermission(List<IpPermission> permissions, SecurityGroupRule rule) {
         for (IpPermission permission : permissions) {
-            boolean all = "-1".equals(rule.getIpProtocol());
+            boolean all = carriesNoPorts(rule.getIpProtocol());
             if (!sameProtocol(permission.getIpProtocol(), rule.getIpProtocol())
                     || !all && (!Objects.equals(permission.getFromPort(), rule.getFromPort())
                             || !Objects.equals(permission.getToPort(), rule.getToPort()))) {
@@ -9949,7 +9984,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         String refGroup = rule.getReferencedGroupInfo() == null ? null : rule.getReferencedGroupInfo().getGroupId();
         for (IpPermission perm : perms) {
             if (!sameProtocol(perm.getIpProtocol(), rule.getIpProtocol())
-                    || !"-1".equals(rule.getIpProtocol()) && (!Objects.equals(perm.getFromPort(), rule.getFromPort())
+                    || !carriesNoPorts(rule.getIpProtocol()) && (!Objects.equals(perm.getFromPort(), rule.getFromPort())
                             || !Objects.equals(perm.getToPort(), rule.getToPort()))) {
                 continue;
             }

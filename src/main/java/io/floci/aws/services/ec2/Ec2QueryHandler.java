@@ -3980,19 +3980,35 @@ public class Ec2QueryHandler {
     }
 
     private Response handleUpdateSgRuleDescriptionsIngress(MultivaluedMap<String, String> p, String region) {
-        checkDryRun(p);
-        String groupId = p.getFirst("GroupId");
-        service.updateSecurityGroupRuleDescriptionsIngress(region, groupId,
-                parseIpPermissions(p, "IpPermissions"));
-        return booleanResponse("UpdateSecurityGroupRuleDescriptionsIngress");
+        return updateSgRuleDescriptions(p, region, false);
     }
 
     private Response handleUpdateSgRuleDescriptionsEgress(MultivaluedMap<String, String> p, String region) {
+        return updateSgRuleDescriptions(p, region, true);
+    }
+
+    /** Updates by SecurityGroupRuleDescription.N when given, else by the IpPermissions a rule is named by. */
+    private Response updateSgRuleDescriptions(MultivaluedMap<String, String> p, String region, boolean egress) {
         checkDryRun(p);
-        String groupId = p.getFirst("GroupId");
-        service.updateSecurityGroupRuleDescriptionsEgress(region, groupId,
-                parseIpPermissions(p, "IpPermissions"));
-        return booleanResponse("UpdateSecurityGroupRuleDescriptionsEgress");
+        String response = "UpdateSecurityGroupRuleDescriptions" + (egress ? "Egress" : "Ingress");
+        List<Map<String, String>> updates = new ArrayList<>();
+        for (int i = 1; p.getFirst("SecurityGroupRuleDescription." + i + ".SecurityGroupRuleId") != null; i++) {
+            Map<String, String> update = new LinkedHashMap<>();
+            update.put("SecurityGroupRuleId", p.getFirst("SecurityGroupRuleDescription." + i + ".SecurityGroupRuleId"));
+            update.put("Description", p.getFirst("SecurityGroupRuleDescription." + i + ".Description"));
+            updates.add(update);
+        }
+        if (!updates.isEmpty()) {
+            service.updateSecurityGroupRuleDescriptionsByIds(region, p.getFirst("GroupId"), p.getFirst("GroupName"),
+                    updates, egress);
+        } else if (egress) {
+            service.updateSecurityGroupRuleDescriptionsEgress(region, p.getFirst("GroupId"),
+                    parseIpPermissions(p, "IpPermissions"));
+        } else {
+            service.updateSecurityGroupRuleDescriptionsIngress(region, p.getFirst("GroupId"),
+                    parseIpPermissions(p, "IpPermissions"));
+        }
+        return booleanResponse(response);
     }
 
     // ─── Key Pair handlers ────────────────────────────────────────────────────

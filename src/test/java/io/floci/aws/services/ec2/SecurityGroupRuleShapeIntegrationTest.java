@@ -131,4 +131,74 @@ class SecurityGroupRuleShapeIntegrationTest {
         assertThat(group.getString("DescribeSecurityGroupsResponse.securityGroupInfo.item.ipPermissionsEgress.item"
                 + ".find { it.ipProtocol == 'tcp' }.ipRanges.item.description"), equalTo("updated"));
     }
+
+    @Test
+    void protocolsWithoutPortsAreStoredPortlessWhateverPortsWereSent() {
+        String groupId = newGroup(205);
+
+        for (String protocol : List.of("50", "132")) {
+            XmlPath granted = permission(call("AuthorizeSecurityGroupIngress").formParam("GroupId", groupId), protocol, "0", PEER)
+                    .post("/").then().statusCode(200).extract().xmlPath();
+            assertThat(granted.getString("AuthorizeSecurityGroupIngressResponse.securityGroupRuleSet.item.fromPort"), equalTo("-1"));
+            assertThat(granted.getString("AuthorizeSecurityGroupIngressResponse.securityGroupRuleSet.item.toPort"), equalTo("-1"));
+        }
+        // The same rule sent without ports is a duplicate, described without a port range.
+        permission(call("AuthorizeSecurityGroupIngress").formParam("GroupId", groupId), "50", null, PEER)
+                .post("/").then().statusCode(400)
+                .body(containsString("InvalidPermission.Duplicate"))
+                .body(containsString("peer: " + PEER + ", 50, ALLOW"));
+        XmlPath group = call("DescribeSecurityGroups").formParam("GroupId.1", groupId)
+                .post("/").then().statusCode(200).extract().xmlPath();
+        assertThat(group.getString("DescribeSecurityGroupsResponse.securityGroupInfo.item.ipPermissions.item[0].fromPort"), equalTo(""));
+    }
+
+    @Test
+    void duplicateMessageDescribesIcmpAsTypeAndCode() {
+        String groupId = newGroup(206);
+        permission(call("AuthorizeSecurityGroupIngress").formParam("GroupId", groupId), "icmp", "8", PEER)
+                .post("/").then().statusCode(200);
+        permission(call("AuthorizeSecurityGroupIngress").formParam("GroupId", groupId), "icmp", "8", PEER)
+                .post("/").then().statusCode(400)
+                .body(containsString("peer: " + PEER + ", ICMP, type: 8, code: 8, ALLOW"));
+    }
+
+    @Test
+    void ruleDescriptionsCanBeUpdatedByRuleIdAndGroupName() {
+        String groupId = newGroup(207);
+        permission(call("AuthorizeSecurityGroupIngress").formParam("GroupId", groupId), "tcp", "22", PEER)
+                .formParam("IpPermissions.1.IpRanges.1.Description", "initial")
+                .post("/").then().statusCode(200);
+        String ruleId = rules(groupId).getString(
+                "DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item.find { it.cidrIpv4 == '" + PEER + "' }.securityGroupRuleId");
+
+        call("UpdateSecurityGroupRuleDescriptionsIngress").formParam("GroupId", groupId)
+                .formParam("SecurityGroupRuleDescription.1.SecurityGroupRuleId", ruleId)
+                .formParam("SecurityGroupRuleDescription.1.Description", "by id")
+                .post("/").then().statusCode(200);
+        assertThat(rules(groupId).getString(
+                "DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item.find { it.cidrIpv4 == '" + PEER + "' }.description"),
+                equalTo("by id"));
+
+        call("UpdateSecurityGroupRuleDescriptionsIngress").formParam("GroupId", groupId)
+                .formParam("SecurityGroupRuleDescription.1.SecurityGroupRuleId", "sgr-0123456789abcdef0")
+                .formParam("SecurityGroupRuleDescription.1.Description", "x")
+                .post("/").then().statusCode(400).body(containsString("InvalidSecurityGroupRuleId.NotFound"));
+
+        // GroupName stands in for GroupId, within the default VPC.
+        String name = "sg-" + UUID.randomUUID();
+        String defaultGroupId = call("CreateSecurityGroup").formParam("GroupName", name)
+                .formParam("GroupDescription", "rules").post("/").then().statusCode(200)
+                .extract().path("CreateSecurityGroupResponse.groupId");
+        permission(call("AuthorizeSecurityGroupIngress").formParam("GroupId", defaultGroupId), "tcp", "22", PEER)
+                .post("/").then().statusCode(200);
+        String namedRuleId = rules(defaultGroupId).getString(
+                "DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item.find { it.cidrIpv4 == '" + PEER + "' }.securityGroupRuleId");
+        call("UpdateSecurityGroupRuleDescriptionsIngress").formParam("GroupName", name)
+                .formParam("SecurityGroupRuleDescription.1.SecurityGroupRuleId", namedRuleId)
+                .formParam("SecurityGroupRuleDescription.1.Description", "by name")
+                .post("/").then().statusCode(200);
+        assertThat(rules(defaultGroupId).getString(
+                "DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item.find { it.cidrIpv4 == '" + PEER + "' }.description"),
+                equalTo("by name"));
+    }
 }
