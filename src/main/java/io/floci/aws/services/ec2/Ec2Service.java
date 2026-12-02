@@ -9759,12 +9759,21 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      * revoking it would take the successor's permission with it.
      */
     public void deleteSupersededRule(String region, String previousRuleId, SecurityGroupRule successor) {
-        boolean samePermission = securityGroupRules.get(key(region, previousRuleId))
-                .filter(prev -> ruleKey(prev).equals(ruleKey(successor)))
-                .isPresent();
-        if (samePermission) {
-            securityGroupRules.delete(key(region, previousRuleId));
-        } else {
+        // The key has no group or direction, so a rule moved to another group or flipped direction
+        // still holds its old permission and must be revoked.
+        boolean samePermission = false;
+        String groupId = successor.getGroupId();
+        if (groupId != null) {
+            synchronized (lockFor(key(region, groupId))) {
+                SecurityGroupRule prev = securityGroupRules.get(key(region, previousRuleId)).orElse(null);
+                samePermission = prev != null && groupId.equals(prev.getGroupId())
+                        && prev.isEgress() == successor.isEgress() && ruleKey(prev).equals(ruleKey(successor));
+                if (samePermission) {
+                    securityGroupRules.delete(key(region, previousRuleId));
+                }
+            }
+        }
+        if (!samePermission) {
             deleteSecurityGroupRule(region, previousRuleId);
         }
     }

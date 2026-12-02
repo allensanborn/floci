@@ -11863,6 +11863,57 @@ class Ec2ServiceTest {
     }
 
     @Test
+    void movingAnIdenticalRuleToAnotherGroupRevokesItFromTheFirst() throws Exception {
+        Ec2Service service = mockModeService();
+        String vpcId = service.createVpc("us-east-1", "10.81.0.0/16", false).getVpcId();
+        String groupA = service.createSecurityGroup("us-east-1", "a", "x", vpcId).getGroupId();
+        String groupB = service.createSecurityGroup("us-east-1", "b", "x", vpcId).getGroupId();
+        String ruleId = service.authorizeSecurityGroupIngress("us-east-1", groupA,
+                List.of(cidrPermission("tcp", 22, 22))).getFirst().getSecurityGroupRuleId();
+
+        reprovision(service, "AWS::EC2::SecurityGroupIngress", ruleId, groupB);
+
+        assertTrue(permissionsOf(service, groupA, false).isEmpty());
+        assertEquals(1, permissionsOf(service, groupB, false).size());
+    }
+
+    @Test
+    void supersedingAnIngressRuleWithAnIdenticalEgressRuleRevokesTheIngress() {
+        Ec2Service service = mockModeService();
+        String vpcId = service.createVpc("us-east-1", "10.82.0.0/16", false).getVpcId();
+        String groupId = service.createSecurityGroup("us-east-1", "a", "x", vpcId).getGroupId();
+        String ruleId = service.authorizeSecurityGroupIngress("us-east-1", groupId,
+                List.of(cidrPermission("tcp", 22, 22))).getFirst().getSecurityGroupRuleId();
+        SecurityGroupRule successor = service.authorizeSecurityGroupEgress("us-east-1", groupId,
+                List.of(cidrPermission("tcp", 22, 22))).getFirst();
+
+        service.deleteSupersededRule("us-east-1", ruleId, successor);
+
+        assertTrue(permissionsOf(service, groupId, false).isEmpty());
+        assertTrue(permissionsOf(service, groupId, true).stream()
+                .anyMatch(p -> Integer.valueOf(22).equals(p.getFromPort())));
+    }
+
+    private static List<IpPermission> permissionsOf(Ec2Service service, String groupId, boolean egress) {
+        SecurityGroup group = service.describeSecurityGroups("us-east-1", List.of(groupId), List.of(), Map.of()).getFirst();
+        return egress ? group.getIpPermissionsEgress() : group.getIpPermissions();
+    }
+
+    private static void reprovision(Ec2Service service, String type, String previousRuleId, String groupId)
+            throws Exception {
+        StackResource resource = new StackResource();
+        resource.setLogicalId("Ssh");
+        resource.setResourceType(type);
+        resource.setPhysicalId(previousRuleId);
+        resource.setAttributes(new HashMap<>());
+        new Ec2SecurityGroupRuleCfnProvisioner(service).provision(resource, new ObjectMapper().readTree(
+                "{\"GroupId\": \"" + groupId + "\", \"IpProtocol\": \"tcp\", \"FromPort\": 22,"
+                        + " \"ToPort\": 22, \"CidrIp\": \"0.0.0.0/0\"}"),
+                new ProvisionContext(ProvisionContexts.passthroughEngine(), "us-east-1", "000000000000",
+                        "stack", previousRuleId));
+    }
+
+    @Test
     void ruleDescriptionUpdateLeavesAPeerOfAnotherOwnerAlone() {
         Ec2Service service = mockModeService();
         String vpcId = service.createVpc("us-east-1", "10.80.0.0/16", false).getVpcId();
