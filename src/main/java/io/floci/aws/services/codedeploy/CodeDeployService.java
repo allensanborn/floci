@@ -818,6 +818,9 @@ public class CodeDeployService {
     }
 
     public OnPremisesInstance getOnPremisesInstance(String region, String instanceName) {
+        if (instanceName == null || instanceName.isBlank()) {
+            throw new AwsException("InstanceNameRequiredException", "Instance name is missing", 400);
+        }
         return requireOnPremisesInstance(region, instanceName);
     }
 

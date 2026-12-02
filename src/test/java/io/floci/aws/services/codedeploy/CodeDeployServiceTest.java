@@ -801,6 +801,14 @@ class CodeDeployServiceTest {
     }
 
     @Test
+    void getOnPremisesInstanceWithEmptyNameAnswersInstanceNameRequired() {
+        assertAws("InstanceNameRequiredException", "Instance name is missing",
+                () -> service.getOnPremisesInstance(REGION, ""));
+        assertAws("InstanceNameRequiredException", "Instance name is missing",
+                () -> service.getOnPremisesInstance(REGION, "  "));
+    }
+
+    @Test
     void onPremisesBatchGetOmitsUnknownAndTagOpsUseHostNotRegisteredMessage() {
         service.registerOnPremisesInstance(REGION, "h1", null, "arn:aws:iam::000000000000:user/u");
         assertEquals(List.of("h1"), service.batchGetOnPremisesInstances(REGION, List.of("h1", "gone")).stream()
