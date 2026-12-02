@@ -9535,6 +9535,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      */
     public Optional<SecurityGroupRule> unchangedRule(String region, String ruleId, String groupId, IpPermission perm) {
         canonicalize(perm);
+        // Stored rules carry the resolved owner, so the candidate must be resolved the same way to compare.
+        resolveGroupReferences(region, getRequiredSecurityGroup(region, groupId).getVpcId(), perm);
         return securityGroupRules.get(key(region, ruleId))
                 .filter(prev -> groupId.equals(prev.getGroupId()))
                 .filter(prev -> buildRules(groupId, perm, prev.isEgress()).stream()
