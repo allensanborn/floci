@@ -1,8 +1,8 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.iam.IamService;
@@ -13,6 +13,8 @@ import io.floci.aws.testutil.IamServiceTestHelper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashMap;
 import java.util.List;
@@ -24,7 +26,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.returnsFirstArg;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
@@ -40,11 +44,12 @@ class IamUserCfnProvisionerTest {
 
     private final IamService iam = mock(IamService.class);
     private final IamUserCfnProvisioner provisioner = new IamUserCfnProvisioner(iam);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     @BeforeEach
     void configureInlinePolicyChanges() {
         IamInlinePolicyMock.configure(iam);
+        when(iam.canonicalPolicyArn(anyString())).thenAnswer(returnsFirstArg());
     }
 
     private ProvisionContext ctx() {
@@ -52,7 +57,7 @@ class IamUserCfnProvisionerTest {
 
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null ? null : node.asText();
+            return node == null ? null : JsonNodes.asText(node);
         });
 
         when(engine.resolveNode(any())).thenAnswer(inv -> inv.getArgument(0));
@@ -63,7 +68,7 @@ class IamUserCfnProvisionerTest {
 
         when(engine.resolveJsonAttributeStrict(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node != null && node.isTextual() ? node.asText() : node.toString();
+            return node != null && node.isString() ? node.asString() : node.toString();
         });
 
         return new ProvisionContext(engine, "us-east-1", ACCOUNT_ID, "test-stack");

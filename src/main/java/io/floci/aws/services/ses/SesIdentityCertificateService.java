@@ -1,6 +1,5 @@
 package io.floci.aws.services.ses;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.CertificateMaterialException;
@@ -18,6 +17,7 @@ import io.floci.aws.services.ses.model.IdentityCertificate;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.security.GeneralSecurityException;
 import java.security.PublicKey;
@@ -325,8 +325,10 @@ public class SesIdentityCertificateService {
                         + emailIdentity + ">.");
             }
         } else if (!fromAddress.equals(emailIdentity)) {
-            // The model requires an exact match; SES's wording for a mismatch was not probed.
-            throw badRequest("FromAddress <" + fromAddress + "> does not match the email identity <"
+            // The model requires an exact match, so the comparison is case-sensitive (not probed).
+            // The wording was probed 2026-11-18 on AssociateEmailIdentityCertificate, where it is
+            // reported ahead of the 404 for an identity that does not exist.
+            throw badRequest("FromAddress <" + fromAddress + "> must match the email identity <"
                     + emailIdentity + ">.");
         }
         return fromAddress;

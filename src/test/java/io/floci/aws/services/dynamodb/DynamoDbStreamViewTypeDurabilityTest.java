@@ -1,9 +1,6 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.PersistentStorage;
 import io.floci.aws.core.storage.StorageBackend;
@@ -11,6 +8,9 @@ import io.floci.aws.services.dynamodb.model.StreamDescription;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Path;
 import java.util.Map;
@@ -32,7 +32,7 @@ class DynamoDbStreamViewTypeDurabilityTest {
     private static final String TABLE = "durable-stream";
     private static final String REGION = "us-east-1";
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     /** A store backed by a real file, so a "restart" is just reading it again. */
     private StorageBackend<String, TableDefinition> diskStore(Path file) {
@@ -88,13 +88,16 @@ class DynamoDbStreamViewTypeDurabilityTest {
     }
 
     @Test
-    void updateTableViewTypeRetargetSurvivesARestart(@TempDir Path tmp) throws Exception {
+    void updateTableDisableThenEnableWithAnotherViewTypeSurvivesARestart(@TempDir Path tmp) throws Exception {
         Path file = tmp.resolve("tables.json");
         StorageBackend<String, TableDefinition> store = diskStore(file);
         DynamoDbStreamService streams = new DynamoDbStreamService(mapper, store);
         NativeDynamoDbJsonHandler handler = handlerFor(store, streams);
 
         handler.handle("CreateTable", createTableRequest("NEW_AND_OLD_IMAGES"), REGION);
+        ObjectNode disable = mapper.createObjectNode().put("TableName", TABLE);
+        disable.putObject("StreamSpecification").put("StreamEnabled", false);
+        handler.handle("UpdateTable", disable, REGION);
         handler.handle("UpdateTable", updateViewTypeRequest("KEYS_ONLY"), REGION);
 
         assertEquals("KEYS_ONLY", reloadFromDisk(file).getStreamViewType(),

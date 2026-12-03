@@ -1,8 +1,7 @@
 package io.floci.aws.services.lambda;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.lambda.model.EventSourceMapping;
 import io.floci.aws.services.lambda.model.InvocationType;
 import io.floci.aws.services.lambda.model.InvokeResult;
@@ -12,13 +11,18 @@ import io.floci.aws.services.pipes.PipesFilterMatcher;
 import io.floci.aws.services.sqs.SqsService;
 import io.floci.aws.services.sqs.model.Message;
 import io.floci.aws.services.sqs.model.MessageAttributeValue;
+import io.floci.aws.testing.ParallelLocks;
 import io.vertx.core.Vertx;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -43,9 +47,10 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class SqsEventSourcePollerTest {
 
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final ObjectMapper OBJECT_MAPPER = JacksonConfig.jsonMapper();
     private SqsEventSourcePoller poller;
     private SqsService sqsService;
     private LambdaExecutorService executorService;
@@ -108,14 +113,14 @@ class SqsEventSourcePollerTest {
         assertNotNull(attrs.get("SenderId"));
         assertNotNull(attrs.get("ApproximateFirstReceiveTimestamp"));
 
-        assertEquals("123456789012", attrs.get("SenderId").asText());
+        assertEquals("123456789012", attrs.get("SenderId").asString());
         assertEquals(String.valueOf(Instant.parse("2026-01-15T10:30:00Z").toEpochMilli()),
-                attrs.get("SentTimestamp").asText());
+                attrs.get("SentTimestamp").asString());
         assertEquals(String.valueOf(firstReceived.toEpochMilli()),
-                attrs.get("ApproximateFirstReceiveTimestamp").asText());
-        assertEquals("aws:sqs", record.get("eventSource").asText());
-        assertEquals("arn:aws:sqs:us-east-1:123456789012:my-queue", record.get("eventSourceARN").asText());
-        assertEquals("us-east-1", record.get("awsRegion").asText());
+                attrs.get("ApproximateFirstReceiveTimestamp").asString());
+        assertEquals("aws:sqs", record.get("eventSource").asString());
+        assertEquals("arn:aws:sqs:us-east-1:123456789012:my-queue", record.get("eventSourceARN").asString());
+        assertEquals("us-east-1", record.get("awsRegion").asString());
 
         // message with no attributes — messageAttributes must be an empty object, not absent
         assertTrue(record.get("messageAttributes").isObject());
@@ -147,8 +152,8 @@ class SqsEventSourcePollerTest {
 
         JsonNode color = msgAttrs.get("color");
         assertNotNull(color, "color attribute must be present");
-        assertEquals("String", color.get("dataType").asText());
-        assertEquals("red",    color.get("stringValue").asText());
+        assertEquals("String", color.get("dataType").asString());
+        assertEquals("red",    color.get("stringValue").asString());
         assertNull(color.get("binaryValue"));
         assertTrue(color.get("stringListValues").isArray());
         assertTrue(color.get("binaryListValues").isArray());
@@ -176,8 +181,8 @@ class SqsEventSourcePollerTest {
         JsonNode color = OBJECT_MAPPER.readTree(event)
                 .get("Records").get(0).get("messageAttributes").get("count");
 
-        assertEquals("Number", color.get("dataType").asText());
-        assertEquals("42",     color.get("stringValue").asText());
+        assertEquals("Number", color.get("dataType").asString());
+        assertEquals("42",     color.get("stringValue").asString());
     }
 
     @Test
@@ -199,11 +204,11 @@ class SqsEventSourcePollerTest {
         JsonNode data = OBJECT_MAPPER.readTree(event)
                 .get("Records").get(0).get("messageAttributes").get("data");
 
-        assertEquals("Binary", data.get("dataType").asText());
+        assertEquals("Binary", data.get("dataType").asString());
         assertNull(data.get("stringValue"));
         assertEquals(
                 Base64.getEncoder().encodeToString(raw),
-                data.get("binaryValue").asText());
+                data.get("binaryValue").asString());
     }
 
     @Test
@@ -230,8 +235,8 @@ class SqsEventSourcePollerTest {
         String event = poller.buildSqsEvent(List.of(msg1, msg2), esm);
         JsonNode records = OBJECT_MAPPER.readTree(event).get("Records");
 
-        assertEquals("v1", records.get(0).get("messageAttributes").get("attr1").get("stringValue").asText());
-        assertEquals("v2", records.get(1).get("messageAttributes").get("attr2").get("stringValue").asText());
+        assertEquals("v1", records.get(0).get("messageAttributes").get("attr1").get("stringValue").asString());
+        assertEquals("v2", records.get(1).get("messageAttributes").get("attr2").get("stringValue").asString());
     }
 
     @Test
@@ -250,10 +255,10 @@ class SqsEventSourcePollerTest {
         String event = poller.buildSqsEvent(List.of(msg), esm);
         JsonNode attrs = OBJECT_MAPPER.readTree(event).get("Records").get(0).get("attributes");
 
-        assertEquals("groupA", attrs.get("MessageGroupId").asText());
-        assertEquals("27", attrs.get("SequenceNumber").asText());
+        assertEquals("groupA", attrs.get("MessageGroupId").asString());
+        assertEquals("27", attrs.get("SequenceNumber").asString());
         assertEquals("6e809cbda0732ac4845916a59016f954",
-                attrs.get("MessageDeduplicationId").asText());
+                attrs.get("MessageDeduplicationId").asString());
     }
 
     @Test
@@ -288,7 +293,7 @@ class SqsEventSourcePollerTest {
         JsonNode root = OBJECT_MAPPER.readTree(event);
         JsonNode attrs = root.get("Records").get(0).get("attributes");
 
-        assertEquals("000000000000", attrs.get("SenderId").asText());
+        assertEquals("000000000000", attrs.get("SenderId").asString());
     }
 
     private EventSourceMapping esm() {
@@ -338,8 +343,7 @@ class SqsEventSourcePollerTest {
         // The failed message must be made visible again after the queue's own visibility
         // timeout (2s here) so the next poll re-receives it and the queue's RedrivePolicy
         // can move it to the DLQ — rather than staying in-flight for fn.timeout + 30s.
-        verify(sqsService).changeMessageVisibility(
-                esm.getQueueUrl(), "rh-m1", 2, "us-east-1");
+        verify(sqsService).changeMessageVisibilityIfUnchanged(esm.getQueueUrl(), "rh-m1", null, 2, "us-east-1");
         verify(sqsService, never()).deleteMessage(any(), any(), any());
     }
 
@@ -413,8 +417,7 @@ class SqsEventSourcePollerTest {
         awaitPoll(poller.pollAndInvoke(esm));
 
         // Falls back to the AWS default of 30s rather than 0 (which would spin a tight retry loop).
-        verify(sqsService).changeMessageVisibility(
-                esm.getQueueUrl(), "rh-m1", 30, "us-east-1");
+        verify(sqsService).changeMessageVisibilityIfUnchanged(esm.getQueueUrl(), "rh-m1", null, 30, "us-east-1");
     }
 
     @Test
@@ -436,7 +439,7 @@ class SqsEventSourcePollerTest {
         awaitPoll(poller.pollAndInvoke(esm));
 
         verify(sqsService).deleteMessage(esm.getQueueUrl(), "rh-m1", "us-east-1");
-        verify(sqsService, never()).changeMessageVisibility(any(), any(), anyInt(), any());
+        verify(sqsService, never()).changeMessageVisibilityIfUnchanged(any(), any(), any(), anyInt(), any());
     }
 
     @Test
@@ -463,8 +466,8 @@ class SqsEventSourcePollerTest {
         JsonNode secondTs = OBJECT_MAPPER.readTree(secondCall)
                 .get("Records").get(0).get("attributes").get("ApproximateFirstReceiveTimestamp");
 
-        assertEquals(String.valueOf(firstReceived.toEpochMilli()), firstTs.asText());
-        assertEquals(firstTs.asText(), secondTs.asText(),
+        assertEquals(String.valueOf(firstReceived.toEpochMilli()), firstTs.asString());
+        assertEquals(firstTs.asString(), secondTs.asString(),
                 "ApproximateFirstReceiveTimestamp must not change between retries");
     }
 
@@ -479,8 +482,8 @@ class SqsEventSourcePollerTest {
         clock.addAndGet(10L);
         JsonNode second = OBJECT_MAPPER.readTree(poller.buildSqsEvent(List.of(msg), esm()));
 
-        assertEquals("1000", first.at("/Records/0/attributes/ApproximateFirstReceiveTimestamp").asText());
-        assertEquals("1010", second.at("/Records/0/attributes/ApproximateFirstReceiveTimestamp").asText());
+        assertEquals("1000", first.at("/Records/0/attributes/ApproximateFirstReceiveTimestamp").asString());
+        assertEquals("1010", second.at("/Records/0/attributes/ApproximateFirstReceiveTimestamp").asString());
         assertNull(msg.getFirstReceiveTimestamp());
     }
 
@@ -727,13 +730,13 @@ class SqsEventSourcePollerTest {
         try {
             JsonNode records = OBJECT_MAPPER.readTree(payload.getValue()).get("Records");
             assertEquals(1, records.size());
-            assertEquals("m1", records.get(0).get("messageId").asText());
+            assertEquals("m1", records.get(0).get("messageId").asString());
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
         // m1 deleted after successful invoke; nothing returned to the queue.
         verify(sqsService).deleteMessage(esm.getQueueUrl(), "rh-m1", "us-east-1");
-        verify(sqsService, never()).changeMessageVisibility(any(), any(), anyInt(), any());
+        verify(sqsService, never()).changeMessageVisibilityIfUnchanged(any(), any(), any(), anyInt(), any());
     }
 
     @Test
@@ -770,7 +773,7 @@ class SqsEventSourcePollerTest {
         // Filtered-out m2 is consumed (deleted) regardless of the invoke outcome.
         verify(sqsService).deleteMessage(esm.getQueueUrl(), "rh-m2", "us-east-1");
         // Matched m1 failed → returned to the queue (visibility reset), NOT deleted.
-        verify(sqsService).changeMessageVisibility(esm.getQueueUrl(), "rh-m1", 5, "us-east-1");
+        verify(sqsService).changeMessageVisibilityIfUnchanged(esm.getQueueUrl(), "rh-m1", null, 5, "us-east-1");
         verify(sqsService, never()).deleteMessage(esm.getQueueUrl(), "rh-m1", "us-east-1");
     }
 
@@ -794,7 +797,7 @@ class SqsEventSourcePollerTest {
         verify(sqsService).deleteMessage(esm.getQueueUrl(), "rh-m1", "us-east-1");
         verify(sqsService).deleteMessage(esm.getQueueUrl(), "rh-m2", "us-east-1");
         // The stale failure id does not cause a second delete or a visibility reset.
-        verify(sqsService, never()).changeMessageVisibility(any(), any(), anyInt(), any());
+        verify(sqsService, never()).changeMessageVisibilityIfUnchanged(any(), any(), any(), anyInt(), any());
     }
 
     @Test
@@ -815,7 +818,7 @@ class SqsEventSourcePollerTest {
         try {
             JsonNode records = OBJECT_MAPPER.readTree(payload.getValue()).get("Records");
             assertEquals(1, records.size());
-            assertEquals("m2", records.get(0).get("messageId").asText());
+            assertEquals("m2", records.get(0).get("messageId").asString());
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -855,8 +858,8 @@ class SqsEventSourcePollerTest {
 
         // AWS treats these as a complete failure: nothing is deleted, every delivered
         // message goes back to the queue for retry/redrive.
-        verify(sqsService).changeMessageVisibility(esm.getQueueUrl(), "rh-m1", 2, "us-east-1");
-        verify(sqsService).changeMessageVisibility(esm.getQueueUrl(), "rh-m2", 2, "us-east-1");
+        verify(sqsService).changeMessageVisibilityIfUnchanged(esm.getQueueUrl(), "rh-m1", null, 2, "us-east-1");
+        verify(sqsService).changeMessageVisibilityIfUnchanged(esm.getQueueUrl(), "rh-m2", null, 2, "us-east-1");
         verify(sqsService, never()).deleteMessage(any(), any(), any());
     }
 
@@ -872,7 +875,7 @@ class SqsEventSourcePollerTest {
 
         verify(sqsService).deleteMessage(esm.getQueueUrl(), "rh-m1", "us-east-1");
         verify(sqsService).deleteMessage(esm.getQueueUrl(), "rh-m2", "us-east-1");
-        verify(sqsService, never()).changeMessageVisibility(any(), any(), anyInt(), any());
+        verify(sqsService, never()).changeMessageVisibilityIfUnchanged(any(), any(), any(), anyInt(), any());
     }
 
     @Test
@@ -880,8 +883,100 @@ class SqsEventSourcePollerTest {
         EventSourceMapping esm = pollReportingBatch("{\"batchItemFailures\":[{\"itemIdentifier\":\"m2\"}]}");
 
         verify(sqsService).deleteMessage(esm.getQueueUrl(), "rh-m1", "us-east-1");
-        verify(sqsService).changeMessageVisibility(esm.getQueueUrl(), "rh-m2", 2, "us-east-1");
+        verify(sqsService).changeMessageVisibilityIfUnchanged(esm.getQueueUrl(), "rh-m2", null, 2, "us-east-1");
         verify(sqsService, never()).deleteMessage(esm.getQueueUrl(), "rh-m2", "us-east-1");
-        verify(sqsService, never()).changeMessageVisibility(eq(esm.getQueueUrl()), eq("rh-m1"), anyInt(), any());
+        verify(sqsService, never()).changeMessageVisibilityIfUnchanged(eq(esm.getQueueUrl()), eq("rh-m1"), any(), anyInt(), any());
+    }
+
+    @Test
+    void partialBatchFailure_functionChangedVisibility_returnsTheMessageAgainstItsReceiveTimeVisibility() {
+        LambdaFunction fn = stubThrowFn();
+        EventSourceMapping esm = esm();
+        esm.setFunctionResponseTypes(List.of("ReportBatchItemFailures"));
+        Instant setByReceive = Instant.parse("2026-01-15T10:31:00Z");
+        Message msg = message("m1");
+        msg.setVisibleAt(setByReceive);
+        stubReceive(esm, List.of(msg));
+        when(sqsService.getQueueAttributes(eq(esm.getQueueUrl()), any(), eq("us-east-1")))
+                .thenReturn(Map.of("VisibilityTimeout", "2"));
+        InvokeResult result = new InvokeResult();
+        result.setPayload("{\"batchItemFailures\":[{\"itemIdentifier\":\"m1\"}]}".getBytes());
+        when(executorService.invoke(eq(fn), any(byte[].class), eq(InvocationType.RequestResponse)))
+                .thenAnswer(invocation -> {
+                    // The received message is the queue's live instance, so a ChangeMessageVisibility
+                    // call the function makes shows up on it.
+                    msg.setVisibleAt(setByReceive.plusSeconds(5));
+                    return result;
+                });
+
+        awaitPoll(poller.pollAndInvoke(esm));
+
+        verify(sqsService).changeMessageVisibilityIfUnchanged(
+                esm.getQueueUrl(), "rh-m1", setByReceive, 2, "us-east-1");
+        verify(sqsService, never()).changeMessageVisibility(any(), any(), anyInt(), any());
+        verify(sqsService, never()).deleteMessage(any(), any(), any());
+    }
+
+    @Test
+    void batchingWindow_failedMessage_isReturnedAgainstTheVisibilityItsReceiveSet() {
+        LambdaFunction fn = stubThrowFn();
+        EventSourceMapping esm = esm();
+        esm.setBatchSize(2);
+        esm.setMaximumBatchingWindowInSeconds(5);
+        AtomicLong now = new AtomicLong(0);
+        poller.setClockForTest(now::get);
+        Instant setByReceive = Instant.parse("2026-01-15T10:31:00Z");
+        Message msg = message("m1");
+        msg.setVisibleAt(setByReceive);
+        when(sqsService.receiveMessage(eq(esm.getQueueUrl()), anyInt(), anyInt(), anyInt(), eq("us-east-1")))
+                .thenReturn(List.of(msg))
+                .thenReturn(List.of());
+        when(sqsService.getQueueAttributes(eq(esm.getQueueUrl()), any(), eq("us-east-1")))
+                .thenReturn(Map.of("VisibilityTimeout", "2"));
+        InvokeResult failure = new InvokeResult();
+        failure.setFunctionError("Handled");
+        when(executorService.invoke(eq(fn), any(byte[].class), eq(InvocationType.RequestResponse)))
+                .thenAnswer(invocation -> {
+                    msg.setVisibleAt(setByReceive.plusSeconds(5));
+                    return failure;
+                });
+
+        awaitPoll(poller.pollAndInvoke(esm));
+        verify(executorService, never()).invoke(any(), any(), any());
+        now.set(5000);
+        awaitPoll(poller.pollAndInvoke(esm));
+
+        verify(sqsService).changeMessageVisibilityIfUnchanged(
+                esm.getQueueUrl(), "rh-m1", setByReceive, 2, "us-east-1");
+    }
+
+    @Test
+    void partialBatchFailure_messageReceivedAgainDuringInvocation_returnsItWithTheOriginalReceipt() {
+        LambdaFunction fn = stubThrowFn();
+        EventSourceMapping esm = esm();
+        esm.setFunctionResponseTypes(List.of("ReportBatchItemFailures"));
+        Instant setByReceive = Instant.parse("2026-01-15T10:31:00Z");
+        Message msg = message("m1");
+        msg.setVisibleAt(setByReceive);
+        stubReceive(esm, List.of(msg));
+        when(sqsService.getQueueAttributes(eq(esm.getQueueUrl()), any(), eq("us-east-1")))
+                .thenReturn(Map.of("VisibilityTimeout", "2"));
+        InvokeResult result = new InvokeResult();
+        result.setPayload("{\"batchItemFailures\":[{\"itemIdentifier\":\"m1\"}]}".getBytes());
+        when(executorService.invoke(eq(fn), any(byte[].class), eq(InvocationType.RequestResponse)))
+                .thenAnswer(invocation -> {
+                    // Another consumer receives the message once the function's short visibility
+                    // runs out, which gives the queue's live instance a new handle and visibility.
+                    msg.setReceiptHandle("rh-m1-second");
+                    msg.setVisibleAt(setByReceive.plusSeconds(30));
+                    return result;
+                });
+
+        awaitPoll(poller.pollAndInvoke(esm));
+
+        verify(sqsService).changeMessageVisibilityIfUnchanged(
+                esm.getQueueUrl(), "rh-m1", setByReceive, 2, "us-east-1");
+        verify(sqsService, never()).changeMessageVisibilityIfUnchanged(
+                eq(esm.getQueueUrl()), eq("rh-m1-second"), any(), anyInt(), any());
     }
 }

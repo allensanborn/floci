@@ -56,6 +56,11 @@ reports or CloudWatch delivery logs.
 `AddPermission` and `RemovePermission` edit the topic's `Policy` attribute the way AWS does: the
 label becomes the statement's `Sid` and each account becomes its `root` principal. A topic with no
 policy set starts from the default one AWS gives a new topic, and `GetTopicAttributes` returns it.
+A policy may only grant SNS's own actions: `AddPermission`, and a `Policy` set through
+`SetTopicAttributes` or `CreateTopic`, answer `InvalidParameter` ("Policy statement action out of
+service scope!") for an `sns:` action SNS does not have, such as `sns:PublishBatch`, which AWS
+covers with `sns:Publish`. `Receive` is accepted, and action names in a policy are matched
+ignoring case. Wildcards, `NotAction` and other services' actions are not checked.
 Under IAM enforcement the topic policy decides what AWS services may publish to the topic, such as
 [SES's event destinations and notifications](ses.md#iam-enforcement), and takes part in an IAM
 caller's request the way any [resource-based policy](iam.md#resource-based-policies) does when the
@@ -154,6 +159,38 @@ retries. If all attempts fail and the subscription has a `RedrivePolicy` contain
 `deadLetterTargetArn` for an SQS queue, Floci sends the original notification to that queue. SNS
 `Publish` still returns its message ID after downstream delivery fails. This is a bounded local
 policy; it does not reproduce AWS delivery retry timing or scale.
+
+## HTTP and HTTPS delivery retries
+
+Floci retries an `http`/`https` notification the way AWS does: a `5xx` or `429` answer, or an
+endpoint that cannot be reached (connection refused, timeout), is retried by the subscription's
+effective delivery policy, and any other answer, such as `400` or `404`, is a permanent failure
+that is not retried. Retries are scheduled, so a slow or failing endpoint never holds up `Publish`
+or other subscribers.
+
+The policy is the subscription's `DeliveryPolicy` `healthyRetryPolicy`, unless the topic's
+`DeliveryPolicy` sets `http.disableSubscriptionOverrides`, then the topic's
+`http.defaultHealthyRetryPolicy`, then the AWS default advertised in `EffectiveDeliveryPolicy`:
+3 retries, 20 seconds apart. Floci honors `numRetries`, the no-delay (`numNoDelayRetries`),
+pre-backoff (`numMinDelayRetries`), backoff and post-backoff (`numMaxDelayRetries`) phases,
+`minDelayTarget`, `maxDelayTarget` and `backoffFunction`. AWS publishes the shape of each backoff
+function but not its formula, so the backoff delays between the two targets are close to AWS's,
+not identical, and Floci adds no jitter. Throttle and request policies are not applied.
+
+When a notification fails permanently or runs out of retries and the subscription has a
+`RedrivePolicy` naming an SQS queue, Floci sends the notification body to that queue, as AWS does.
+Otherwise it is dropped with a warning in the log. The `SubscriptionConfirmation` is posted once.
+
+Pending retries are held in memory and, as on AWS, bounded only per message by the delivery policy.
+Deleting the subscription or its topic cancels its pending retries, and a state reset
+(`POST /_floci/state/reset`) or shutdown cancels them all.
+
+```bash
+aws sns set-subscription-attributes --subscription-arn "$SUB_ARN" \
+  --attribute-name DeliveryPolicy \
+  --attribute-value '{"healthyRetryPolicy":{"numRetries":5,"numNoDelayRetries":1,"minDelayTarget":1,"maxDelayTarget":10,"backoffFunction":"exponential"}}' \
+  --endpoint-url http://localhost:4566
+```
 
 ## HTTP and HTTPS endpoint addresses
 

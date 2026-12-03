@@ -177,6 +177,33 @@ class GlueViewDdlBuilderTest {
     }
 
     /**
+     * A Parquet timestamp is read as Athena's whether the table is read whole, through its registered partitions, or
+     * is empty. The session's zone is not the views' to set: Athena's queries pin it with their function macros.
+     */
+    @Test
+    void viewsReadParquetTimestampsHoweverTheTableIsRead() {
+        Table plain = projectingParquetTable("s3://b/data/", Map.of());
+        plain.setPartitionKeys(List.of());
+        plain.getStorageDescriptor().setColumns(List.of(column("id"), column("created_at", "timestamp")));
+        Table registered = projectingParquetTable("s3://b/data/", Map.of());
+        registered.getStorageDescriptor().setColumns(List.of(column("id"), column("created_at", "timestamp")));
+        when(glueService.getPartitions("audit", "events")).thenReturn(List.of(partition(null, "a", "b")));
+        Table empty = projectingParquetTable("s3://empty/data/", Map.of());
+        empty.setPartitionKeys(List.of());
+        empty.getStorageDescriptor().setColumns(List.of(column("created_at", "timestamp")));
+        holds("empty", "data/");
+
+        Map<Table, String> paths = Map.of(plain, "FROM read_parquet('s3://b/data/**'", registered, "JOIN (VALUES",
+                empty, "LIMIT 0");
+        for (Table table : List.of(plain, registered, empty)) {
+            String ddl = ddlFor(table);
+            assertTrue(ddl.contains(paths.get(table)), ddl);
+            assertFalse(ddl.contains("TimeZone"), ddl);
+        }
+        assertTrue(ddlFor(plain).contains("ELSE CAST(\"created_at\" AS TIMESTAMP) END) AS \"created_at\""));
+    }
+
+    /**
      * A template of bare values, one folder per key. The files hold no partition columns, so each
      * value comes from the object's path, through the template, as Athena maps it; without this the
      * view selects columns nothing defines and DuckDB rejects it.

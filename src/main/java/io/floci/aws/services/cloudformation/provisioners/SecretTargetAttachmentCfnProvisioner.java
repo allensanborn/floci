@@ -1,9 +1,5 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.docdb.DocDbService;
@@ -16,6 +12,10 @@ import io.floci.aws.services.secretsmanager.SecretsManagerService;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -241,7 +241,7 @@ public class SecretTargetAttachmentCfnProvisioner implements CfnResourceProvisio
                 return Optional.empty();
             }
             return Optional.of(((ObjectNode) parsed).deepCopy());
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             return Optional.empty();
         }
     }
@@ -274,7 +274,8 @@ public class SecretTargetAttachmentCfnProvisioner implements CfnResourceProvisio
         return new SecretTargetConnection(
                 instance.getEngine().name().toLowerCase(Locale.ROOT),
                 instance.getEndpoint().address(),
-                instance.getEndpoint().port(),
+                // Where clients connect, which differs from the endpoint while it advertises the requested Port.
+                rdsService.connectablePort(instance),
                 instance.getDbName(),
                 "dbInstanceIdentifier",
                 instance.getDbInstanceIdentifier());
@@ -293,7 +294,7 @@ public class SecretTargetAttachmentCfnProvisioner implements CfnResourceProvisio
         return new SecretTargetConnection(
                 cluster.getEngine().name().toLowerCase(Locale.ROOT),
                 cluster.getEndpoint().address(),
-                cluster.getEndpoint().port(),
+                rdsService.connectablePort(cluster),
                 cluster.getDatabaseName(),
                 "dbClusterIdentifier",
                 cluster.getDbClusterIdentifier());

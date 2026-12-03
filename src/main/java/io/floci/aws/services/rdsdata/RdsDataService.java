@@ -1,12 +1,9 @@
 package io.floci.aws.services.rdsdata;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.DatabaseSecretCredentials;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.Resettable;
 import io.floci.aws.core.common.SqlParameterParser.ParsedSql;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.EndpointInfo;
@@ -20,6 +17,10 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Array;
@@ -190,11 +191,12 @@ public class RdsDataService implements Resettable {
     }
 
     public ObjectNode executeStatement(JsonNode request, String region) {
+        validateRequestDatabase(request);
         rejectUnsupportedOptions(request);
 
         String sql = requiredText(request, "sql");
         Map<String, JsonNode> parameters = parseParameters(request);
-        boolean includeMetadata = request.path("includeResultMetadata").asBoolean(false);
+        boolean includeMetadata = JsonNodes.asBoolean(request.path("includeResultMetadata"), false);
 
         try {
             return onTargetConnection(request, region, (connection, engine) ->
@@ -205,6 +207,7 @@ public class RdsDataService implements Resettable {
     }
 
     public ObjectNode batchExecuteStatement(JsonNode request, String region) {
+        validateRequestDatabase(request);
         String sql = requiredText(request, "sql");
         List<Map<String, JsonNode>> parameterSets = parseParameterSets(request);
 
@@ -217,6 +220,7 @@ public class RdsDataService implements Resettable {
     }
 
     public ObjectNode beginTransaction(JsonNode request, String region) {
+        validateRequestDatabase(request);
         cleanupExpiredTransactions();
         String resourceArn = requiredText(request, "resourceArn");
         requiredText(request, "secretArn");
@@ -259,9 +263,10 @@ public class RdsDataService implements Resettable {
     public ObjectNode commitTransaction(JsonNode request, String region) {
         String transactionId = requiredText(request, "transactionId");
         String resourceArn = requiredText(request, "resourceArn");
-        requiredText(request, "secretArn");
+        String secretArn = requiredText(request, "secretArn");
         TransactionContext tx = transaction(transactionId);
         validateTransactionResource(tx, resourceArn, region);
+        secretCredentials(secretArn, region);
         acquireTransaction(tx);
         try {
             requireActiveTransaction(transactionId, tx);
@@ -286,9 +291,10 @@ public class RdsDataService implements Resettable {
     public ObjectNode rollbackTransaction(JsonNode request, String region) {
         String transactionId = requiredText(request, "transactionId");
         String resourceArn = requiredText(request, "resourceArn");
-        requiredText(request, "secretArn");
+        String secretArn = requiredText(request, "secretArn");
         TransactionContext tx = transaction(transactionId);
         validateTransactionResource(tx, resourceArn, region);
+        secretCredentials(secretArn, region);
         acquireTransaction(tx);
         try {
             requireActiveTransaction(transactionId, tx);
@@ -313,12 +319,13 @@ public class RdsDataService implements Resettable {
     private ObjectNode onTargetConnection(JsonNode request, String region, ConnectionWork work)
             throws SQLException {
         String resourceArn = requiredText(request, "resourceArn");
-        requiredText(request, "secretArn");
+        String secretArn = requiredText(request, "secretArn");
         String transactionId = textOrNull(request, "transactionId");
 
         if (transactionId != null && !transactionId.isBlank()) {
             TransactionContext tx = transaction(transactionId);
             validateTransactionIdentity(tx, request, region);
+            secretCredentials(secretArn, region);
             acquireTransaction(tx);
             try {
                 requireActiveTransaction(transactionId, tx);
@@ -664,21 +671,30 @@ public class RdsDataService implements Resettable {
     private DatabaseSecretCredentials credentials(JsonNode request, RdsDataResourceResolver.DatabaseTarget target, String region) {
         String secretArn = textOrNull(request, "secretArn");
         if (secretArn != null && !secretArn.isBlank()) {
-            SecretVersion secret;
-            try {
-                secret = secretsManagerService.getSecretValue(secretArn, null, null, region);
-            } catch (AwsException e) {
-                throw new AwsException("SecretsErrorException", e.getMessage(), 400);
-            }
-            DatabaseSecretCredentials fromSecret = parseSecretCredentials(secret.getSecretString());
-            if (fromSecret != null) {
-                return fromSecret;
-            }
-            throw new AwsException("InvalidSecretException",
-                    "The secret must contain username and password fields.", 400);
+            return secretCredentials(secretArn, region);
         }
         String username = target.username() != null && !target.username().isBlank() ? target.username() : "root";
         return new DatabaseSecretCredentials(username, target.password());
+    }
+
+    /**
+     * The credentials the secret holds. Every call reads its request's secret, a commit, a rollback and a statement
+     * inside a transaction too, which run on the connection the transaction opened: one Secrets Manager cannot read
+     * is refused ({@code SecretsErrorException}), as is one holding no username and password.
+     */
+    private DatabaseSecretCredentials secretCredentials(String secretArn, String region) {
+        SecretVersion secret;
+        try {
+            secret = secretsManagerService.getSecretValue(secretArn, null, null, region);
+        } catch (AwsException e) {
+            throw new AwsException("SecretsErrorException", e.getMessage(), 400);
+        }
+        DatabaseSecretCredentials fromSecret = parseSecretCredentials(secret.getSecretString());
+        if (fromSecret != null) {
+            return fromSecret;
+        }
+        throw new AwsException("InvalidSecretException",
+                "The secret must contain username and password fields.", 400);
     }
 
     private DatabaseSecretCredentials parseSecretCredentials(String secretString) {
@@ -699,13 +715,30 @@ public class RdsDataService implements Resettable {
 
     private String databaseName(JsonNode request, RdsDataResourceResolver.DatabaseTarget target) {
         String database = textOrNull(request, "database");
-        if (database != null && !database.isBlank()) {
+        if (database != null && !database.isEmpty()) {
             return database;
         }
         if (target.databaseName() != null && !target.databaseName().isBlank()) {
             return target.databaseName();
         }
         throw new AwsException("BadRequestException", "database is required.", 400);
+    }
+
+    /**
+     * Refuses a request's {@code database} longer than the model's {@code DbName} allows. Runs first, as
+     * AWS checks the request's shape before it looks up the resource. Any other name is the engine's to
+     * judge: {@link RdsDataConnectionFactory#buildUrl} encodes it so it cannot change the connection.
+     */
+    private static void validateRequestDatabase(JsonNode request) {
+        String database = textOrNull(request, "database");
+        // Only an absent or empty name means "the resource's"; one of spaces is checked like any other.
+        if (database == null || database.isEmpty()) {
+            return;
+        }
+        if (database.length() > RdsDataConnectionFactory.MAX_DATABASE_NAME_LENGTH) {
+            throw new AwsException("BadRequestException", "database must be at most "
+                    + RdsDataConnectionFactory.MAX_DATABASE_NAME_LENGTH + " characters.", 400);
+        }
     }
 
     private TransactionContext transaction(String transactionId) {
@@ -884,7 +917,7 @@ public class RdsDataService implements Resettable {
         if (node == null || node.isNull()) {
             return null;
         }
-        return node.asText();
+        return JsonNodes.asText(node);
     }
 
     private static AwsException databaseError(SQLException e) {

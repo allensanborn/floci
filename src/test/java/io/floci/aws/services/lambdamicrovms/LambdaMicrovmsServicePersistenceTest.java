@@ -1,9 +1,7 @@
 package io.floci.aws.services.lambdamicrovms;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.PersistentStorage;
@@ -11,10 +9,15 @@ import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -22,6 +25,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -111,7 +115,7 @@ class LambdaMicrovmsServicePersistenceTest {
     void legacyVersionsUseLastKnownInputsWithoutRewritingStorage() throws IOException {
         createAndUpdateVersionedImage();
         Path file = storageDir.resolve("lambda-microvm-images.json");
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         JsonNode stored = mapper.readTree(file.toFile());
         for (JsonNode versions : stored.findValues("versions")) {
             for (JsonNode version : versions) {
@@ -122,9 +126,57 @@ class LambdaMicrovmsServicePersistenceTest {
         String beforeRead = Files.readString(file);
 
         JsonNode response = versionResponse(process(), "1.0");
-        assertEquals("1.0", response.path("imageVersion").asText());
+        assertEquals("1.0", response.path("imageVersion").asString());
         assertBuildInputs(response, "replacement", "2.0");
         assertEquals(beforeRead, Files.readString(file));
+    }
+
+    @Test
+    void versionUpdateTimeSurvivesReloadWithoutChangingOtherVersionsOrTheParent() {
+        createAndUpdateVersionedImage();
+        LambdaMicrovmsService first = process();
+        Instant otherVersionTime = first.getVersion(REGION, "versioned-image", "2.0").updatedAt;
+        Instant parentTime = first.getImage(REGION, "versioned-image").updatedAt;
+        Instant changed = first.updateVersionStatus(REGION, "versioned-image", "1.0", "INACTIVE").updatedAt;
+
+        LambdaMicrovmsService reloaded = process();
+        assertNotNull(changed);
+        assertEquals(changed, reloaded.getVersion(REGION, "versioned-image", "1.0").updatedAt);
+        assertEquals(otherVersionTime, reloaded.getVersion(REGION, "versioned-image", "2.0").updatedAt);
+        assertEquals(parentTime, reloaded.getImage(REGION, "versioned-image").updatedAt);
+        assertThrows(AwsException.class,
+                () -> reloaded.updateVersionStatus(REGION, "versioned-image", "1.0", "INVALID"));
+        assertEquals(changed, process().getVersion(REGION, "versioned-image", "1.0").updatedAt);
+    }
+
+    @Test
+    void legacyVersionTimeStaysAtCreationAfterParentUpdateAndReload() throws IOException {
+        createAndUpdateVersionedImage();
+        Path file = storageDir.resolve("lambda-microvm-images.json");
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
+        JsonNode stored = mapper.readTree(file.toFile());
+        for (JsonNode versions : stored.findValues("versions")) {
+            for (JsonNode version : versions) {
+                ((ObjectNode) version).remove("updatedAt");
+            }
+        }
+        mapper.writeValue(file.toFile(), stored);
+        String beforeRead = Files.readString(file);
+        JsonNode initial = versionResponse(process(), "1.0");
+        assertEquals(initial.path("createdAt"), initial.path("updatedAt"));
+        assertEquals(beforeRead, Files.readString(file));
+
+        LambdaMicrovmsService reloaded = process();
+        reloaded.updateImage(REGION, "versioned-image",
+                "arn:aws:lambda:us-east-1:aws:microvm-image:replacement",
+                "arn:aws:iam::000000000000:role/replacement", "s3://artifacts/newest.zip", null,
+                "3.0", LambdaMicrovmsService.RuntimeSettings.defaults());
+        String afterUpdate = Files.readString(file);
+        LambdaMicrovmsService restarted = process();
+        assertNull(restarted.getVersion(REGION, "versioned-image", "1.0").updatedAt);
+        assertEquals(initial.path("createdAt"), versionResponse(restarted, "1.0").path("updatedAt"));
+        assertEquals(initial.path("createdAt"), versionResponse(process(), "1.0").path("updatedAt"));
+        assertEquals(afterUpdate, Files.readString(file));
     }
 
     private void createAndUpdateVersionedImage() {
@@ -142,18 +194,18 @@ class LambdaMicrovmsServicePersistenceTest {
     private static JsonNode versionResponse(LambdaMicrovmsService service, String version) {
         RegionResolver resolver = mock(RegionResolver.class);
         when(resolver.resolveRegion(null)).thenReturn(REGION);
-        LambdaMicrovmsController controller = new LambdaMicrovmsController(service, resolver, new ObjectMapper());
+        LambdaMicrovmsController controller = new LambdaMicrovmsController(service, resolver, JacksonConfig.jsonMapper());
         return (JsonNode) controller.getVersion(null, "versioned-image", version).getEntity();
     }
 
     private static void assertBuildInputs(JsonNode response, String label, String baseVersion) {
         assertAll(
                 () -> assertEquals("arn:aws:lambda:us-east-1:aws:microvm-image:" + label,
-                        response.path("baseImageArn").asText()),
-                () -> assertEquals(baseVersion, response.path("baseImageVersion").asText()),
+                        response.path("baseImageArn").asString()),
+                () -> assertEquals(baseVersion, response.path("baseImageVersion").asString()),
                 () -> assertEquals("arn:aws:iam::000000000000:role/" + label,
-                        response.path("buildRoleArn").asText()),
-                () -> assertEquals("s3://artifacts/" + label + ".zip", response.path("codeArtifact").path("uri").asText()));
+                        response.path("buildRoleArn").asString()),
+                () -> assertEquals("s3://artifacts/" + label + ".zip", response.path("codeArtifact").path("uri").asString()));
     }
 
     @Test
@@ -180,7 +232,7 @@ class LambdaMicrovmsServicePersistenceTest {
                 "arn:aws:iam::000000000000:role/build", "s3://bucket/next.zip", null);
         LambdaMicrovmsService.RunSettings settings = new LambdaMicrovmsService.RunSettings(
                 "1.0", "arn:aws:iam::000000000000:role/runtime", List.of("ingress"), List.of("egress"),
-                3600, false, 60, 0);
+                3600, false, 60, 0, "arn:aws:kms:us-east-1:000000000000:key/run-key");
         LambdaMicrovmsService.Microvm created = first.runMicrovm(REGION, ACCOUNT_ID, "run-image", settings);
         assertEquals("PENDING", created.state);
         assertEquals(settings, created.runSettings);
@@ -277,7 +329,7 @@ class LambdaMicrovmsServicePersistenceTest {
     void aConnectorStoredBeforeVersionsIsItsFirstVersion() throws IOException {
         String connectorId = createConnector(process());
         Path file = storageDir.resolve("lambda-network-connectors.json");
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         JsonNode stored = mapper.readTree(file.toFile());
         stored.findParents("versions").forEach(node -> ((ObjectNode) node).remove(List.of("versions", "latestVersion")));
         mapper.writeValue(file.toFile(), stored);

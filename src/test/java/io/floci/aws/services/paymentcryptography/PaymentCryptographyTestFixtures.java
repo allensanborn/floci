@@ -1,9 +1,10 @@
 package io.floci.aws.services.paymentcryptography;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.paymentcryptography.model.PaymentCryptographyKey;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -16,6 +17,13 @@ import java.util.Map;
  * place.
  */
 final class PaymentCryptographyTestFixtures {
+
+    /** The cross-account grant the reference's own page shows. */
+    static final String CROSS_ACCOUNT_POLICY = """
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+             "Principal":{"AWS":"arn:aws:iam::111122223333:role/ExampleRole"},
+             "Action":["payment-cryptography:GenerateCardValidationData",
+              "payment-cryptography:VerifyCardValidationData"],"Resource":"*"}]}""";
 
     private PaymentCryptographyTestFixtures() {
     }
@@ -68,7 +76,7 @@ final class PaymentCryptographyTestFixtures {
      * @return the body
      */
     static JsonNode request(Map<String, Object> members) {
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         ObjectNode node = mapper.createObjectNode();
         members.forEach((name, value) -> {
             if (value instanceof JsonNode json) {

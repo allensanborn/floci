@@ -1,12 +1,14 @@
 package io.floci.aws.core.common;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Every IAM service namespace, read once from the vendored {@code aws/iam-service-namespaces.json}.
@@ -30,10 +32,11 @@ public final class AwsServiceNamespaces {
 
     static final String RESOURCE_NAME = "aws/iam-service-namespaces.json";
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private static final class Holder {
         static final List<String> NAMESPACES = load();
+        static final Set<String> LOOKUP = Set.copyOf(NAMESPACES);
     }
 
     private AwsServiceNamespaces() {
@@ -50,6 +53,15 @@ public final class AwsServiceNamespaces {
         return Holder.NAMESPACES;
     }
 
+    /**
+     * Whether AWS publishes {@code namespace} as a service namespace, for an operation that takes
+     * one from a caller and has to refuse what names no service. The test lives here rather than
+     * in the caller so the catalog is read in one place and nothing hand-maintains a second list.
+     */
+    public static boolean isPublished(String namespace) {
+        return namespace != null && Holder.LOOKUP.contains(namespace);
+    }
+
     private static List<String> load() {
         try (InputStream in = Thread.currentThread().getContextClassLoader().getResourceAsStream(RESOURCE_NAME)) {
             if (in == null) {
@@ -57,7 +69,7 @@ public final class AwsServiceNamespaces {
                         + RESOURCE_NAME);
             }
             return parse(in);
-        } catch (IOException e) {
+        } catch (IOException | JacksonException e) {
             throw new IllegalStateException("Failed to read the IAM service namespace catalog "
                     + RESOURCE_NAME, e);
         }
@@ -71,7 +83,7 @@ public final class AwsServiceNamespaces {
         }
         List<String> parsed = new ArrayList<>(namespaces.size());
         for (JsonNode namespace : namespaces) {
-            String value = namespace.asText("");
+            String value = JsonNodes.asText(namespace, "");
             if (value.isBlank()) {
                 throw new IllegalStateException(RESOURCE_NAME + " carries a blank service namespace");
             }

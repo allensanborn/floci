@@ -1,13 +1,14 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.ecs.EcsService;
 import io.floci.aws.services.ecs.model.CapacityProvider;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -71,7 +72,7 @@ public class EcsCapacityCfnProvisioner implements CfnResourceProvisioner {
             return;
         }
         switch (resourceType) {
-            case CAPACITY_PROVIDER -> deleteCapacityProvider(physicalId);
+            case CAPACITY_PROVIDER -> deleteCapacityProvider(physicalId, region);
             // Deleting the association resource leaves the cluster in place with no capacity
             // providers attached, which is what AWS does: the associations are the resource.
             case ASSOCIATIONS -> clearAssociations(physicalId, region);
@@ -104,7 +105,7 @@ public class EcsCapacityCfnProvisioner implements CfnResourceProvisioner {
         // which is recreated rather than reported as a failure.
         CapacityProvider existing = existingName == null || existingName.isBlank()
                 ? null
-                : ecsService.describeCapacityProviders(List.of(existingName)).stream()
+                : ecsService.describeCapacityProviders(List.of(existingName), ctx.region()).stream()
                         .findFirst().orElse(null);
 
         if (existing == null) {
@@ -115,7 +116,7 @@ public class EcsCapacityCfnProvisioner implements CfnResourceProvisioner {
                         "Updating AutoScalingGroupArn requires resource replacement, which is not "
                         + "supported.", 400);
             }
-            ecsService.updateCapacityProvider(name, asgProvider);
+            ecsService.updateCapacityProvider(name, asgProvider, ctx.region());
             applyTags(existing, tags);
         }
         // Ref returns the capacity provider name; AWS exposes no Fn::GetAtt attributes here.
@@ -165,10 +166,10 @@ public class EcsCapacityCfnProvisioner implements CfnResourceProvisioner {
                     item.put("capacityProvider", provider);
                 }
                 if (entry.hasNonNull("Weight")) {
-                    item.put("weight", entry.get("Weight").asInt());
+                    item.put("weight", JsonNodes.asInt(entry.get("Weight"), 0));
                 }
                 if (entry.hasNonNull("Base")) {
-                    item.put("base", entry.get("Base").asInt());
+                    item.put("base", JsonNodes.asInt(entry.get("Base"), 0));
                 }
                 strategy.add(item);
             }
@@ -186,7 +187,7 @@ public class EcsCapacityCfnProvisioner implements CfnResourceProvisioner {
         if (asg == null || !asg.isObject()) {
             return new LinkedHashMap<>();
         }
-        Object converted = toApiShape(ctx.engine().resolveNode(asg));
+        Object converted = CfnApiShapeConverter.convertToJava(ctx.engine().resolveNode(asg));
         if (converted instanceof Map<?, ?> map) {
             @SuppressWarnings("unchecked")
             Map<String, Object> typed = (Map<String, Object>) map;
@@ -203,67 +204,22 @@ public class EcsCapacityCfnProvisioner implements CfnResourceProvisioner {
         }
         for (JsonNode entry : tagsNode) {
             JsonNode resolved = ctx.engine().resolveNode(entry);
-            String key = resolved.path("Key").asText(null);
+            String key = JsonNodes.asText(resolved.path("Key"), null);
             if (key != null) {
-                out.put(key, resolved.path("Value").asText(""));
+                out.put(key, JsonNodes.asText(resolved.path("Value"), ""));
             }
         }
         return out;
     }
 
-    /** Recursively converts a resolved CloudFormation node to the ECS API's camelCase Java shape. */
-    private Object toApiShape(JsonNode node) {
-        if (node == null || node.isNull() || node.isMissingNode()) {
-            return null;
-        }
-        if (node.isObject()) {
-            Map<String, Object> out = new LinkedHashMap<>();
-            node.fields().forEachRemaining(field -> {
-                Object value = toApiShape(field.getValue());
-                if (value != null) {
-                    out.put(decapitalize(field.getKey()), value);
-                }
-            });
-            return out;
-        }
-        if (node.isArray()) {
-            List<Object> out = new ArrayList<>();
-            for (JsonNode item : node) {
-                Object value = toApiShape(item);
-                if (value != null) {
-                    out.add(value);
-                }
-            }
-            return out;
-        }
-        if (node.isBoolean()) {
-            return node.booleanValue();
-        }
-        if (node.isIntegralNumber()) {
-            return node.asInt();
-        }
-        if (node.isNumber()) {
-            return node.asDouble();
-        }
-        String text = node.asText();
-        return text.isEmpty() ? null : text;
-    }
-
-    private String decapitalize(String key) {
-        if (key == null || key.isEmpty()) {
-            return key;
-        }
-        return Character.toLowerCase(key.charAt(0)) + key.substring(1);
-    }
-
-    private void deleteCapacityProvider(String physicalId) {
+    private void deleteCapacityProvider(String physicalId, String region) {
         // Idempotent: a provider that never got created (rollback) or was already removed is
         // delete-complete. describeCapacityProviders resolves both names and ARNs.
-        if (ecsService.describeCapacityProviders(List.of(physicalId)).isEmpty()) {
+        if (ecsService.describeCapacityProviders(List.of(physicalId), region).isEmpty()) {
             LOG.debugv("ECS capacity provider {0} already gone, treating delete as complete", physicalId);
             return;
         }
-        ecsService.deleteCapacityProvider(physicalId);
+        ecsService.deleteCapacityProvider(physicalId, region);
     }
 
     private void clearAssociations(String clusterRef, String region) {

@@ -1,19 +1,15 @@
 package io.floci.aws.services.iot;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.config.FlociCertificateAuthority;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.CertificateMaterialException;
 import io.floci.aws.core.common.Digests;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.Pem;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageBackend;
@@ -50,8 +46,13 @@ import io.floci.aws.services.sqs.SqsService;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
@@ -77,9 +78,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
+import static io.floci.aws.core.storage.AccountAwareStorageBackend.deleteInAccount;
 import static io.floci.aws.core.storage.AccountAwareStorageBackend.getInAccount;
+import static io.floci.aws.core.storage.AccountAwareStorageBackend.putInAccount;
 
 @ApplicationScoped
 public class IotService {
@@ -519,6 +523,9 @@ public class IotService {
     public record RegisteredDevice(String accountId, String region, IotCertificate certificate) {
     }
 
+    public record ConnectionPolicies(Supplier<List<String>> documents, Map<String, String> variables, String region, String accountId) {
+    }
+
     private record CertificateLocation(String accountId, String key) {
     }
 
@@ -586,9 +593,7 @@ public class IotService {
         if (clientId == null || clientId.isBlank() || !"ACTIVE".equals(certificate.getStatus()) || !isWithinValidity(certificate)) {
             return false;
         }
-        List<String> documents = attachedPolicyDocuments(certificate.getCertificateArn(), device.region(), device.accountId());
-        return isConnectAllowed(documents, connectionVariables(device, clientId, sourceIp, domainName),
-                device.region(), device.accountId(), clientId);
+        return isAllowed(devicePolicies(device, clientId, sourceIp, domainName), "iot:Connect", "client/" + clientId);
     }
 
     /**
@@ -597,29 +602,46 @@ public class IotService {
      * variables do not resolve.
      */
     public boolean isConnectAllowedBy(List<String> documents, String clientId, String sourceIp, String domainName) {
-        // ponytail: the broker has no request context, so a custom-auth client connects to the default account and region.
-        return isConnectAllowed(documents, basicConnectionVariables(clientId, sourceIp, domainName),
-                regionResolver.getDefaultRegion(), regionResolver.getDefaultAccountId(), clientId);
+        return isAllowed(authorizerPolicies(documents, clientId, sourceIp, domainName), "iot:Connect", "client/" + clientId);
     }
 
     /**
-     * Decides {@code iot:Connect} for the client ARN against the documents as they are written,
-     * with the connection's variables offered as condition keys. The {@code ${...}} placeholders
-     * are the evaluator's to resolve, from that same context, because the developer guide gives
-     * IoT no policy language of its own: its policies "follow the same conventions as IAM
-     * policies" and "the same policy evaluation logic", and a variable is one "that can be used
-     * in AWS IoT Core policies in the Resource or Condition block", which is where that resolver
-     * substitutes and the only place AWS says a variable has meaning.
+     * The policies of a device's certificate, re-read on every check, so an attach, a detach or a
+     * new default version applies to a session that is already open.
      */
-    private boolean isConnectAllowed(List<String> documents, Map<String, String> variables, String region, String accountId,
-                                     String clientId) {
+    public ConnectionPolicies devicePolicies(RegisteredDevice device, String clientId, String sourceIp, String domainName) {
+        return new ConnectionPolicies(() -> attachedPolicyDocuments(device.certificate().getCertificateArn(), device.region(), device.accountId()),
+                connectionVariables(device, clientId, sourceIp, domainName), device.region(), device.accountId());
+    }
+
+    /** The policies a custom authorizer returned, fixed for the session at connect. */
+    public ConnectionPolicies authorizerPolicies(List<String> documents, String clientId, String sourceIp, String domainName) {
+        // ponytail: the broker has no request context, so a custom-auth client connects to the default account and region.
+        return new ConnectionPolicies(() -> documents, basicConnectionVariables(clientId, sourceIp, domainName),
+                regionResolver.getDefaultRegion(), regionResolver.getDefaultAccountId());
+    }
+
+    /**
+     * Decides {@code action} on the IoT ARN of {@code resource} in the policies' account and region:
+     * {@code iot:Connect} on {@code client/<clientId>}, {@code iot:Publish} and {@code iot:Receive} on
+     * {@code topic/<topic>}, {@code iot:Subscribe} on {@code topicfilter/<filter>}. The documents are
+     * evaluated as they are written, with the connection's variables offered as condition keys. The
+     * {@code ${...}} placeholders are the evaluator's to resolve, from that same context, because the
+     * developer guide gives IoT no policy language of its own: its policies "follow the same
+     * conventions as IAM policies" and "the same policy evaluation logic", and a variable is one
+     * "that can be used in AWS IoT Core policies in the Resource or Condition block", which is where
+     * that resolver substitutes and the only place AWS says a variable has meaning. No policy means
+     * deny; an explicit deny wins.
+     */
+    public boolean isAllowed(ConnectionPolicies policies, String action, String resource) {
+        List<String> documents = policies.documents().get();
         if (documents.isEmpty()) {
             return false;
         }
         Map<String, List<String>> conditionContext = new LinkedHashMap<>();
-        variables.forEach((key, value) -> conditionContext.put(key, List.of(value)));
-        String clientArn = AwsArnUtils.Arn.of("iot", region, accountId, "client/" + clientId).toString();
-        return policyEvaluator.evaluate(CallerContext.of(documents), null, "iot:Connect", clientArn, conditionContext)
+        policies.variables().forEach((key, value) -> conditionContext.put(key, List.of(value)));
+        String arn = AwsArnUtils.Arn.of("iot", policies.region(), policies.accountId(), resource).toString();
+        return policyEvaluator.evaluate(CallerContext.of(documents), null, action, arn, conditionContext)
                 == IamPolicyEvaluator.Decision.ALLOW;
     }
 
@@ -678,14 +700,8 @@ public class IotService {
     }
 
     private List<AccountAwareStorageBackend.AccountEntry<IotCertificate>> registeredCertificates(Predicate<String> keyFilter) {
-        if (certificateStore instanceof AccountAwareStorageBackend<IotCertificate> aware) {
-            return aware.scanAllAccountEntries(keyFilter);
-        }
-        return certificateStore.keys().stream()
-                .filter(keyFilter)
-                .flatMap(key -> certificateStore.get(key).stream()
-                        .map(value -> new AccountAwareStorageBackend.AccountEntry<>(regionResolver.getDefaultAccountId(), key, value)))
-                .toList();
+        return AccountAwareStorageBackend.entriesInEveryAccount(
+                certificateStore, regionResolver.getDefaultAccountId(), keyFilter);
     }
 
     private static <V> Set<String> keysForAccount(StorageBackend<String, V> store, String accountId) {
@@ -928,7 +944,12 @@ public class IotService {
      * one, the stored metadata, the version and the current time. Publishes nothing.
      */
     public JsonNode getThingShadow(String thingName, String shadowName, String region) {
-        IotShadow shadow = shadowStore.get(shadowKey(region, thingName, shadowName))
+        return getThingShadow(thingName, shadowName, regionResolver.getAccountId(), region);
+    }
+
+    /** The shadow as {@link #getThingShadow(String, String, String)} returns it, read in {@code accountId}. */
+    JsonNode getThingShadow(String thingName, String shadowName, String accountId, String region) {
+        IotShadow shadow = shadowIn(accountId, shadowKey(region, thingName, shadowName))
                 .orElseThrow(() -> shadowNotFound(thingName));
         ObjectNode document = storedShadowDocument(shadow);
         ObjectNode state = (ObjectNode) document.get("state");
@@ -945,7 +966,7 @@ public class IotService {
     }
 
     public JsonNode updateThingShadow(String thingName, String shadowName, JsonNode request, String region) {
-        return updateThingShadow(thingName, shadowName, request, region, Runnable::run);
+        return updateThingShadow(thingName, shadowName, request, regionResolver.getAccountId(), region, Runnable::run);
     }
 
     /**
@@ -953,52 +974,53 @@ public class IotService {
      * UpdateThingShadow response, after publishing accepted, documents and, when desired and
      * reported differ, delta, each handing its rule evaluation to {@code ruleRunner}.
      */
-    JsonNode updateThingShadow(String thingName, String shadowName, JsonNode request, String region,
+    JsonNode updateThingShadow(String thingName, String shadowName, JsonNode request, String accountId, String region,
                                Executor ruleRunner) {
         ShadowUpdate update;
         synchronized (shadowWriteLock) {
-            update = writeShadowUpdate(thingName, shadowName, request, region);
+            update = writeShadowUpdate(thingName, shadowName, request, accountId, region);
         }
         ReservedShadowTopic topics = new ReservedShadowTopic(thingName, shadowName, "update");
-        publishShadowEvent(topics.acceptedTopic(), update.accepted(), region, ruleRunner);
-        publishShadowEvent(topics.documentsTopic(), update.documents(), region, ruleRunner);
+        publishShadowEvent(topics.acceptedTopic(), update.accepted(), accountId, region, ruleRunner);
+        publishShadowEvent(topics.documentsTopic(), update.documents(), accountId, region, ruleRunner);
         if (update.delta() != null) {
-            publishShadowEvent(topics.deltaTopic(), update.delta(), region, ruleRunner);
+            publishShadowEvent(topics.deltaTopic(), update.delta(), accountId, region, ruleRunner);
         }
         return update.accepted();
     }
 
     public JsonNode deleteThingShadow(String thingName, String shadowName, String region) {
-        return deleteThingShadow(thingName, shadowName, null, region, Runnable::run);
+        return deleteThingShadow(thingName, shadowName, null, regionResolver.getAccountId(), region, Runnable::run);
     }
 
     /** Deletes the shadow and returns the delete/accepted document after publishing it. */
-    JsonNode deleteThingShadow(String thingName, String shadowName, String clientToken, String region,
-                               Executor ruleRunner) {
+    JsonNode deleteThingShadow(String thingName, String shadowName, String clientToken, String accountId,
+                               String region, Executor ruleRunner) {
         ObjectNode accepted = objectMapper.createObjectNode();
         synchronized (shadowWriteLock) {
             String key = shadowKey(region, thingName, shadowName);
-            IotShadow shadow = shadowStore.get(key).orElseThrow(() -> shadowNotFound(thingName));
-            shadowStore.delete(key);
+            IotShadow shadow = shadowIn(accountId, key).orElseThrow(() -> shadowNotFound(thingName));
+            deleteInAccount(shadowStore, accountId, key);
             accepted.put("version", shadow.getVersion());
         }
         accepted.put("timestamp", Instant.now().getEpochSecond());
         withClientToken(accepted, clientToken);
-        publishShadowEvent(new ReservedShadowTopic(thingName, shadowName, "delete").acceptedTopic(), accepted, region,
-                ruleRunner);
+        publishShadowEvent(new ReservedShadowTopic(thingName, shadowName, "delete").acceptedTopic(), accepted, accountId,
+                region, ruleRunner);
         return accepted;
     }
 
     /** The read-modify-write of one update; the caller holds {@link #shadowWriteLock}. */
-    private ShadowUpdate writeShadowUpdate(String thingName, String shadowName, JsonNode request, String region) {
+    private ShadowUpdate writeShadowUpdate(String thingName, String shadowName, JsonNode request, String accountId,
+                                           String region) {
         String key = shadowKey(region, thingName, shadowName);
-        IotShadow existing = shadowStore.get(key).orElse(null);
+        IotShadow existing = shadowIn(accountId, key).orElse(null);
         long currentVersion = existing == null ? 0 : existing.getVersion();
-        if (request.hasNonNull("version") && request.path("version").asLong() != currentVersion) {
+        if (request.hasNonNull("version") && JsonNodes.asLong(request.path("version"), 0L) != currentVersion) {
             throw new AwsException("ConflictException", "Version conflict", 409);
         }
         long timestamp = Instant.now().getEpochSecond();
-        String clientToken = request.path("clientToken").asText(null);
+        String clientToken = JsonNodes.asText(request.path("clientToken"), null);
         ObjectNode document = existing == null ? emptyShadowDocument() : storedShadowDocument(existing);
         ObjectNode previous = existing == null ? null : shadowSnapshot(document, currentVersion);
         ObjectNode state = (ObjectNode) document.get("state");
@@ -1015,7 +1037,7 @@ public class IotService {
         shadow.setShadowName(blankToNull(shadowName));
         shadow.setVersion(version);
         shadow.setDocument(document.toString());
-        shadowStore.put(key, shadow);
+        putInAccount(shadowStore, accountId, key, shadow);
 
         ObjectNode accepted = objectMapper.createObjectNode();
         if (!requestState.isMissingNode()) {
@@ -1067,7 +1089,7 @@ public class IotService {
             document.putObject("state");
         }
         if (!document.path("metadata").isObject()) {
-            document.set("metadata", shadowMetadata(document.get("state"), document.path("timestamp").asLong()));
+            document.set("metadata", shadowMetadata(document.get("state"), JsonNodes.asLong(document.path("timestamp"), 0L)));
         }
         return document;
     }
@@ -1087,7 +1109,7 @@ public class IotService {
         if (!desired.isObject()) {
             return delta;
         }
-        desired.fields().forEachRemaining(entry -> {
+        desired.properties().iterator().forEachRemaining(entry -> {
             JsonNode desiredValue = entry.getValue();
             JsonNode reportedValue = reported.path(entry.getKey());
             if (desiredValue.isObject() && reportedValue.isObject()) {
@@ -1108,7 +1130,7 @@ public class IotService {
      */
     private static boolean sameShadowValue(JsonNode desired, JsonNode reported) {
         if (desired.isNumber() && reported.isNumber() && !desired.isBigInteger() && !reported.isBigInteger()) {
-            return desired.doubleValue() == reported.doubleValue() && desired.longValue() == reported.longValue();
+            return desired.doubleValue() == reported.doubleValue() && JsonNodes.longValue(desired) == JsonNodes.longValue(reported);
         }
         return desired.equals(reported);
     }
@@ -1116,7 +1138,7 @@ public class IotService {
     /** The stored desired metadata of exactly the values in {@code delta}, following nested objects. */
     private ObjectNode deltaMetadata(JsonNode delta, JsonNode desiredMetadata) {
         ObjectNode metadata = objectMapper.createObjectNode();
-        delta.fields().forEachRemaining(entry -> {
+        delta.properties().iterator().forEachRemaining(entry -> {
             JsonNode valueMetadata = desiredMetadata.get(entry.getKey());
             if (valueMetadata == null) {
                 return;
@@ -1134,7 +1156,7 @@ public class IotService {
     private JsonNode shadowMetadata(JsonNode value, long timestamp) {
         if (value.isObject()) {
             ObjectNode metadata = objectMapper.createObjectNode();
-            value.fields().forEachRemaining(entry -> metadata.set(entry.getKey(), shadowMetadata(entry.getValue(), timestamp)));
+            value.properties().iterator().forEachRemaining(entry -> metadata.set(entry.getKey(), shadowMetadata(entry.getValue(), timestamp)));
             return metadata;
         }
         if (value.isArray()) {
@@ -1149,12 +1171,16 @@ public class IotService {
 
     /**
      * Publishes one shadow response: fanned out to MQTT subscribers once, recorded once and
-     * evaluated once against the topic rules of the shadow's region, as a message with no MQTT client.
+     * evaluated once against the topic rules of the account and region that own the shadow, as a
+     * message with no MQTT client. The rules and their actions run as that account in that region,
+     * since a broker worker has no request of its own.
      */
-    private void publishShadowEvent(String topic, JsonNode payload, String region, Executor ruleRunner) {
+    private void publishShadowEvent(String topic, JsonNode payload, String accountId, String region,
+                                    Executor ruleRunner) {
         byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
-        mqttBrokerService.publish(topic, bytes);
-        handlePublish(topic, bytes, true, region, null, ruleRunner);
+        mqttBrokerService.publishInAccount(accountId, region, topic, bytes);
+        handlePublish(topic, bytes, true, region, null,
+                rules -> ruleRunner.execute(() -> RequestScopes.runAs(accountId, region, rules)));
     }
 
     public List<String> listNamedShadowsForThing(String thingName, String region) {
@@ -1222,9 +1248,13 @@ public class IotService {
                 .orElseThrow(() -> new AwsException("ResourceNotFoundException", "MQTT client is not connected: " + clientId, 404));
     }
 
-    public Page<String> listSubscriptions(String clientId, Integer maxResults, String nextToken) {
-        getConnection(clientId);
-        return paginate(mqttBrokerService.listSubscriptions(clientId), maxResults, nextToken);
+    public Page<String> listSubscriptions(String clientId, Integer maxResults, String nextToken, String region) {
+        validateMqttClientId(clientId);
+        String accountId = regionResolver.getAccountId();
+        if (!mqttBrokerService.hasSession(accountId, region, clientId)) {
+            throw new AwsException("ResourceNotFoundException", "MQTT client has no session: " + clientId, 404);
+        }
+        return paginate(mqttBrokerService.listSubscriptions(accountId, region, clientId), maxResults, nextToken);
     }
 
     public void sendDirectMessage(String clientId, String topic, byte[] payload) {
@@ -1251,7 +1281,7 @@ public class IotService {
         String key = thingTypeKey(region, thingTypeName);
         IotThingType existing = thingTypeStore.get(key).orElse(null);
         if (existing != null) {
-            if (Objects.equals(existing.getDescription(), properties.path("thingTypeDescription").asText(null))
+            if (Objects.equals(existing.getDescription(), JsonNodes.asText(properties.path("thingTypeDescription"), null))
                     && existing.getSearchableAttributes().equals(stringList(properties.path("searchableAttributes")))) {
                 return existing;
             }
@@ -1305,7 +1335,7 @@ public class IotService {
         String key = thingGroupKey(region, thingGroupName);
         IotThingGroup existing = thingGroupStore.get(key).orElse(null);
         if (existing != null) {
-            if (Objects.equals(existing.getDescription(), properties.path("thingGroupDescription").asText(null))
+            if (Objects.equals(existing.getDescription(), JsonNodes.asText(properties.path("thingGroupDescription"), null))
                     && existing.getAttributes().equals(parseAttributePayload(properties.path("attributePayload")))) {
                 return existing;
             }
@@ -1395,17 +1425,17 @@ public class IotService {
         IotJob job = new IotJob();
         job.setJobId(jobId);
         job.setJobArn(regionResolver.buildArn("iot", region, "job/" + jobId));
-        job.setDocument(request.path("document").asText(null));
-        job.setDocumentSource(request.path("documentSource").asText(null));
-        job.setDescription(request.path("description").asText(null));
-        job.setTargetSelection(request.path("targetSelection").asText("SNAPSHOT"));
+        job.setDocument(JsonNodes.asText(request.path("document"), null));
+        job.setDocumentSource(JsonNodes.asText(request.path("documentSource"), null));
+        job.setDescription(JsonNodes.asText(request.path("description"), null));
+        job.setTargetSelection(JsonNodes.asText(request.path("targetSelection"), "SNAPSHOT"));
         job.setCreatedAt(now);
         job.setLastUpdatedAt(now);
 
         List<String> targets = new ArrayList<>();
         Set<String> thingNames = new TreeSet<>();
         targetsNode.forEach(target -> {
-            String value = target.asText();
+            String value = JsonNodes.asText(target);
             if (value != null && !value.isBlank()) {
                 targets.add(value);
                 thingNames.addAll(thingNamesForJobTarget(value, region));
@@ -1518,13 +1548,13 @@ public class IotService {
         IotTopicRule rule = new IotTopicRule();
         rule.setRuleName(ruleName);
         rule.setRuleArn(regionResolver.buildArn("iot", region, "rule/" + ruleName));
-        rule.setSql(payload.path("sql").asText());
-        rule.setDescription(payload.path("description").asText(null));
-        rule.setRuleDisabled(payload.path("ruleDisabled").asBoolean(false));
+        rule.setSql(JsonNodes.asText(payload.path("sql")));
+        rule.setDescription(JsonNodes.asText(payload.path("description"), null));
+        rule.setRuleDisabled(JsonNodes.asBoolean(payload.path("ruleDisabled"), false));
         JsonNode actions = payload.path("actions");
         actions.forEach(IotService::validateAction);
         rule.setActionsJson(actions.isArray() ? actions.toString() : "[]");
-        rule.setAwsIotSqlVersion(payload.path("awsIotSqlVersion").asText(null));
+        rule.setAwsIotSqlVersion(JsonNodes.asText(payload.path("awsIotSqlVersion"), null));
         JsonNode errorAction = payload.path("errorAction");
         validateAction(errorAction);
         rule.setErrorActionJson(errorAction.isObject() ? errorAction.toString() : null);
@@ -1540,7 +1570,7 @@ public class IotService {
         if (separator.isMissingNode() || separator.isNull()) {
             return;
         }
-        if (!FIREHOSE_SEPARATOR.matcher(separator.asText()).matches()) {
+        if (!FIREHOSE_SEPARATOR.matcher(JsonNodes.asText(separator)).matches()) {
             throw new AwsException("InvalidRequestException",
                     "Invalid firehose separator. Valid values are: '\\n' (newline), '\\t' (tab), '\\r\\n' (Windows newline), ',' (comma)", 400);
         }
@@ -1649,51 +1679,56 @@ public class IotService {
     }
 
     /**
-     * Answers a device shadow request published on an MQTT reserved topic. Every response goes
-     * through {@link #publishShadowEvent}, and a failure after the request parsed keeps its clientToken.
+     * Answers a device shadow request published on an MQTT reserved topic by a session of
+     * {@code accountId} in {@code region}, which own the shadow. Every response goes through
+     * {@link #publishShadowEvent}, and a failure after the request parsed keeps its clientToken.
      */
-    void handleReservedMqttPublish(String topic, byte[] payload, Executor ruleRunner) {
+    void handleReservedMqttPublish(String topic, byte[] payload, String accountId, String region,
+                                   Executor ruleRunner) {
         ReservedShadowTopic shadowTopic = parseReservedShadowTopic(topic);
         if (shadowTopic == null) {
             return;
         }
-        String region = config.defaultRegion();
         JsonNode request;
         try {
             request = objectMapper.readTree(payload == null || payload.length == 0 ? "{}".getBytes(StandardCharsets.UTF_8) : payload);
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             LOG.debugv("IoT shadow request on {0} is not JSON: {1}", topic, e.getMessage());
-            publishShadowRejected(shadowTopic, 400, "Invalid JSON", null, region, ruleRunner);
+            publishShadowRejected(shadowTopic, 400, "Invalid JSON", null, accountId, region, ruleRunner);
             return;
         }
-        String clientToken = request.path("clientToken").asText(null);
+        String clientToken = JsonNodes.asText(request.path("clientToken"), null);
         try {
             switch (shadowTopic.operation()) {
-                case "update" -> updateThingShadow(shadowTopic.thingName(), shadowTopic.shadowName(), request, region, ruleRunner);
-                case "get" -> publishShadowEvent(shadowTopic.acceptedTopic(),
-                        withClientToken(getThingShadow(shadowTopic.thingName(), shadowTopic.shadowName(), region), clientToken),
+                case "update" -> updateThingShadow(shadowTopic.thingName(), shadowTopic.shadowName(), request, accountId,
                         region, ruleRunner);
-                case "delete" -> deleteThingShadow(shadowTopic.thingName(), shadowTopic.shadowName(), clientToken, region,
-                        ruleRunner);
+                case "get" -> publishShadowEvent(shadowTopic.acceptedTopic(),
+                        withClientToken(getThingShadow(shadowTopic.thingName(), shadowTopic.shadowName(), accountId, region),
+                                clientToken),
+                        accountId, region, ruleRunner);
+                case "delete" -> deleteThingShadow(shadowTopic.thingName(), shadowTopic.shadowName(), clientToken,
+                        accountId, region, ruleRunner);
                 default -> publishShadowRejected(shadowTopic, 400,
-                        "Unsupported shadow operation: " + shadowTopic.operation(), clientToken, region, ruleRunner);
+                        "Unsupported shadow operation: " + shadowTopic.operation(), clientToken, accountId, region,
+                        ruleRunner);
             }
         } catch (AwsException e) {
-            publishShadowRejected(shadowTopic, e.getHttpStatus(), e.getMessage(), clientToken, region, ruleRunner);
+            publishShadowRejected(shadowTopic, e.getHttpStatus(), e.getMessage(), clientToken, accountId, region,
+                    ruleRunner);
         } catch (RuntimeException e) {
             LOG.warnv(e, "IoT shadow request on {0} failed", topic);
             publishShadowRejected(shadowTopic, 400, Objects.requireNonNullElse(e.getMessage(), e.getClass().getSimpleName()),
-                    clientToken, region, ruleRunner);
+                    clientToken, accountId, region, ruleRunner);
         }
     }
 
     private void publishShadowRejected(ReservedShadowTopic topic, int code, String message, String clientToken,
-                                       String region, Executor ruleRunner) {
+                                       String accountId, String region, Executor ruleRunner) {
         ObjectNode rejected = objectMapper.createObjectNode();
         rejected.put("code", code);
         rejected.put("message", message);
         withClientToken(rejected, clientToken);
-        publishShadowEvent(topic.rejectedTopic(), rejected, region, ruleRunner);
+        publishShadowEvent(topic.rejectedTopic(), rejected, accountId, region, ruleRunner);
     }
 
     private void validateThingName(String thingName) {
@@ -1764,6 +1799,19 @@ public class IotService {
     private String policyKey(String region, String policyName) { return "policy:" + region + ":" + policyName; }
     private String policyAttachmentKey(String region, String policyName) { return "policy-attachment:" + region + ":" + policyName; }
     private String thingPrincipalKey(String region, String thingName) { return "thing-principal:" + region + ":" + thingName; }
+    /**
+     * The shadow at {@code key} in {@code accountId}. A shadow saved before stores kept accounts apart sits under
+     * its bare key and belongs to the default account only, so only the default account finds it, and moves it
+     * under its own key on that first read; any other account finds nothing there.
+     */
+    private Optional<IotShadow> shadowIn(String accountId, String key) {
+        if (accountId != null && shadowStore instanceof AccountAwareStorageBackend<IotShadow> aware) {
+            return aware.getForAccountMigratingLegacy(accountId, key,
+                    legacy -> aware.getLegacyForAccount(accountId, key).isPresent());
+        }
+        return shadowStore.get(key);
+    }
+
     private String shadowKey(String region, String thingName, String shadowName) {
         if (shadowName == null || shadowName.isEmpty()) {
             return "shadow:" + region + ":" + thingName + ":";
@@ -1799,7 +1847,7 @@ public class IotService {
      * action that failed, with the original payload as published.
      */
     private void executeTopicRule(IotTopicRule rule, String topic, byte[] originalPayload, byte[] document) {
-        String ruleRegion = AwsArnUtils.regionOrDefault(rule.getRuleArn(), config.defaultRegion());
+        String ruleRegion = regionResolver.regionOf(rule.getRuleArn());
         List<ObjectNode> failures = new ArrayList<>();
         for (JsonNode action : storedJson(rule.getRuleName(), rule.getActionsJson())) {
             String type = actionType(action);
@@ -1834,7 +1882,7 @@ public class IotService {
     private JsonNode storedJson(String ruleName, String json) {
         try {
             return objectMapper.readTree(json);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             LOG.warnv(e, "Stored actions of topic rule {0} are not JSON and were skipped", ruleName);
             return objectMapper.createArrayNode();
         }
@@ -1845,7 +1893,7 @@ public class IotService {
         if (action == null || !action.isObject()) {
             return null;
         }
-        Iterator<Map.Entry<String, JsonNode>> fields = action.fields();
+        Iterator<Map.Entry<String, JsonNode>> fields = action.properties().iterator();
         while (fields.hasNext()) {
             Map.Entry<String, JsonNode> field = fields.next();
             if (field.getValue().isObject()) {
@@ -1858,43 +1906,43 @@ public class IotService {
     private void runAction(IotTopicRule rule, String type, JsonNode action, byte[] payload, String region) {
         switch (type) {
             case "republish" -> {
-                String targetTopic = action.path("topic").asText(null);
+                String targetTopic = JsonNodes.asText(action.path("topic"), null);
                 if (targetTopic != null && !targetTopic.isBlank()) {
                     handlePublish(targetTopic, payload, false, region, null, Runnable::run);
                     mqttBrokerService.publish(targetTopic, payload);
                 }
             }
             case "sqs" -> {
-                String queueUrl = action.path("queueUrl").asText(null);
+                String queueUrl = JsonNodes.asText(action.path("queueUrl"), null);
                 if (queueUrl != null && !queueUrl.isBlank()) {
-                    String body = action.path("useBase64").asBoolean(false)
+                    String body = JsonNodes.asBoolean(action.path("useBase64"), false)
                             ? Base64.getEncoder().encodeToString(payload)
                             : new String(payload, StandardCharsets.UTF_8);
                     sqsService.sendMessage(queueUrl, body, 0, region);
                 }
             }
             case "sns" -> {
-                String targetArn = action.path("targetArn").asText(null);
+                String targetArn = JsonNodes.asText(action.path("targetArn"), null);
                 if (targetArn != null && !targetArn.isBlank()) {
                     snsService.publish(targetArn, null, new String(payload, StandardCharsets.UTF_8), null, region);
                 }
             }
             case "s3" -> {
-                String bucketName = action.path("bucketName").asText(null);
-                String key = action.path("key").asText(null);
+                String bucketName = JsonNodes.asText(action.path("bucketName"), null);
+                String key = JsonNodes.asText(action.path("key"), null);
                 if (bucketName != null && !bucketName.isBlank() && key != null && !key.isBlank()) {
                     s3Service.putObject(bucketName, key, payload, "application/octet-stream", Map.of());
                 }
             }
             case "kinesis" -> {
-                String streamName = action.path("streamName").asText(null);
-                String partitionKey = action.path("partitionKey").asText("floci-iot");
+                String streamName = JsonNodes.asText(action.path("streamName"), null);
+                String partitionKey = JsonNodes.asText(action.path("partitionKey"), "floci-iot");
                 if (streamName != null && !streamName.isBlank()) {
                     kinesisService.putRecord(streamName, payload, partitionKey, region);
                 }
             }
             case "dynamoDBv2" -> {
-                String tableName = action.path("putItem").path("tableName").asText(null);
+                String tableName = JsonNodes.asText(action.path("putItem").path("tableName"), null);
                 if (tableName != null && !tableName.isBlank()) {
                     // An MQTT publish evaluates rules with no request account, so the write names the rule's owner explicitly.
                     Scope scope = new Scope(
@@ -1903,19 +1951,19 @@ public class IotService {
                 }
             }
             case "lambda" -> {
-                String functionArn = action.path("functionArn").asText(null);
+                String functionArn = JsonNodes.asText(action.path("functionArn"), null);
                 if (functionArn != null && !functionArn.isBlank()) {
                     lambdaService.invoke(region, functionArn, payload, InvocationType.Event);
                 }
             }
             case "firehose" -> {
-                String deliveryStreamName = action.path("deliveryStreamName").asText(null);
+                String deliveryStreamName = JsonNodes.asText(action.path("deliveryStreamName"), null);
                 if (deliveryStreamName != null && !deliveryStreamName.isBlank()) {
                     deliverToFirehose(deliveryStreamName, action, payload);
                 }
             }
             case "cloudwatchLogs" -> {
-                String logGroupName = action.path("logGroupName").asText(null);
+                String logGroupName = JsonNodes.asText(action.path("logGroupName"), null);
                 if (logGroupName != null && !logGroupName.isBlank()) {
                     putLogEvents(logGroupName, rule.getRuleName(), action, payload, region);
                 }
@@ -1935,15 +1983,15 @@ public class IotService {
 
     private static String targetOf(String type, JsonNode action) {
         return switch (type) {
-            case "republish" -> action.path("topic").asText("");
-            case "sqs" -> action.path("queueUrl").asText("");
-            case "sns" -> action.path("targetArn").asText("");
-            case "s3" -> action.path("bucketName").asText("");
-            case "kinesis" -> action.path("streamName").asText("");
-            case "dynamoDBv2" -> action.path("putItem").path("tableName").asText("");
-            case "lambda" -> action.path("functionArn").asText("");
-            case "firehose" -> action.path("deliveryStreamName").asText("");
-            case "cloudwatchLogs" -> action.path("logGroupName").asText("");
+            case "republish" -> JsonNodes.asText(action.path("topic"), "");
+            case "sqs" -> JsonNodes.asText(action.path("queueUrl"), "");
+            case "sns" -> JsonNodes.asText(action.path("targetArn"), "");
+            case "s3" -> JsonNodes.asText(action.path("bucketName"), "");
+            case "kinesis" -> JsonNodes.asText(action.path("streamName"), "");
+            case "dynamoDBv2" -> JsonNodes.asText(action.path("putItem").path("tableName"), "");
+            case "lambda" -> JsonNodes.asText(action.path("functionArn"), "");
+            case "firehose" -> JsonNodes.asText(action.path("deliveryStreamName"), "");
+            case "cloudwatchLogs" -> JsonNodes.asText(action.path("logGroupName"), "");
             default -> "";
         };
     }
@@ -1964,8 +2012,8 @@ public class IotService {
      * payload is one record either way.
      */
     private void deliverToFirehose(String deliveryStreamName, JsonNode action, byte[] payload) {
-        byte[] separator = action.path("separator").asText("").getBytes(StandardCharsets.UTF_8);
-        JsonNode batch = action.path("batchMode").asBoolean(false) ? jsonArrayOrNull(payload) : null;
+        byte[] separator = JsonNodes.asText(action.path("separator"), "").getBytes(StandardCharsets.UTF_8);
+        JsonNode batch = JsonNodes.asBoolean(action.path("batchMode"), false) ? jsonArrayOrNull(payload) : null;
         if (batch == null) {
             firehoseService.putRecord(deliveryStreamName, new Record(withSeparator(payload, separator)));
             return;
@@ -1987,7 +2035,7 @@ public class IotService {
      * for batched device logs requires.
      */
     private void putLogEvents(String logGroupName, String logStreamName, JsonNode action, byte[] payload, String region) {
-        JsonNode batch = action.path("batchMode").asBoolean(false) ? jsonArrayOrNull(payload) : null;
+        JsonNode batch = JsonNodes.asBoolean(action.path("batchMode"), false) ? jsonArrayOrNull(payload) : null;
         long now = Instant.now().toEpochMilli();
         List<Map<String, Object>> events = new ArrayList<>();
         if (batch == null) {
@@ -2019,15 +2067,15 @@ public class IotService {
         JsonNode timestamp = element.path("timestamp");
         JsonNode message = element.path("message");
         String text = message.isMissingNode() ? element.toString()
-                : message.isValueNode() ? message.asText() : message.toString();
-        return Map.of("timestamp", timestamp.isNumber() ? timestamp.asLong() : now, "message", text);
+                : message.isValueNode() ? JsonNodes.asText(message) : message.toString();
+        return Map.of("timestamp", timestamp.isNumber() ? JsonNodes.asLong(timestamp, 0L) : now, "message", text);
     }
 
     private JsonNode jsonArrayOrNull(byte[] payload) {
         try {
             JsonNode node = objectMapper.readTree(payload);
             return node != null && node.isArray() ? node : null;
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             LOG.debugv("Payload is not JSON and is delivered as one record: {0}", e.getMessage());
             return null;
         }
@@ -2049,7 +2097,7 @@ public class IotService {
                 throw new AwsException("InvalidRequestException", "dynamoDBv2 action payload must be a JSON object", 400);
             }
             ObjectNode item = objectMapper.createObjectNode();
-            document.fields().forEachRemaining(entry -> item.set(entry.getKey(), toDynamoDbAttribute(entry.getValue())));
+            document.properties().iterator().forEachRemaining(entry -> item.set(entry.getKey(), toDynamoDbAttribute(entry.getValue())));
             return item;
         } catch (AwsException e) {
             throw e;
@@ -2064,17 +2112,17 @@ public class IotService {
         if (value == null || value.isNull()) {
             attribute.put("NULL", true);
         } else if (value.isBoolean()) {
-            attribute.put("BOOL", value.asBoolean());
+            attribute.put("BOOL", JsonNodes.asBoolean(value, false));
         } else if (value.isNumber()) {
-            attribute.put("N", value.asText());
+            attribute.put("N", JsonNodes.asText(value));
         } else if (value.isObject()) {
             ObjectNode map = attribute.putObject("M");
-            value.fields().forEachRemaining(entry -> map.set(entry.getKey(), toDynamoDbAttribute(entry.getValue())));
+            value.properties().iterator().forEachRemaining(entry -> map.set(entry.getKey(), toDynamoDbAttribute(entry.getValue())));
         } else if (value.isArray()) {
             ArrayNode list = attribute.putArray("L");
             value.forEach(element -> list.add(toDynamoDbAttribute(element)));
         } else {
-            attribute.put("S", value.asText());
+            attribute.put("S", JsonNodes.asText(value));
         }
         return attribute;
     }
@@ -2183,7 +2231,7 @@ public class IotService {
      * each of its leaves.
      */
     private void mergeShadowObject(ObjectNode state, ObjectNode metadata, JsonNode patch, long timestamp) {
-        patch.fields().forEachRemaining(entry -> {
+        patch.properties().iterator().forEachRemaining(entry -> {
             String key = entry.getKey();
             JsonNode value = entry.getValue();
             JsonNode stored = state.get(key);
@@ -2274,19 +2322,19 @@ public class IotService {
     }
 
     private void updateThingTypeProperties(IotThingType type, JsonNode properties) {
-        type.setDescription(properties.path("thingTypeDescription").asText(null));
+        type.setDescription(JsonNodes.asText(properties.path("thingTypeDescription"), null));
         type.setSearchableAttributes(stringList(properties.path("searchableAttributes")));
     }
 
     private void updateThingGroupProperties(IotThingGroup group, JsonNode properties) {
-        group.setDescription(properties.path("thingGroupDescription").asText(null));
+        group.setDescription(JsonNodes.asText(properties.path("thingGroupDescription"), null));
         group.setAttributes(parseAttributePayload(properties.path("attributePayload")));
     }
 
     private List<String> stringList(JsonNode node) {
         List<String> values = new ArrayList<>();
         if (node != null && node.isArray()) {
-            node.forEach(item -> values.add(item.asText()));
+            node.forEach(item -> values.add(JsonNodes.asText(item)));
         }
         return values;
     }
@@ -2295,7 +2343,7 @@ public class IotService {
         Map<String, String> attributes = new TreeMap<>();
         JsonNode attributesNode = attributePayload.path("attributes");
         if (attributesNode.isObject()) {
-            attributesNode.fields().forEachRemaining(entry -> attributes.put(entry.getKey(), entry.getValue().asText()));
+            attributesNode.properties().iterator().forEachRemaining(entry -> attributes.put(entry.getKey(), JsonNodes.asText(entry.getValue())));
         }
         return attributes;
     }

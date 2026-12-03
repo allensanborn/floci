@@ -1,12 +1,8 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsRegions;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.core.storage.PersistentStorage;
@@ -21,6 +17,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -49,7 +50,7 @@ class NativeDynamoDbJsonHandlerTest {
     @BeforeEach
     void setUp() {
         service = new DynamoDbService(new InMemoryStorage<>());
-        mapper = new ObjectMapper();
+        mapper = JacksonConfig.jsonMapper();
         handler = new NativeDynamoDbJsonHandler(service, null, null, mapper);
     }
 
@@ -115,8 +116,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -135,11 +136,11 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertTrue(attr.has("changeAttr"), "Attributes should have changeAttr");
         assertTrue(attr.get("changeAttr").has("S"), "changeAttr should have S");
-        assertEquals("val2", attr.get("changeAttr").get("S").asText());
+        assertEquals("val2", attr.get("changeAttr").get("S").asString());
 
         assertTrue(attr.has("newAttr"), "Attributes should have newAttr");
         assertTrue(attr.get("newAttr").has("S"), "newAttr should have S");
-        assertEquals("newVal", attr.get("newAttr").get("S").asText());
+        assertEquals("newVal", attr.get("newAttr").get("S").asString());
 
         assertFalse(attr.has("delAttr"), "Attributes should not have delAttr");
 
@@ -178,7 +179,7 @@ class NativeDynamoDbJsonHandlerTest {
         JsonNode attr = responseData.get("Attributes");
 
         assertTrue(attr.has("counter"), "Attributes should have counter");
-        assertEquals("60000001", attr.get("counter").get("N").asText());
+        assertEquals("60000001", attr.get("counter").get("N").asString());
 
         assertFalse(attr.has("userId"), "UPDATED_NEW should not include key attributes");
     }
@@ -192,8 +193,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -212,13 +213,13 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertTrue(attr.has("changeAttr"), "Attributes should have changeAttr");
         assertTrue(attr.get("changeAttr").has("S"), "changeAttr should have S");
-        assertEquals("val1", attr.get("changeAttr").get("S").asText());
+        assertEquals("val1", attr.get("changeAttr").get("S").asString());
 
         assertFalse(attr.has("newAttr"), "Attributes should not have newAttr");
 
         assertTrue(attr.has("delAttr"), "Attributes should have delAttr");
         assertTrue(attr.get("delAttr").has("S"), "delAttr should have S");
-        assertEquals("old", attr.get("delAttr").get("S").asText());
+        assertEquals("old", attr.get("delAttr").get("S").asString());
 
         assertFalse(attr.has("sameAttr"), "Attributes should not have sameAttr");
     }
@@ -232,8 +233,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -252,17 +253,17 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertTrue(attr.has("changeAttr"), "Attributes should have changeAttr");
         assertTrue(attr.get("changeAttr").has("S"), "changeAttr should have S");
-        assertEquals("val1", attr.get("changeAttr").get("S").asText());
+        assertEquals("val1", attr.get("changeAttr").get("S").asString());
 
         assertFalse(attr.has("newAttr"), "Attributes should not have newAttr");
 
         assertTrue(attr.has("delAttr"), "Attributes should have delAttr");
         assertTrue(attr.get("delAttr").has("S"), "delAttr should have S");
-        assertEquals("old", attr.get("delAttr").get("S").asText());
+        assertEquals("old", attr.get("delAttr").get("S").asString());
 
         assertTrue(attr.has("sameAttr"), "Attributes should have sameAttr");
         assertTrue(attr.get("sameAttr").has("S"), "sameAttr should have S");
-        assertEquals("static", attr.get("sameAttr").get("S").asText());
+        assertEquals("static", attr.get("sameAttr").get("S").asString());
     }
 
     @Test
@@ -274,8 +275,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -294,17 +295,17 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertTrue(attr.has("changeAttr"), "Attributes should have changeAttr");
         assertTrue(attr.get("changeAttr").has("S"), "changeAttr should have S");
-        assertEquals("val2", attr.get("changeAttr").get("S").asText());
+        assertEquals("val2", attr.get("changeAttr").get("S").asString());
 
         assertTrue(attr.has("newAttr"), "Attributes should have newAttr");
         assertTrue(attr.get("newAttr").has("S"), "newAttr should have S");
-        assertEquals("newVal", attr.get("newAttr").get("S").asText());
+        assertEquals("newVal", attr.get("newAttr").get("S").asString());
 
         assertFalse(attr.has("delAttr"), "Attributes should not have delAttr");
 
         assertTrue(attr.has("sameAttr"), "Attributes should have sameAttr");
         assertTrue(attr.get("sameAttr").has("S"), "sameAttr should have S");
-        assertEquals("static", attr.get("sameAttr").get("S").asText());
+        assertEquals("static", attr.get("sameAttr").get("S").asString());
     }
 
     @Test
@@ -316,8 +317,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -365,12 +366,12 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals(400, response.getStatus());
 
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
-        assertEquals("TransactionCanceledException", body.get("__type").asText());
+        assertEquals("TransactionCanceledException", body.get("__type").asString());
 
         ArrayNode reasons = (ArrayNode) body.get("CancellationReasons");
         assertEquals(2, reasons.size());
 
-        assertEquals("None", reasons.get(0).get("Code").asText());
+        assertEquals("None", reasons.get(0).get("Code").asString());
         assertNull(reasons.get(0).get("Message"), "non failed item must not have a Message field");
     }
 
@@ -437,7 +438,7 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals(200, putResponse.getStatus());
         JsonNode putBody = mapper.convertValue(putResponse.getEntity(), JsonNode.class);
         assertTrue(putBody.has("RevisionId"), "PutResourcePolicy must return a RevisionId");
-        String revisionId = putBody.get("RevisionId").asText();
+        String revisionId = putBody.get("RevisionId").asString();
         assertFalse(revisionId.isBlank());
 
         ObjectNode getRequest = mapper.createObjectNode();
@@ -446,8 +447,8 @@ class NativeDynamoDbJsonHandlerTest {
         Response getResponse = handler.handle("GetResourcePolicy", getRequest, "eu-west-1");
         assertEquals(200, getResponse.getStatus());
         JsonNode getBody = mapper.convertValue(getResponse.getEntity(), JsonNode.class);
-        assertEquals(policy, getBody.get("Policy").asText());
-        assertEquals(revisionId, getBody.get("RevisionId").asText());
+        assertEquals(policy, getBody.get("Policy").asString());
+        assertEquals(revisionId, getBody.get("RevisionId").asString());
 
         ObjectNode deleteRequest = mapper.createObjectNode();
         deleteRequest.put("ResourceArn", tableArn);
@@ -455,7 +456,7 @@ class NativeDynamoDbJsonHandlerTest {
         Response deleteResponse = handler.handle("DeleteResourcePolicy", deleteRequest, "eu-west-1");
         assertEquals(200, deleteResponse.getStatus());
         JsonNode deleteBody = mapper.convertValue(deleteResponse.getEntity(), JsonNode.class);
-        assertEquals(revisionId, deleteBody.get("RevisionId").asText());
+        assertEquals(revisionId, deleteBody.get("RevisionId").asString());
 
         // Policy is gone: GetResourcePolicy must fail now
         AwsException ex = assertThrows(AwsException.class,
@@ -492,14 +493,14 @@ class NativeDynamoDbJsonHandlerTest {
         Response putResponse = handler.handle("PutResourcePolicy", putRequest, "eu-west-1");
         assertEquals(200, putResponse.getStatus());
         JsonNode putBody = mapper.convertValue(putResponse.getEntity(), JsonNode.class);
-        String revisionId = putBody.get("RevisionId").asText();
+        String revisionId = putBody.get("RevisionId").asString();
         assertFalse(revisionId.isBlank());
 
         ObjectNode getRequest = mapper.createObjectNode();
         getRequest.put("ResourceArn", tableArn);
         JsonNode getBody = mapper.convertValue(
                 handler.handle("GetResourcePolicy", getRequest, "eu-west-1").getEntity(), JsonNode.class);
-        assertEquals(revisionId, getBody.get("RevisionId").asText());
+        assertEquals(revisionId, getBody.get("RevisionId").asString());
     }
 
     @Test
@@ -688,7 +689,7 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertEquals(5, warmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(5, warmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", warmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", warmThroughput.get("Status").asString());
     }
 
     @Test
@@ -703,7 +704,7 @@ class NativeDynamoDbJsonHandlerTest {
         assertNotNull(warmThroughput);
         assertEquals(3, warmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(7, warmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", warmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", warmThroughput.get("Status").asString());
     }
 
     @Test
@@ -722,7 +723,7 @@ class NativeDynamoDbJsonHandlerTest {
         assertNotNull(warmThroughput);
         assertEquals(12000, warmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(4000, warmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", warmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", warmThroughput.get("Status").asString());
     }
 
     @Test
@@ -829,7 +830,7 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertEquals(12000, warmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(4000, warmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", warmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", warmThroughput.get("Status").asString());
     }
 
     @Test
@@ -866,7 +867,415 @@ class NativeDynamoDbJsonHandlerTest {
         JsonNode describedWarmThroughput = warmThroughputOf(describedGsi("gsi-warm-created", "gsi1"));
         assertEquals(2, describedWarmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(3, describedWarmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", describedWarmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", describedWarmThroughput.get("Status").asString());
+    }
+
+    private static final String ON_DEMAND_REASON = "initial throughput for OnDemand. See: https://docs.aws.amazon.com/"
+            + "amazondynamodb/latest/developerguide/on-demand-capacity-mode.html#on-demand-capacity-mode-initial";
+    private static final String CURRENT_REASON = "current WarmThroughput, decreasing WarmThroughput is not supported";
+
+    private JsonNode warmTableRequest(String name, boolean onDemand, String tableWarm, String indexWarm) {
+        String capacity = onDemand ? "\"BillingMode\": \"PAY_PER_REQUEST\","
+                : "\"ProvisionedThroughput\": {\"ReadCapacityUnits\": 5, \"WriteCapacityUnits\": 6},";
+        String indexCapacity = onDemand ? ""
+                : "\"ProvisionedThroughput\": {\"ReadCapacityUnits\": 7, \"WriteCapacityUnits\": 8},";
+        return json("""
+                {
+                    "TableName": "%s",
+                    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                    "AttributeDefinitions": [
+                        {"AttributeName": "pk", "AttributeType": "S"},
+                        {"AttributeName": "g", "AttributeType": "S"}
+                    ],
+                    %s
+                    %s
+                    "GlobalSecondaryIndexes": [{
+                        "IndexName": "gsi1",
+                        "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                        %s
+                        %s
+                        "Projection": {"ProjectionType": "ALL"}
+                    }]
+                }
+                """.formatted(name, capacity,
+                tableWarm == null ? "" : "\"WarmThroughput\": " + tableWarm + ",",
+                indexCapacity, indexWarm == null ? "" : "\"WarmThroughput\": " + indexWarm + ","));
+    }
+
+    private JsonNode createWarmTable(String name, boolean onDemand, String tableWarm, String indexWarm)
+            throws Exception {
+        Response response = handler.handle("CreateTable", warmTableRequest(name, onDemand, tableWarm, indexWarm),
+                "eu-west-1");
+        assertEquals(200, response.getStatus());
+        return mapper.convertValue(response.getEntity(), JsonNode.class).get("TableDescription");
+    }
+
+    private AwsException warmFailure(String operation, JsonNode request) {
+        return assertThrows(AwsException.class, () -> handler.handle(operation, request, "eu-west-1"));
+    }
+
+    private JsonNode updateWarm(String body) throws Exception {
+        Response response = handler.handle("UpdateTable", json(body), "eu-west-1");
+        assertEquals(200, response.getStatus());
+        return mapper.convertValue(response.getEntity(), JsonNode.class).get("TableDescription");
+    }
+
+    private static void assertWarm(JsonNode warm, long read, long write, String status) {
+        assertEquals(read, warm.get("ReadUnitsPerSecond").asLong());
+        assertEquals(write, warm.get("WriteUnitsPerSecond").asLong());
+        assertEquals(status, warm.get("Status").asString());
+    }
+
+    @Test
+    void createTableEchoesRequestedWarmThroughputAsUpdating() throws Exception {
+        JsonNode description = createWarmTable("warm-create-echo", true,
+                "{\"ReadUnitsPerSecond\": 15000, \"WriteUnitsPerSecond\": 5000}",
+                "{\"ReadUnitsPerSecond\": 13000}");
+
+        assertWarm(description.get("WarmThroughput"), 15000, 5000, "UPDATING");
+        JsonNode indexWarm = description.get("GlobalSecondaryIndexes").get(0).get("WarmThroughput");
+        assertEquals(2, indexWarm.size());
+        assertEquals(13000, indexWarm.get("ReadUnitsPerSecond").asLong());
+        assertFalse(indexWarm.has("WriteUnitsPerSecond"));
+        assertEquals("UPDATING", indexWarm.get("Status").asString());
+        assertWarm(warmThroughputOf(describedTable("warm-create-echo")), 15000, 5000, "ACTIVE");
+        assertWarm(warmThroughputOf(describedGsi("warm-create-echo", "gsi1")), 13000, 4000, "ACTIVE");
+    }
+
+    @Test
+    void createTableWithOneWarmMemberKeepsTheOtherAtItsBaseline() throws Exception {
+        JsonNode description = createWarmTable("warm-create-one", true, "{\"ReadUnitsPerSecond\": 12000}", null);
+
+        JsonNode warm = description.get("WarmThroughput");
+        assertEquals(2, warm.size());
+        assertEquals("UPDATING", warm.get("Status").asString());
+        assertWarm(warmThroughputOf(describedTable("warm-create-one")), 12000, 4000, "ACTIVE");
+    }
+
+    @Test
+    void createTableWithoutWarmThroughputOmitsTableAndIndexWarmThroughput() throws Exception {
+        JsonNode description = createWarmTable("warm-create-none", false, null, null);
+
+        assertFalse(description.has("WarmThroughput"));
+        assertFalse(description.get("GlobalSecondaryIndexes").get(0).has("WarmThroughput"));
+    }
+
+    @Test
+    void createTableIgnoresEmptyWarmThroughput() throws Exception {
+        JsonNode description = createWarmTable("warm-create-empty", false, "{}", "{}");
+
+        assertFalse(description.has("WarmThroughput"));
+        assertFalse(description.get("GlobalSecondaryIndexes").get(0).has("WarmThroughput"));
+        assertWarm(warmThroughputOf(describedTable("warm-create-empty")), 5, 6, "ACTIVE");
+    }
+
+    @Test
+    void createTableRejectsWarmThroughputBelowOnDemandInitialThroughput() {
+        AwsException readEx = warmFailure("CreateTable", warmTableRequest("warm-low-od", true,
+                "{\"ReadUnitsPerSecond\": 11999, \"WriteUnitsPerSecond\": 1}", null));
+        assertEquals("ValidationException", readEx.getErrorCode());
+        assertEquals(400, readEx.getHttpStatus());
+        assertEquals("One or more parameter values were invalid: Requested ReadUnitsPerSecond for WarmThroughput "
+                + "for table is lower than " + ON_DEMAND_REASON, readEx.getMessage());
+
+        AwsException writeEx = warmFailure("CreateTable", warmTableRequest("warm-low-od", true,
+                "{\"WriteUnitsPerSecond\": 0}", null));
+        assertEquals("One or more parameter values were invalid: Requested WriteUnitsPerSecond for WarmThroughput "
+                + "for table is lower than " + ON_DEMAND_REASON, writeEx.getMessage());
+        assertThrows(AwsException.class, () -> describedTable("warm-low-od"));
+    }
+
+    @Test
+    void createTableRejectsIndexWarmThroughputBelowOnDemandInitialThroughput() {
+        AwsException ex = warmFailure("CreateTable", warmTableRequest("warm-low-od-index", true, null,
+                "{\"WriteUnitsPerSecond\": 3999}"));
+
+        assertEquals("One or more parameter values were invalid: Requested WriteUnitsPerSecond for WarmThroughput "
+                + "for index gsi1 is lower than " + ON_DEMAND_REASON, ex.getMessage());
+        assertThrows(AwsException.class, () -> describedTable("warm-low-od-index"));
+    }
+
+    @Test
+    void createTableRejectsWarmThroughputBelowProvisionedCapacity() {
+        AwsException readEx = warmFailure("CreateTable", warmTableRequest("warm-low-prov", false,
+                "{\"ReadUnitsPerSecond\": 4, \"WriteUnitsPerSecond\": 1}", null));
+        assertEquals("One or more parameter values were invalid: Requested ReadUnitsPerSecond for WarmThroughput "
+                + "for table is lower than ReadCapacityUnits of ProvisionedThroughput", readEx.getMessage());
+
+        AwsException writeEx = warmFailure("CreateTable", warmTableRequest("warm-low-prov", false,
+                "{\"ReadUnitsPerSecond\": 5, \"WriteUnitsPerSecond\": 5}", null));
+        assertEquals("One or more parameter values were invalid: Requested WriteUnitsPerSecond for WarmThroughput "
+                + "for table is lower than WriteCapacityUnits of ProvisionedThroughput", writeEx.getMessage());
+
+        AwsException indexEx = warmFailure("CreateTable", warmTableRequest("warm-low-prov", false, null,
+                "{\"ReadUnitsPerSecond\": 6}"));
+        assertEquals("One or more parameter values were invalid: Requested ReadUnitsPerSecond for WarmThroughput "
+                + "for index gsi1 is lower than ReadCapacityUnits of ProvisionedThroughput", indexEx.getMessage());
+        assertThrows(AwsException.class, () -> describedTable("warm-low-prov"));
+    }
+
+    @Test
+    void createTableChecksTheTableBeforeItsIndexes() {
+        AwsException ex = warmFailure("CreateTable", warmTableRequest("warm-order-create", true,
+                "{\"WriteUnitsPerSecond\": 1}", "{\"ReadUnitsPerSecond\": 1}"));
+
+        assertTrue(ex.getMessage().contains("WriteUnitsPerSecond for WarmThroughput for table"));
+    }
+
+    @Test
+    void updateTableRaisesTableWarmThroughputOnOnDemandAndProvisionedTables() throws Exception {
+        createWarmTable("warm-raise-od", true, null, null);
+        createWarmTable("warm-raise-prov", false, null, null);
+
+        JsonNode onDemand = updateWarm("""
+                {"TableName": "warm-raise-od", "WarmThroughput": {"ReadUnitsPerSecond": 20000}}
+                """);
+        JsonNode provisioned = updateWarm("""
+                {"TableName": "warm-raise-prov", "WarmThroughput": {"WriteUnitsPerSecond": 50}}
+                """);
+
+        assertWarm(onDemand.get("WarmThroughput"), 20000, 4000, "UPDATING");
+        assertWarm(provisioned.get("WarmThroughput"), 5, 50, "UPDATING");
+        assertWarm(warmThroughputOf(describedTable("warm-raise-od")), 20000, 4000, "ACTIVE");
+        assertWarm(warmThroughputOf(describedTable("warm-raise-prov")), 5, 50, "ACTIVE");
+    }
+
+    @Test
+    void updateTableMarksOnlyRequestedTargetsAsUpdating() throws Exception {
+        createWarmTable("warm-flags", true, null, null);
+
+        JsonNode indexOnly = updateWarm("""
+                {"TableName": "warm-flags", "GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "gsi1", "WarmThroughput": {"ReadUnitsPerSecond": 13000}}}]}
+                """);
+
+        assertWarm(indexOnly.get("WarmThroughput"), 12000, 4000, "ACTIVE");
+        assertWarm(indexOnly.get("GlobalSecondaryIndexes").get(0).get("WarmThroughput"), 13000, 4000, "UPDATING");
+        assertWarm(warmThroughputOf(describedGsi("warm-flags", "gsi1")), 13000, 4000, "ACTIVE");
+
+        JsonNode tableOnly = updateWarm("""
+                {"TableName": "warm-flags", "WarmThroughput": {"WriteUnitsPerSecond": 4001}}
+                """);
+
+        assertWarm(tableOnly.get("WarmThroughput"), 12000, 4001, "UPDATING");
+        assertWarm(tableOnly.get("GlobalSecondaryIndexes").get(0).get("WarmThroughput"), 13000, 4000, "ACTIVE");
+    }
+
+    @Test
+    void updateTableAcceptsWarmThroughputEqualToTheCurrentValue() throws Exception {
+        createWarmTable("warm-equal", true, null, null);
+
+        JsonNode description = updateWarm("""
+                {"TableName": "warm-equal", "WarmThroughput": {"ReadUnitsPerSecond": 12000, "WriteUnitsPerSecond": 4000}}
+                """);
+
+        assertWarm(description.get("WarmThroughput"), 12000, 4000, "UPDATING");
+    }
+
+    @Test
+    void updateTableRejectsLoweringTableWarmThroughput() throws Exception {
+        createWarmTable("warm-lower", true, "{\"ReadUnitsPerSecond\": 15000, \"WriteUnitsPerSecond\": 6000}", null);
+
+        AwsException readEx = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-lower", "WarmThroughput": {"ReadUnitsPerSecond": 14999}}
+                """));
+        assertEquals("ValidationException", readEx.getErrorCode());
+        assertEquals("One or more parameter values were invalid: Requested ReadUnitsPerSecond for WarmThroughput "
+                + "for table is lower than " + CURRENT_REASON, readEx.getMessage());
+
+        AwsException writeEx = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-lower", "WarmThroughput": {"WriteUnitsPerSecond": 5999}}
+                """));
+        assertEquals("One or more parameter values were invalid: Requested WriteUnitsPerSecond for WarmThroughput "
+                + "for table is lower than " + CURRENT_REASON, writeEx.getMessage());
+        assertWarm(warmThroughputOf(describedTable("warm-lower")), 15000, 6000, "ACTIVE");
+    }
+
+    @Test
+    void updateTableRejectsLoweringIndexWarmThroughputAndChecksTableFirst() throws Exception {
+        createWarmTable("warm-lower-index", true, null, "{\"ReadUnitsPerSecond\": 14000}");
+
+        AwsException indexEx = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-lower-index", "GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "gsi1", "WarmThroughput": {"ReadUnitsPerSecond": 13999}}}]}
+                """));
+        assertEquals("One or more parameter values were invalid: Requested ReadUnitsPerSecond for WarmThroughput "
+                + "for index gsi1 is lower than " + CURRENT_REASON, indexEx.getMessage());
+
+        AwsException orderEx = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-lower-index", "WarmThroughput": {"ReadUnitsPerSecond": 1},
+                 "GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "gsi1", "WarmThroughput": {"ReadUnitsPerSecond": 1}}}]}
+                """));
+        assertTrue(orderEx.getMessage().contains("for table"));
+    }
+
+    @Test
+    void updateTableKeepsIndexWarmThroughputThroughACapacityCut() throws Exception {
+        createWarmTable("warm-index-cut", false, null, null);
+        String capacityUpdate = """
+                {"TableName": "warm-index-cut", "GlobalSecondaryIndexUpdates": [{"Update": {"IndexName": "gsi1",
+                    "ProvisionedThroughput": {"ReadCapacityUnits": %d, "WriteCapacityUnits": %d}}}]}
+                """;
+        updateWarm(capacityUpdate.formatted(20, 30));
+        updateWarm(capacityUpdate.formatted(7, 8));
+
+        assertWarm(warmThroughputOf(describedGsi("warm-index-cut", "gsi1")), 20, 30, "ACTIVE");
+        AwsException ex = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-index-cut", "GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "gsi1", "WarmThroughput": {"ReadUnitsPerSecond": 19}}}]}
+                """));
+        assertEquals("One or more parameter values were invalid: Requested ReadUnitsPerSecond for WarmThroughput "
+                + "for index gsi1 is lower than " + CURRENT_REASON, ex.getMessage());
+    }
+
+    @Test
+    void createTableReportsAnExistingTableBeforeAnyWarmThroughputCheck() throws Exception {
+        createWarmTable("warm-create-order", true, null, null);
+
+        AwsException ex = warmFailure("CreateTable",
+                warmTableRequest("warm-create-order", true, "{\"ReadUnitsPerSecond\": 1}", null));
+
+        assertEquals("ResourceInUseException", ex.getErrorCode());
+    }
+
+    @Test
+    void createTableRejectsWarmThroughputAboveThePerTableQuota() {
+        AwsException tableEx = warmFailure("CreateTable",
+                warmTableRequest("warm-quota-create", true, "{\"ReadUnitsPerSecond\": 40001}", null));
+        assertEquals("LimitExceededException", tableEx.getErrorCode());
+        assertEquals("Subscriber limit exceeded: Requested ReadUnitsPerSecond for WarmThroughput for table exceeds "
+                + "TableMaxReadCapacityUnits of the account in region eu-west-1", tableEx.getMessage());
+
+        AwsException indexEx = warmFailure("CreateTable",
+                warmTableRequest("warm-quota-create", false, null, "{\"WriteUnitsPerSecond\": 40001}"));
+        assertEquals("Subscriber limit exceeded: Requested WriteUnitsPerSecond for WarmThroughput for index gsi1 "
+                + "exceeds TableMaxWriteCapacityUnits of the account in region eu-west-1", indexEx.getMessage());
+
+        AwsException lowFirst = warmFailure("CreateTable", warmTableRequest("warm-quota-create", true,
+                "{\"ReadUnitsPerSecond\": 1, \"WriteUnitsPerSecond\": 40001}", null));
+        assertEquals("ValidationException", lowFirst.getErrorCode());
+        assertThrows(AwsException.class, () -> describedTable("warm-quota-create"));
+    }
+
+    @Test
+    void updateTableRejectsWarmThroughputAboveThePerTableQuota() throws Exception {
+        createWarmTable("warm-quota-update", true, null, null);
+
+        AwsException tableEx = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-quota-update", "WarmThroughput": {"ReadUnitsPerSecond": 40001,
+                    "WriteUnitsPerSecond": 1}}
+                """));
+        assertEquals("Subscriber limit exceeded: Requested ReadUnitsPerSecond for WarmThroughput for table exceeds "
+                + "TableMaxReadCapacityUnits of the account in region eu-west-1", tableEx.getMessage());
+
+        AwsException indexEx = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-quota-update", "GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "gsi1", "WarmThroughput": {"WriteUnitsPerSecond": 40001}}}]}
+                """));
+        assertEquals("Subscriber limit exceeded: Requested WriteUnitsPerSecond for WarmThroughput for index gsi1 "
+                + "exceeds TableMaxWriteCapacityUnits of the account in region eu-west-1", indexEx.getMessage());
+
+        assertWarm(warmThroughputOf(describedTable("warm-quota-update")), 12000, 4000, "ACTIVE");
+        updateWarm("""
+                {"TableName": "warm-quota-update", "WarmThroughput": {"ReadUnitsPerSecond": 40000,
+                    "WriteUnitsPerSecond": 40000}}
+                """);
+        assertWarm(warmThroughputOf(describedTable("warm-quota-update")), 40000, 40000, "ACTIVE");
+    }
+
+    @Test
+    void updateTableRejectsEmptyTableWarmThroughputWithInternalFailure() throws Exception {
+        createWarmTable("warm-empty-table", true, null, null);
+
+        AwsException ex = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-empty-table", "WarmThroughput": {}}
+                """));
+
+        assertEquals("InternalFailure", ex.getErrorCode());
+        assertEquals(500, ex.getHttpStatus());
+    }
+
+    @Test
+    void updateTableReportsAMissingTableBeforeAnyWarmThroughputCheck() {
+        AwsException ex = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-no-such-table", "WarmThroughput": {}}
+                """));
+
+        assertEquals("ResourceNotFoundException", ex.getErrorCode());
+    }
+
+    @Test
+    void updateTableRejectsEmptyIndexWarmThroughput() throws Exception {
+        createWarmTable("warm-empty-index", true, null, null);
+
+        AwsException ex = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-empty-index", "GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "gsi1", "WarmThroughput": {}}}]}
+                """));
+
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals("One or more parameter values were invalid: WarmThroughput must have at least one of "
+                + "ReadUnitsPerSecond or WriteUnitsPerSecond specified for index: gsi1", ex.getMessage());
+    }
+
+    @Test
+    void updateTableRejectsWarmOnlyUpdateOfAMissingIndexWithInternalFailure() throws Exception {
+        createWarmTable("warm-missing-index", true, null, null);
+
+        AwsException ex = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-missing-index", "GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "nope", "WarmThroughput": {"ReadUnitsPerSecond": 13000}}}]}
+                """));
+        assertEquals("InternalFailure", ex.getErrorCode());
+        assertEquals(500, ex.getHttpStatus());
+
+        AwsException other = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-missing-index", "GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "nope", "OnDemandThroughput": {"MaxReadRequestUnits": 10}}}]}
+                """));
+        assertEquals("ResourceNotFoundException", other.getErrorCode());
+    }
+
+    @Test
+    void updateTableCreatedIndexFollowsTheCreateTableWarmThroughputRules() throws Exception {
+        createWarmTable("warm-index-create", true, null, null);
+        String create = """
+                {"TableName": "warm-index-create",
+                 "AttributeDefinitions": [{"AttributeName": "h", "AttributeType": "S"}],
+                 "GlobalSecondaryIndexUpdates": [{"Create": {
+                    "IndexName": "gsi2",
+                    "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"},
+                    "WarmThroughput": %s}}]}
+                """;
+
+        AwsException ex = warmFailure("UpdateTable", json(create.formatted("{\"ReadUnitsPerSecond\": 100}")));
+        assertEquals("One or more parameter values were invalid: Requested ReadUnitsPerSecond for WarmThroughput "
+                + "for index gsi2 is lower than " + ON_DEMAND_REASON, ex.getMessage());
+
+        JsonNode description = updateWarm(create.formatted("{\"ReadUnitsPerSecond\": 12500}"));
+        JsonNode created = description.get("GlobalSecondaryIndexes").get(1).get("WarmThroughput");
+        assertWarm(created, 12500, 4000, "UPDATING");
+        assertWarm(description.get("GlobalSecondaryIndexes").get(0).get("WarmThroughput"), 12000, 4000, "ACTIVE");
+        assertWarm(warmThroughputOf(describedGsi("warm-index-create", "gsi2")), 12500, 4000, "ACTIVE");
+    }
+
+    @Test
+    void updateTableIgnoresEmptyWarmThroughputOnACreatedIndex() throws Exception {
+        createWarmTable("warm-index-create-empty", true, null, null);
+
+        JsonNode description = updateWarm("""
+                {"TableName": "warm-index-create-empty",
+                 "AttributeDefinitions": [{"AttributeName": "h", "AttributeType": "S"}],
+                 "GlobalSecondaryIndexUpdates": [{"Create": {
+                    "IndexName": "gsi2",
+                    "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"},
+                    "WarmThroughput": {}}}]}
+                """);
+
+        assertWarm(description.get("GlobalSecondaryIndexes").get(1).get("WarmThroughput"), 12000, 4000, "ACTIVE");
     }
 
     private JsonNode describedTable(String tableName) throws Exception {
@@ -883,7 +1292,7 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals(200, response.getStatus());
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
         for (JsonNode gsi : body.get("Table").get("GlobalSecondaryIndexes")) {
-            if (indexName.equals(gsi.get("IndexName").asText())) {
+            if (indexName.equals(gsi.get("IndexName").asString())) {
                 return gsi;
             }
         }
@@ -1461,7 +1870,7 @@ class NativeDynamoDbJsonHandlerTest {
     private List<String> sortedAttributeNames(JsonNode tableDescription) {
         List<String> names = new ArrayList<>();
         tableDescription.path("AttributeDefinitions")
-                .forEach(definition -> names.add(definition.path("AttributeName").asText()));
+                .forEach(definition -> names.add(definition.path("AttributeName").asString()));
         names.sort(Comparator.naturalOrder());
         return names;
     }
@@ -1951,7 +2360,7 @@ class NativeDynamoDbJsonHandlerTest {
             JsonNode items = entity.get("Items");
             for (JsonNode item : items) {
                 totalDeleted++;
-                String key = item.get("userId").get("S").asText();
+                String key = item.get("userId").get("S").asString();
                 service.deleteItem("Users", item("userId", key), region);
             }
         }
@@ -1994,7 +2403,7 @@ class NativeDynamoDbJsonHandlerTest {
                 JsonNode items = entity.get("Items");
                 assertTrue(items.size() <= 2, "Page size must not exceed limit");
                 for (JsonNode item : items) {
-                    String key = item.get("userId").get("S").asText();
+                    String key = item.get("userId").get("S").asString();
                     assertTrue(collectedKeys.add(key), "Item must not be returned multiple times: " + key);
                 }
                 exclusiveStartKey = entity.get("LastEvaluatedKey");
@@ -2067,7 +2476,7 @@ class NativeDynamoDbJsonHandlerTest {
             JsonNode entity = mapper.readTree(response.getEntity().toString());
             JsonNode items = entity.get("Items");
             for (JsonNode item : items) {
-                String userId = item.get("userId").get("S").asText();
+                String userId = item.get("userId").get("S").asString();
                 userSegments.get(userId).add(segment);
             }
         }
@@ -2106,7 +2515,7 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("UpdateItem", request, "eu-west-1");
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
         JsonNode attributes = body.get("Attributes");
-        assertEquals("new", attributes.get("parent").get("M").get("child").get("S").asText());
+        assertEquals("new", attributes.get("parent").get("M").get("child").get("S").asString());
         assertFalse(attributes.get("parent").get("M").has("keep"));
     }
 
@@ -2616,6 +3025,109 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals("Invalid UpdateExpression: The \"ADD\" section can only be used once in an update expression;",
                 ex.getMessage());
         assertNull(service.getItem("Users", key, "eu-west-1"));
+    }
+
+    private ObjectNode overlapRequest(String expression) {
+        ObjectNode request = updateUserRequest();
+        request.put("UpdateExpression", expression);
+        request.set("ExpressionAttributeValues", valuesFor(expression));
+        Map<String, String> aliases = Map.of("#m", "parent", "#k", "child", "#d", "parent.child");
+        ObjectNode names = mapper.createObjectNode();
+        aliases.forEach((alias, name) -> {
+            if (expression.contains(alias)) {
+                names.put(alias, name);
+            }
+        });
+        if (!names.isEmpty()) {
+            request.set("ExpressionAttributeNames", names);
+        }
+        return request;
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            SET a = :v, a = :v             | [a]         | [a]
+            SET #m = :m, #m.#k = :v        | [parent]    | [parent, child]
+            SET a = :v REMOVE a            | [a]         | [a]
+            SET l[0] = :v REMOVE l         | [l, [0]]    | [l]
+            ADD s :ss DELETE s :ss         | [s]         | [s]
+            SET l[1] = :v, l[1] = :v       | [l, [1]]    | [l, [1]]
+            """)
+    void updateItemOverlappingPaths_rejected(String expression, String pathOne, String pathTwo) throws Exception {
+        seedUpdateReturnValuesItem();
+        ObjectNode key = item("userId", "u1");
+        JsonNode before = service.getItem("Users", key, "eu-west-1").deepCopy();
+
+        AwsException ex = expectValidationException("UpdateItem", overlapRequest(expression));
+        assertEquals(400, ex.getHttpStatus());
+        assertEquals("1 validation error detected: Invalid UpdateExpression: Two document paths overlap with each "
+                + "other; must remove or rewrite one of these paths; path one: " + pathOne
+                + ", path two: " + pathTwo, ex.getMessage());
+        assertEquals(before, service.getItem("Users", key, "eu-west-1"));
+    }
+
+    @Test
+    void updateItemOverlappingPaths_rejectedBeforeTheTableLookup() {
+        ObjectNode request = overlapRequest("SET a = :v, a = :v");
+        request.put("TableName", "Missing");
+
+        AwsException ex = expectValidationException("UpdateItem", request);
+        assertTrue(ex.getMessage().contains("Two document paths overlap with each other"), ex.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SET l[0] = :v, l[1] = :v", "SET parent.a = :v, parent.b = :v", "REMOVE l[0], l[2]",
+            "SET #d = :v, a = :v", "SET #d = :v, parent.child = :v", "SET #d = :v, parent = :m"})
+    void updateItemDisjointPaths_accepted(String expression) throws Exception {
+        seedUpdateReturnValuesItem();
+
+        Response response = handler.handle("UpdateItem", overlapRequest(expression), "eu-west-1");
+        assertEquals(200, response.getStatus());
+    }
+
+    @Test
+    void updateItemAliasWithDot_isOneTopLevelAttribute() throws Exception {
+        seedUpdateReturnValuesItem();
+        ObjectNode request = overlapRequest("SET #d = :v, parent.child = :v");
+        request.put("ReturnValues", "ALL_NEW");
+
+        JsonNode body = mapper.convertValue(handler.handle("UpdateItem", request, "eu-west-1").getEntity(),
+                JsonNode.class);
+        JsonNode attributes = body.get("Attributes");
+        assertEquals("x", attributes.get("parent.child").get("S").asString());
+        assertEquals("x", attributes.get("parent").get("M").get("child").get("S").asString());
+    }
+
+    @Test
+    void transactWriteItemsOverlappingUpdatePaths_rejected() throws Exception {
+        seedUpdateReturnValuesItem();
+        ObjectNode key = item("userId", "u1");
+        JsonNode before = service.getItem("Users", key, "eu-west-1").deepCopy();
+        ObjectNode update = mapper.createObjectNode();
+        update.set("Key", key);
+        update.put("UpdateExpression", "SET parent = :m, parent.child = :v");
+        update.set("ExpressionAttributeValues", valuesFor("SET parent = :m, parent.child = :v"));
+
+        AwsException ex = expectValidationException("TransactWriteItems", transactWrite("Update", update));
+        assertEquals(400, ex.getHttpStatus());
+        assertEquals("Invalid UpdateExpression: Two document paths overlap with each other; must remove or "
+                + "rewrite one of these paths; path one: [parent], path two: [parent, child]", ex.getMessage());
+        assertEquals(before, service.getItem("Users", key, "eu-west-1"));
+    }
+
+    @Test
+    void updateItemRepeatedSection_reportsTheSectionErrorNotAnOverlap() {
+        AwsException ex = expectValidationException("UpdateItem", overlapRequest("SET a = :v SET a = :v"));
+        assertTrue(ex.getMessage().contains("The \"SET\" section can only be used once"), ex.getMessage());
+    }
+
+    @Test
+    void updateItemOutOfRangeListIndex_reportsTheRangeErrorNotAnOverlap() throws Exception {
+        seedUpdateReturnValuesItem();
+
+        AwsException ex = expectValidationException("UpdateItem",
+                overlapRequest("SET l[99999999999] = :v, l[99999999998] = :v"));
+        assertTrue(ex.getMessage().contains("List index is not within the allowable range"), ex.getMessage());
     }
 
     private ObjectNode valueAndSet() {
@@ -3718,8 +4230,8 @@ class NativeDynamoDbJsonHandlerTest {
         values.set(":v", mapper.createObjectNode().set("M", parent));
 
         JsonNode attributes = updateAttributes("SET parent = :v", values, "UPDATED_NEW");
-        assertEquals("k", attributes.get("parent").get("M").get("keep").get("S").asText());
-        assertEquals("new", attributes.get("parent").get("M").get("child").get("S").asText());
+        assertEquals("k", attributes.get("parent").get("M").get("keep").get("S").asString());
+        assertEquals("new", attributes.get("parent").get("M").get("child").get("S").asString());
     }
 
     @Test
@@ -3729,8 +4241,8 @@ class NativeDynamoDbJsonHandlerTest {
         values.set(":v", mapper.createObjectNode().set("M", mapper.createObjectNode().set("child", attributeValue("S", "new"))));
 
         JsonNode attributes = updateAttributes("SET parent = :v", values, "UPDATED_OLD");
-        assertEquals("k", attributes.get("parent").get("M").get("keep").get("S").asText());
-        assertEquals("old", attributes.get("parent").get("M").get("child").get("S").asText());
+        assertEquals("k", attributes.get("parent").get("M").get("keep").get("S").asString());
+        assertEquals("old", attributes.get("parent").get("M").get("child").get("S").asString());
     }
 
     @Test
@@ -3738,7 +4250,7 @@ class NativeDynamoDbJsonHandlerTest {
         seedUpdateReturnValuesItem();
 
         JsonNode attributes = updateAttributes("SET parent.child = :v", singleValueOf("old"), "UPDATED_NEW");
-        assertEquals("old", attributes.get("parent").get("M").get("child").get("S").asText());
+        assertEquals("old", attributes.get("parent").get("M").get("child").get("S").asString());
         assertFalse(attributes.get("parent").get("M").has("keep"));
     }
 
@@ -3752,8 +4264,8 @@ class NativeDynamoDbJsonHandlerTest {
         JsonNode attributes = updateAttributes("SET l[2] = :v, l[0] = :w", values, "UPDATED_NEW");
         JsonNode packed = attributes.get("l").get("L");
         assertEquals(2, packed.size());
-        assertEquals("L0", packed.get(0).get("S").asText());
-        assertEquals("L2", packed.get(1).get("S").asText());
+        assertEquals("L0", packed.get(0).get("S").asString());
+        assertEquals("L2", packed.get(1).get("S").asString());
     }
 
     @Test
@@ -3762,7 +4274,7 @@ class NativeDynamoDbJsonHandlerTest {
 
         JsonNode attributes = updateAttributes("REMOVE l[1]", null, "UPDATED_NEW");
         assertEquals(1, attributes.get("l").get("L").size());
-        assertEquals("l2", attributes.get("l").get("L").get(0).get("S").asText());
+        assertEquals("l2", attributes.get("l").get("L").get(0).get("S").asString());
     }
 
     @Test
@@ -3807,7 +4319,7 @@ class NativeDynamoDbJsonHandlerTest {
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
         JsonNode returned = body.get("Responses").get(0).get("Item");
         assertEquals(1, returned.size());
-        assertEquals("stay", returned.get("keep").get("S").asText());
+        assertEquals("stay", returned.get("keep").get("S").asString());
     }
 
     @Test
@@ -3891,7 +4403,7 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         assertEquals(400, response.getStatus());
         JsonNode reason = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons").get(0);
-        assertEquals("ConditionalCheckFailed", reason.get("Code").asText());
+        assertEquals("ConditionalCheckFailed", reason.get("Code").asString());
     }
 
     @Test
@@ -3908,7 +4420,7 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         JsonNode reasons = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons");
         assertEquals(1, reasons.size());
-        assertEquals("ConditionalCheckFailed", reasons.get(0).get("Code").asText());
+        assertEquals("ConditionalCheckFailed", reasons.get(0).get("Code").asString());
     }
 
     @Test
@@ -3928,9 +4440,9 @@ class NativeDynamoDbJsonHandlerTest {
 
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         JsonNode reasons = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons");
-        assertEquals("ConditionalCheckFailed", reasons.get(0).get("Code").asText());
-        assertEquals("ValidationError", reasons.get(1).get("Code").asText());
-        assertEquals("Nesting Levels have exceeded supported limits", reasons.get(1).get("Message").asText());
+        assertEquals("ConditionalCheckFailed", reasons.get(0).get("Code").asString());
+        assertEquals("ValidationError", reasons.get(1).get("Code").asString());
+        assertEquals("Nesting Levels have exceeded supported limits", reasons.get(1).get("Message").asString());
     }
 
     @Test
@@ -3949,9 +4461,9 @@ class NativeDynamoDbJsonHandlerTest {
                 transactWriteOf(deepeningUpdate("u2"), failing, deepeningUpdate("u3")), "eu-west-1");
         assertEquals(400, response.getStatus());
         JsonNode reasons = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons");
-        assertEquals("ValidationError", reasons.get(0).get("Code").asText());
-        assertEquals("ConditionalCheckFailed", reasons.get(1).get("Code").asText());
-        assertEquals("ValidationError", reasons.get(2).get("Code").asText());
+        assertEquals("ValidationError", reasons.get(0).get("Code").asString());
+        assertEquals("ConditionalCheckFailed", reasons.get(1).get("Code").asString());
+        assertEquals("ValidationError", reasons.get(2).get("Code").asString());
     }
 
     private ObjectNode deepeningUpdate(String userId) {
@@ -3978,11 +4490,11 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         assertEquals(400, response.getStatus());
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
-        assertEquals("TransactionCanceledException", body.get("__type").asText());
+        assertEquals("TransactionCanceledException", body.get("__type").asString());
         JsonNode reasons = body.get("CancellationReasons");
-        assertEquals("None", reasons.get(0).get("Code").asText());
-        assertEquals("ValidationError", reasons.get(1).get("Code").asText());
-        assertEquals("Nesting Levels have exceeded supported limits", reasons.get(1).get("Message").asText());
+        assertEquals("None", reasons.get(0).get("Code").asString());
+        assertEquals("ValidationError", reasons.get(1).get("Code").asString());
+        assertEquals("Nesting Levels have exceeded supported limits", reasons.get(1).get("Message").asString());
         assertNull(service.getItem("Users", item("userId", "u2"), "eu-west-1"));
     }
 
@@ -4008,12 +4520,12 @@ class NativeDynamoDbJsonHandlerTest {
     private String onlyValidationErrorMessage(Response response) {
         assertEquals(400, response.getStatus());
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
-        assertEquals("TransactionCanceledException", body.get("__type").asText());
+        assertEquals("TransactionCanceledException", body.get("__type").asString());
         assertEquals("Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
-                body.get("message").asText());
+                body.get("message").asString());
         JsonNode reason = body.get("CancellationReasons").get(0);
-        assertEquals("ValidationError", reason.get("Code").asText());
-        return reason.get("Message").asText();
+        assertEquals("ValidationError", reason.get("Code").asString());
+        return reason.get("Message").asString();
     }
 
     @Test
@@ -4084,9 +4596,9 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals(400, response.getStatus());
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
         assertEquals("Transaction cancelled, please refer cancellation reasons for specific reasons "
-                + "[None, None, None, ValidationError, None]", body.get("message").asText());
+                + "[None, None, None, ValidationError, None]", body.get("message").asString());
         assertEquals("One or more parameter values were invalid: Type mismatch for key userId expected: S actual: N",
-                body.get("CancellationReasons").get(3).get("Message").asText());
+                body.get("CancellationReasons").get(3).get("Message").asString());
         assertNull(service.getItem("Users", item("userId", "u1"), "eu-west-1"));
     }
 
@@ -4133,8 +4645,8 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         assertEquals(400, response.getStatus());
         JsonNode reason = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons").get(0);
-        assertEquals("ResourceNotFound", reason.get("Code").asText());
-        assertEquals("Requested resource not found", reason.get("Message").asText());
+        assertEquals("ResourceNotFound", reason.get("Code").asString());
+        assertEquals("Requested resource not found", reason.get("Message").asString());
     }
 
     @Test
@@ -4151,6 +4663,150 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals("ValidationException", ex.getErrorCode());
         assertEquals("One or more parameter values are not valid. The AttributeValue for a key attribute "
                 + "cannot contain an empty string value. Key: userId", ex.getMessage());
+    }
+
+    private static final String UPDATE_SIZE_MESSAGE = "Item size to update has exceeded the maximum allowed size";
+    private static final String PUT_SIZE_MESSAGE = "Item size has exceeded the maximum allowed size";
+    private static final int ITEM_LIMIT = 400 * 1024;
+
+    private ObjectNode transactStatementUpdate(String table, String userId, int valueLength) {
+        ObjectNode member = transactMember("Update", table, "Key", item("userId", userId));
+        ObjectNode update = (ObjectNode) member.get("Update");
+        update.put("UpdateExpression", "SET c = if_not_exists(c, :v)");
+        update.set("ExpressionAttributeValues",
+                mapper.createObjectNode().set(":v", attributeValue("S", "v".repeat(valueLength))));
+        return member;
+    }
+
+    private ObjectNode transactOversizedPut(String userId) {
+        return transactMember("Put", "Users", "Item", item("userId", userId, "b", "b".repeat(ITEM_LIMIT)));
+    }
+
+    private ObjectNode transactWrongTypeDelete() {
+        ObjectNode key = mapper.createObjectNode();
+        key.set("userId", attributeValue("N", "5"));
+        return transactMember("Delete", "Users", "Key", key);
+    }
+
+    private void seedUserWithC(String userId) {
+        service.putItem("Users", item("userId", userId, "c", "x"), "eu-west-1");
+    }
+
+    private void assertTransactWriteRefused(String code, String message, ObjectNode... members) {
+        ObjectNode request = transactWriteOf(members);
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle("TransactWriteItems", request, "eu-west-1"));
+        assertEquals(code, ex.getErrorCode());
+        assertEquals(message, ex.getMessage());
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedStatementBeforeAFailingConditionAndLeavesItemsAlone() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+        ObjectNode check = transactMember("ConditionCheck", "Users", "Key", item("userId", "u9"));
+        ((ObjectNode) check.get("ConditionCheck")).put("ConditionExpression", "attribute_exists(userId)");
+
+        assertTransactWriteRefused("ValidationException", UPDATE_SIZE_MESSAGE,
+                check, transactStatementUpdate("Users", "u1", ITEM_LIMIT));
+        assertEquals(item("userId", "u1", "c", "x"), service.getItem("Users", item("userId", "u1"), "eu-west-1"));
+    }
+
+    @Test
+    void transactWriteItemsAcceptsAStatementOfExactlyTheLimit() throws Exception {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        Response response = handler.handle("TransactWriteItems",
+                transactWriteOf(transactStatementUpdate("Users", "u1", ITEM_LIMIT - 1)), "eu-west-1");
+
+        assertEquals(200, response.getStatus());
+    }
+
+    @Test
+    void transactWriteItemsAnswersResourceNotFoundForALaterMissingTableBeforeAnOversizedStatement() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        assertTransactWriteRefused("ResourceNotFoundException", "Requested resource not found",
+                transactStatementUpdate("Users", "u1", ITEM_LIMIT), transactStatementUpdate("Nope", "u1", 1));
+    }
+
+    @Test
+    void transactWriteItemsAnswersResourceNotFoundForALaterMissingTableBeforeAKeyMismatch() {
+        createUsersTable("eu-west-1");
+
+        assertTransactWriteRefused("ResourceNotFoundException", "Requested resource not found",
+                transactWrongTypeDelete(), transactStatementUpdate("Nope", "u1", 1));
+    }
+
+    @Test
+    void transactWriteItemsCancelsOnAKeyMismatchBeforeALaterOversizedStatement() throws Exception {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        Response response = handler.handle("TransactWriteItems",
+                transactWriteOf(transactWrongTypeDelete(), transactStatementUpdate("Users", "u1", ITEM_LIMIT)),
+                "eu-west-1");
+
+        assertEquals(400, response.getStatus());
+        JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
+        assertEquals("Transaction cancelled, please refer cancellation reasons for specific reasons "
+                + "[ValidationError, None]", body.get("message").asString());
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedStatementBeforeALaterKeyMismatch() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        assertTransactWriteRefused("ValidationException", UPDATE_SIZE_MESSAGE,
+                transactStatementUpdate("Users", "u1", ITEM_LIMIT), transactWrongTypeDelete());
+    }
+
+    @Test
+    void transactWriteItemsReportsTheFirstOversizedMemberWhenAPutAndAnUpdateBothOverflow() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        assertTransactWriteRefused("ValidationException", PUT_SIZE_MESSAGE,
+                transactOversizedPut("u2"), transactStatementUpdate("Users", "u1", ITEM_LIMIT));
+        assertTransactWriteRefused("ValidationException", UPDATE_SIZE_MESSAGE,
+                transactStatementUpdate("Users", "u1", ITEM_LIMIT), transactOversizedPut("u2"));
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedPutBeforeItsFailingCondition() {
+        createUsersTable("eu-west-1");
+        ObjectNode put = transactOversizedPut("u1");
+        ((ObjectNode) put.get("Put")).put("ConditionExpression", "attribute_exists(userId)");
+
+        assertTransactWriteRefused("ValidationException", PUT_SIZE_MESSAGE, put);
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedPutBeforeItsMissingKey() {
+        createUsersTable("eu-west-1");
+
+        assertTransactWriteRefused("ValidationException", PUT_SIZE_MESSAGE,
+                transactMember("Put", "Users", "Item", item("b", "b".repeat(ITEM_LIMIT))));
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedMemberBeforeTheDuplicateItemCheck() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+        ObjectNode check = transactMember("ConditionCheck", "Users", "Key", item("userId", "u1"));
+        ((ObjectNode) check.get("ConditionCheck")).put("ConditionExpression", "attribute_exists(userId)");
+        ObjectNode update = transactMember("Update", "Users", "Key", item("userId", "u1"));
+        ((ObjectNode) update.get("Update")).put("UpdateExpression", "SET c = :v");
+        ((ObjectNode) update.get("Update")).set("ExpressionAttributeValues",
+                mapper.createObjectNode().set(":v", attributeValue("S", "v")));
+
+        assertTransactWriteRefused("ValidationException", PUT_SIZE_MESSAGE,
+                transactOversizedPut("u1"), update, check);
+        assertTransactWriteRefused("ValidationException", UPDATE_SIZE_MESSAGE,
+                transactStatementUpdate("Users", "u1", ITEM_LIMIT), check);
     }
 
     @Test
@@ -4199,7 +4855,7 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertEquals("One or more parameter values were invalid: Type mismatch for Index Key title "
                 + "Expected: S Actual: N IndexName: TitleIndex", onlyValidationErrorMessage(response));
-        assertEquals("Old", service.getItem("Movies", item("id", "m1"), "eu-west-1").get("title").get("S").asText());
+        assertEquals("Old", service.getItem("Movies", item("id", "m1"), "eu-west-1").get("title").get("S").asString());
     }
 
     @ParameterizedTest
@@ -4213,5 +4869,55 @@ class NativeDynamoDbJsonHandlerTest {
         AwsException ex = assertThrows(AwsException.class, () -> handler.handle("SearchVectors", json(body), "eu-west-1"));
         assertEquals(type, ex.getErrorCode());
         assertEquals(message, ex.getMessage());
+    }
+
+    @Test
+    void getItem_keyWithNonKeyAttribute_rejected() {
+        createUsersTable("eu-west-1");
+        ObjectNode request = mapper.createObjectNode();
+        request.put("TableName", "Users");
+        request.set("Key", item("userId", "u1", "name", "Alice"));
+
+        AwsException ex = assertThrows(AwsException.class, () -> handler.handle("GetItem", request, "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals("The provided key element does not match the schema", ex.getMessage());
+    }
+
+    @Test
+    void batchGetItem_keyWithNonKeyAttribute_rejected() {
+        createUsersTable("eu-west-1");
+        ObjectNode request = mapper.createObjectNode();
+        request.set("RequestItems", mapper.createObjectNode().set("Users", mapper.createObjectNode()
+                .set("Keys", mapper.createArrayNode().add(item("userId", "u1", "name", "Alice")))));
+
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle("BatchGetItem", request, "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals("The provided key element does not match the schema", ex.getMessage());
+    }
+
+    @Test
+    void batchWriteItem_deleteRequestKeyWithNonKeyAttribute_rejected() {
+        createUsersTable("eu-west-1");
+        ObjectNode deleteRequest = mapper.createObjectNode();
+        deleteRequest.set("DeleteRequest", mapper.createObjectNode().set("Key", item("userId", "u1", "name", "Alice")));
+        ObjectNode request = mapper.createObjectNode();
+        request.set("RequestItems", mapper.createObjectNode().set("Users", mapper.createArrayNode().add(deleteRequest)));
+
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle("BatchWriteItem", request, "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals("The provided key element does not match the schema", ex.getMessage());
+    }
+
+    @Test
+    void batchWriteItem_putRequestFullItem_stillAccepted() {
+        createUsersTable("eu-west-1");
+        ObjectNode putRequest = mapper.createObjectNode();
+        putRequest.set("PutRequest", mapper.createObjectNode().set("Item", item("userId", "u1", "name", "Alice")));
+        ObjectNode request = mapper.createObjectNode();
+        request.set("RequestItems", mapper.createObjectNode().set("Users", mapper.createArrayNode().add(putRequest)));
+
+        assertDoesNotThrow(() -> handler.handle("BatchWriteItem", request, "eu-west-1"));
     }
 }

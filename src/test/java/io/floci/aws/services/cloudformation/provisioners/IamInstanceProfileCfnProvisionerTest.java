@@ -1,14 +1,16 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.model.InstanceProfile;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -35,7 +37,8 @@ import static org.mockito.Mockito.when;
  * and Roles are applied, a role swap reconciles in place, a createOnly change (name, or path on an
  * auto-named profile, or a dropped name) replaces the profile and marks the old one for cleanup, a
  * path change that keeps an explicit name collides with EntityAlreadyExists, a missing Roles is
- * rejected, and delete detaches roles before removing the profile.
+ * rejected, and delete detaches roles before removing the profile, tolerating a pairing another
+ * caller detached first while still stopping where the profile itself has gone.
  */
 class IamInstanceProfileCfnProvisionerTest {
 
@@ -43,7 +46,7 @@ class IamInstanceProfileCfnProvisionerTest {
 
     private final IamService iam = mock(IamService.class);
     private final IamInstanceProfileCfnProvisioner provisioner = new IamInstanceProfileCfnProvisioner(iam);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     @Test
     void publishesNameArnAndAttachesTheRole() throws Exception {
@@ -287,6 +290,54 @@ class IamInstanceProfileCfnProvisionerTest {
         assertEquals("DeleteConflict", failure.getErrorCode());
     }
 
+    @Test
+    void deleteToleratesAPairingDetachedWhileTheProfileStands() {
+        InstanceProfile withRole = profile("web", "/");
+        withRole.getRoleNames().add("app-role");
+        when(iam.getInstanceProfile("web")).thenReturn(withRole);
+        doThrow(new AwsException("NoSuchEntity",
+                "Role app-role in Instance Profile web cannot be found.", 404))
+                .when(iam).removeRoleFromInstanceProfile("web", "app-role");
+
+        assertDoesNotThrow(() -> provisioner.delete(TYPE, "web", "us-east-1"));
+
+        verify(iam).deleteInstanceProfile("web");
+    }
+
+    @Test
+    void deleteStopsWhereTheProfileWentWithThePairing() {
+        InstanceProfile withRole = profile("web", "/");
+        withRole.getRoleNames().add("app-role");
+        when(iam.getInstanceProfile("web")).thenReturn(withRole)
+                .thenThrow(new AwsException("NoSuchEntity", "gone", 404));
+        doThrow(new AwsException("NoSuchEntity", "gone", 404))
+                .when(iam).removeRoleFromInstanceProfile("web", "app-role");
+
+        assertDoesNotThrow(() -> provisioner.delete(TYPE, "web", "us-east-1"));
+
+        verify(iam, never()).deleteInstanceProfile("web");
+    }
+
+    @Test
+    void aPairingDetachedDuringAnUpdateDoesNotStopTheReconcile() throws Exception {
+        InstanceProfile existing = profile("web", "/");
+        existing.getRoleNames().add("old-role");
+        when(iam.createInstanceProfile("web", "/"))
+                .thenThrow(new AwsException("EntityAlreadyExists", "exists", 409));
+        when(iam.getInstanceProfile("web")).thenReturn(existing);
+        doThrow(new AwsException("NoSuchEntity",
+                "Role old-role in Instance Profile web cannot be found.", 404))
+                .when(iam).removeRoleFromInstanceProfile("web", "old-role");
+
+        StackResource r = resource();
+        r.setPhysicalId("web");
+        provisioner.provision(r, props("""
+                {"InstanceProfileName": "web", "Roles": ["new-role"]}
+                """), ctx("web"));
+
+        verify(iam).addRoleToInstanceProfile("web", "new-role");
+    }
+
     private ProvisionContext ctx(String priorPhysicalId) {
         return ctx("my-stack", priorPhysicalId);
     }
@@ -295,13 +346,13 @@ class IamInstanceProfileCfnProvisionerTest {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null ? null : node.asText();
+            return node == null ? null : JsonNodes.asText(node);
         });
         when(engine.resolveStringList(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
             List<String> out = new ArrayList<>();
             if (node != null && node.isArray()) {
-                node.forEach(element -> out.add(element.asText()));
+                node.forEach(element -> out.add(element.asString()));
             }
             return out;
         });

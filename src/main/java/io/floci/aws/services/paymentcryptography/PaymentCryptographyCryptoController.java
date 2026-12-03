@@ -1,7 +1,5 @@
 package io.floci.aws.services.paymentcryptography;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.RegionResolver;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.POST;
@@ -10,6 +8,8 @@ import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * The data plane's encryption and its MACs.
@@ -53,6 +53,12 @@ public class PaymentCryptographyCryptoController extends PaymentCryptographyData
         // that does not is refused there.
         JsonNode request = request(body, incomingKeyIdentifier, "IncomingKeyIdentifier");
         return respond(handler.reEncryptData(request, region(headers)));
+    }
+
+    @POST
+    @Path("/keymaterial/translate")
+    public Response translateKeyMaterial(String body, @Context HttpHeaders headers) {
+        return respond(handler.translateKeyMaterial(parse(body), region(headers)));
     }
 
     @POST

@@ -1,15 +1,13 @@
 package io.floci.aws.services.timestreaminfluxdb;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.Resettable;
+import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.secretsmanager.SecretsManagerService;
@@ -25,6 +23,10 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Instant;
 import java.time.LocalDate;
@@ -50,7 +52,7 @@ import static io.floci.aws.services.timestreaminfluxdb.TimestreamInfluxDbValidat
 import static io.floci.aws.services.timestreaminfluxdb.TimestreamInfluxDbValidation.validation;
 
 @ApplicationScoped
-public class TimestreamInfluxDbService implements Resettable {
+public class TimestreamInfluxDbService implements Resettable, StoredResourceArns {
 
     static final String ENGINE_V2 = "INFLUXDB_V2";
     static final String ENGINE_V3_CORE = "INFLUXDB_V3_CORE";
@@ -632,7 +634,7 @@ public class TimestreamInfluxDbService implements Resettable {
                 TimestreamInfluxDbValidation.RESOURCE_NAME);
         DbBackup backup = requireBackup(region, backupIdentifier(request, "dbBackupId"));
         JsonNode restoreToTime = request.get("restoreToTime");
-        if (restoreToTime != null && !restoreToTime.isNull() && !restoreToTime.isNumber() && !restoreToTime.isTextual()) {
+        if (restoreToTime != null && !restoreToTime.isNull() && !restoreToTime.isNumber() && !restoreToTime.isString()) {
             throw validation("restoreToTime must be a timestamp.");
         }
         if (restoreToTime != null && !restoreToTime.isNull()) {
@@ -783,6 +785,44 @@ public class TimestreamInfluxDbService implements Resettable {
         Map<String, String> tags = tagsOf(arn);
         keys.forEach(tags::remove);
         saveTags(arn, tags);
+    }
+
+    @Override
+    public String namespace() {
+        return "timestream-influxdb";
+    }
+
+    /** A request names a resource by the id Timestream for InfluxDB minted, which its ARN ends in: nothing to find. */
+    @Override
+    public Optional<String> find(String type, List<String> names, String region) {
+        return Optional.empty();
+    }
+
+    /**
+     * The tags of the DB instance, DB cluster, parameter group or backup whose ARN is {@code arn}, in the request's
+     * account, where the handlers read: an ARN of another account names none. Read in place under the Region the ARN
+     * names and the resource's id, a resource stored before storage was account-aware included, and matched on the
+     * whole ARN. Tag calls run one at a time and give the resource a new map, so the read is of one whole set.
+     */
+    @Override
+    public Map<String, String> storedTags(String arn) {
+        Matcher matcher = arn == null ? null : TimestreamInfluxDbValidation.ARN.matcher(arn);
+        if (matcher == null || !matcher.matches() || !matcher.group(2).equals(regionResolver.getAccountId())) {
+            return Map.of();
+        }
+        String account = matcher.group(2);
+        String storageKey = key(matcher.group(1), matcher.group(4));
+        Optional<Map<String, String>> tags = switch (matcher.group(3)) {
+            case "db-instance" -> AccountAwareStorageBackend.readInAccount(instances, account, storageKey)
+                    .filter(instance -> arn.equals(instance.getArn())).map(DbInstance::getTags);
+            case "db-cluster" -> AccountAwareStorageBackend.readInAccount(clusters, account, storageKey)
+                    .filter(cluster -> arn.equals(cluster.getArn())).map(DbCluster::getTags);
+            case "db-parameter-group" -> AccountAwareStorageBackend.readInAccount(parameterGroups, account, storageKey)
+                    .filter(group -> arn.equals(group.getArn())).map(DbParameterGroup::getTags);
+            default -> AccountAwareStorageBackend.readInAccount(backups, account, storageKey)
+                    .filter(backup -> arn.equals(backup.getArn())).map(DbBackup::getTags);
+        };
+        return new LinkedHashMap<>(tags.orElse(Map.of()));
     }
 
     /**
@@ -1054,9 +1094,9 @@ public class TimestreamInfluxDbService implements Resettable {
             case ENGINE_V3_CORE -> modes.add(List.of("INGEST", "QUERY", "COMPACT", "PROCESS"));
             case ENGINE_V3_ENTERPRISE -> {
                 JsonNode configuration = cluster.getClusterConfiguration();
-                int ingestQuery = configuration.path("ingestQueryInstances").asInt(1);
-                int queryOnly = configuration.path("queryOnlyInstances").asInt(0);
-                boolean dedicatedCompactor = configuration.path("dedicatedCompactor").asBoolean(false);
+                int ingestQuery = JsonNodes.asInt(configuration.path("ingestQueryInstances"), 1);
+                int queryOnly = JsonNodes.asInt(configuration.path("queryOnlyInstances"), 0);
+                boolean dedicatedCompactor = JsonNodes.asBoolean(configuration.path("dedicatedCompactor"), false);
                 for (int i = 0; i < ingestQuery; i++) {
                     modes.add(i == 0 && !dedicatedCompactor
                             ? List.of("INGEST", "QUERY", "COMPACT") : List.of("INGEST", "QUERY"));
@@ -1110,9 +1150,9 @@ public class TimestreamInfluxDbService implements Resettable {
 
     private ObjectNode clusterConfiguration(JsonNode enterpriseParameters) {
         ObjectNode configuration = objectMapper.createObjectNode();
-        configuration.put("ingestQueryInstances", enterpriseParameters.path("ingestQueryInstances").asInt());
-        configuration.put("queryOnlyInstances", enterpriseParameters.path("queryOnlyInstances").asInt());
-        configuration.put("dedicatedCompactor", enterpriseParameters.path("dedicatedCompactor").asBoolean());
+        configuration.put("ingestQueryInstances", JsonNodes.asInt(enterpriseParameters.path("ingestQueryInstances"), 0));
+        configuration.put("queryOnlyInstances", JsonNodes.asInt(enterpriseParameters.path("queryOnlyInstances"), 0));
+        configuration.put("dedicatedCompactor", JsonNodes.asBoolean(enterpriseParameters.path("dedicatedCompactor"), false));
         return configuration;
     }
 

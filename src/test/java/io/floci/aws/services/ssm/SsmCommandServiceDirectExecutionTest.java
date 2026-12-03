@@ -1,9 +1,6 @@
 package io.floci.aws.services.ssm;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.InMemoryStorage;
@@ -13,6 +10,10 @@ import io.floci.aws.services.ssm.model.Command;
 import io.floci.aws.services.ssm.model.CommandInvocation;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -42,7 +43,7 @@ import static org.mockito.Mockito.when;
 
 class SsmCommandServiceDirectExecutionTest {
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = JacksonConfig.jsonMapper();
     private final RegionResolver regionResolver = mock(RegionResolver.class);
 
     @BeforeEach
@@ -367,7 +368,8 @@ class SsmCommandServiceDirectExecutionTest {
 
         SsmCommandService commandService = new SsmCommandService(
                 new SingleCommandStoreFactory(commandStore), objectMapper, regionResolver, executor);
-        SsmJsonHandler jsonHandler = new SsmJsonHandler(mock(SsmService.class), commandService, objectMapper, null);
+        SsmJsonHandler jsonHandler = new SsmJsonHandler(mock(SsmService.class), commandService, objectMapper,
+                null, mock(SsmSessionJsonHandler.class));
 
         Command command = commandService.sendCommand(objectMapper.readTree("""
                 {
@@ -385,7 +387,7 @@ class SsmCommandServiceDirectExecutionTest {
         ObjectNode listRequest = objectMapper.createObjectNode().put("CommandId", command.getCommandId());
         AtomicBoolean listReturned = new AtomicBoolean(false);
         Thread listThread = new Thread(() -> {
-            jsonHandler.handle("ListCommands", listRequest, "us-west-2", null);
+            jsonHandler.handle("ListCommands", listRequest, "us-west-2", null, null);
             listReturned.set(true);
         });
         listThread.start();

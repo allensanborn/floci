@@ -1,8 +1,11 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -15,7 +18,7 @@ import static org.mockito.Mockito.when;
  */
 public final class ProvisionContexts {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private ProvisionContexts() {
     }
@@ -28,7 +31,7 @@ public final class ProvisionContexts {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null || node.isMissingNode() || node.isNull() ? null : node.asText();
+            return node == null || node.isMissingNode() || node.isNull() ? null : JsonNodes.asText(node);
         });
         when(engine.resolveNode(any())).thenAnswer(inv -> inv.getArgument(0));
         when(engine.resolveNodeOmittingNoValue(any())).thenAnswer(inv -> inv.getArgument(0));
@@ -40,5 +43,23 @@ public final class ProvisionContexts {
                                    String priorPhysicalId, String priorProperties) throws Exception {
         return new ProvisionContext(passthroughEngine(), region, accountId, stackName, priorPhysicalId,
                 event -> {}, MAPPER.readTree(priorProperties));
+    }
+
+    /**
+     * A context over a real standalone engine in us-east-1 for stack {@code my-stack}: a create when
+     * {@code priorPhysicalId} is null, otherwise an update from {@code priorProperties}, which may be null.
+     */
+    public static ProvisionContext standalone(String priorPhysicalId, JsonNode priorProperties) {
+        return new ProvisionContext(CloudFormationTemplateEngine.standalone("000000000000", "us-east-1", "my-stack",
+                MAPPER, null), "us-east-1", "000000000000", "my-stack", priorPhysicalId, event -> {}, priorProperties);
+    }
+
+    /** {@code text} parsed as JSON, for template properties written into a test. */
+    public static JsonNode json(String text) {
+        try {
+            return MAPPER.readTree(text);
+        } catch (JacksonException e) {
+            throw new IllegalArgumentException(text, e);
+        }
     }
 }

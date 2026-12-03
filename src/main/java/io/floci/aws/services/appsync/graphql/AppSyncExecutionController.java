@@ -1,11 +1,11 @@
 package io.floci.aws.services.appsync.graphql;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
+import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.common.docker.ContainerReachableEndpoint;
 import io.floci.aws.services.appsync.AppSyncService;
 import io.floci.aws.services.appsync.GraphqlSidecarClient;
@@ -36,6 +36,9 @@ import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -54,7 +57,7 @@ import java.util.function.Predicate;
  * Accepts {@code application/graphql} and {@code application/json}.
  */
 @Path("/")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 public class AppSyncExecutionController {
 
     private static final Logger LOG = Logger.getLogger(AppSyncExecutionController.class);
@@ -105,11 +108,30 @@ public class AppSyncExecutionController {
         this.reachableEndpoint = reachableEndpoint;
     }
 
+    /**
+     * An API's endpoint names no Region, so a request reaches the API whatever Region it is signed for, or none with
+     * an API key, and runs in the API's Region, where its data sources, resolvers and functions are. A request for an
+     * API that doesn't exist is answered as before.
+     */
     @POST
     @Path("/v1/apis/{apiId}/graphql")
     public Response execute(@PathParam("apiId") String apiId,
                             @Context HttpHeaders headers,
                             String body) {
+        Optional<String> apiRegion;
+        try {
+            apiRegion = appSyncService.graphqlApiRegion(apiId);
+        } catch (RuntimeException e) {
+            // Stay on the data-plane errors envelope, as a failed lookup of the API itself does.
+            LOG.errorv(e, "Unexpected failure looking up API {0}", apiId);
+            return graphqlError(500, "InternalFailure", "InternalFailure");
+        }
+        return apiRegion
+                .map(region -> RequestScopes.callAs(null, region, () -> executeInItsRegion(apiId, headers, body)))
+                .orElseGet(() -> executeInItsRegion(apiId, headers, body));
+    }
+
+    private Response executeInItsRegion(String apiId, HttpHeaders headers, String body) {
         try {
             if (!isAcceptedContentType(headers)) {
                 return graphqlError(400, "MalformedHttpRequestException",
@@ -339,7 +361,7 @@ public class AppSyncExecutionController {
         JsonNode root;
         try {
             root = objectMapper.readTree(body);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new AppSyncTransportException(400, "MalformedHttpRequestException",
                     AppSyncErrorFormatter.MSG_UNABLE_TO_PARSE);
         }
@@ -354,13 +376,13 @@ public class AppSyncExecutionController {
         }
 
         JsonNode queryNode = root.get("query");
-        if (queryNode == null || !queryNode.isTextual()) {
+        if (queryNode == null || !queryNode.isString()) {
             throw new AppSyncTransportException(400, "MalformedHttpRequestException",
                     AppSyncErrorFormatter.MSG_UNABLE_TO_PARSE);
         }
         // Blank queries are valid GraphQL-over-HTTP JSON and become SyntaxError (HTTP 200)
         // via graphql-java — not MalformedHttpRequestException (400).
-        String query = queryNode.asText();
+        String query = JsonNodes.asText(queryNode);
 
         Map<String, Object> variables = null;
         JsonNode variablesNode = root.get("variables");
@@ -375,11 +397,11 @@ public class AppSyncExecutionController {
         String operationName = null;
         JsonNode opNode = root.get("operationName");
         if (opNode != null && !opNode.isNull()) {
-            if (!opNode.isTextual()) {
+            if (!opNode.isString()) {
                 throw new AppSyncTransportException(400, "MalformedHttpRequestException",
                         AppSyncErrorFormatter.MSG_UNABLE_TO_PARSE);
             }
-            operationName = opNode.asText();
+            operationName = JsonNodes.asText(opNode);
         }
 
         return new ParsedRequest(query, variables, operationName);

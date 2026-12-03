@@ -1,6 +1,5 @@
 package io.floci.aws.services.ses;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.storage.InMemoryStorage;
@@ -16,6 +15,7 @@ import org.bouncycastle.asn1.x509.KeyUsage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.core.type.TypeReference;
 
 import java.nio.file.Path;
 import java.time.Clock;
@@ -96,15 +96,15 @@ class SesIdentityCertificateServiceTest {
 
         assertEquals(List.of("alice@example.org"),
                 fromAddresses(service.list("alice@example.org", null, null, REGION)));
-        assertBadRequest("FromAddress <bob@example.org> does not match the email identity <alice@example.org>.",
+        assertBadRequest("FromAddress <bob@example.org> must match the email identity <alice@example.org>.",
                 () -> service.associate("alice@example.org", "bob@example.org", CERT_ARN, REGION));
     }
 
     @Test
     void emailIdentityFromAddressMustMatchExactly() {
-        assertBadRequest("FromAddress <Alice@example.org> does not match the email identity <alice@example.org>.",
+        assertBadRequest("FromAddress <Alice@example.org> must match the email identity <alice@example.org>.",
                 () -> service.associate("alice@example.org", "Alice@example.org", CERT_ARN, REGION));
-        assertBadRequest("FromAddress <ALICE@example.org> does not match the email identity <alice@example.org>.",
+        assertBadRequest("FromAddress <ALICE@example.org> must match the email identity <alice@example.org>.",
                 () -> service.disassociate("alice@example.org", "ALICE@example.org", REGION));
     }
 

@@ -1,14 +1,15 @@
 package io.floci.aws.services.ecs;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.ecs.container.HostVolumePolicy;
 import io.floci.aws.services.ecs.model.RegisterTaskDefinitionRequest;
 import io.floci.aws.services.ecs.model.TaskDefinition;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
 
@@ -41,7 +42,7 @@ class EcsJsonHandlerCommandEntryPointTest {
 
     @BeforeEach
     void setUp() {
-        objectMapper = new ObjectMapper();
+        objectMapper = JacksonConfig.jsonMapper();
         service = mock(EcsService.class);
         // Echo the parsed container definitions (arg index 1) back inside a task definition.
         when(service.registerTaskDefinition(any(RegisterTaskDefinitionRequest.class), anyString()))
@@ -84,12 +85,12 @@ class EcsJsonHandlerCommandEntryPointTest {
 
         JsonNode entryPoint = container.path("entryPoint");
         assertTrue(entryPoint.isArray() && entryPoint.size() == 2, "entryPoint expected with two elements");
-        assertEquals("/bin/sh", entryPoint.get(0).asText());
-        assertEquals("-c", entryPoint.get(1).asText());
+        assertEquals("/bin/sh", entryPoint.get(0).asString());
+        assertEquals("-c", entryPoint.get(1).asString());
 
         JsonNode command = container.path("command");
         assertTrue(command.isArray() && command.size() == 1, "command expected with one element");
-        assertEquals("fetch-ca && exec agent --serve", command.get(0).asText());
+        assertEquals("fetch-ca && exec agent --serve", command.get(0).asString());
     }
 
     @Test
@@ -140,5 +141,49 @@ class EcsJsonHandlerCommandEntryPointTest {
             assertTrue(value.isArray() && value.isEmpty(),
                     field + " must read back as an empty array");
         }
+    }
+
+    @Test
+    void emptyMountPointsAndVolumesFromReadBackAsEmptyArrays() throws Exception {
+        String requestJson = """
+                {
+                  "family": "empty-mount-family",
+                  "containerDefinitions": [
+                    {
+                      "name": "app",
+                      "image": "alpine:latest",
+                      "mountPoints": [],
+                      "volumesFrom": []
+                    }
+                  ]
+                }
+                """;
+        JsonNode request = objectMapper.readTree(requestJson);
+
+        Response response = handler.handle("RegisterTaskDefinition", request, "us-east-1");
+        JsonNode container = objectMapper.valueToTree(response.getEntity())
+                .path("taskDefinition").path("containerDefinitions").get(0);
+
+        for (String field : List.of("mountPoints", "volumesFrom")) {
+            JsonNode value = container.path(field);
+            assertTrue(value.isArray() && value.isEmpty(),
+                    field + " must read back as an empty array");
+        }
+
+        String omitted = """
+                {
+                  "family": "absent-mount-family",
+                  "containerDefinitions": [
+                    {"name": "app", "image": "alpine:latest"}
+                  ]
+                }
+                """;
+        Response absent = handler.handle("RegisterTaskDefinition", objectMapper.readTree(omitted), "us-east-1");
+        JsonNode plain = objectMapper.valueToTree(absent.getEntity())
+                .path("taskDefinition").path("containerDefinitions").get(0);
+        assertTrue(plain.path("mountPoints").isArray() && plain.path("mountPoints").isEmpty(),
+                "an omitted mountPoints reads back as an empty array");
+        assertTrue(plain.path("volumesFrom").isArray() && plain.path("volumesFrom").isEmpty(),
+                "an omitted volumesFrom reads back as an empty array");
     }
 }

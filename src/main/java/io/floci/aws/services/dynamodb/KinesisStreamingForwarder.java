@@ -1,10 +1,8 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
-import io.floci.aws.services.dynamodb.model.KeySchemaElement;
+import io.floci.aws.core.common.DelayedTaskScheduler;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.dynamodb.model.KinesisStreamingDestination;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
 import io.floci.aws.services.kinesis.KinesisService;
@@ -12,6 +10,9 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -58,13 +59,6 @@ public class KinesisStreamingForwarder {
     static final long INITIAL_BACKOFF_MS = 250;
     static final long MAX_BACKOFF_MS = 8000;
 
-    /** Schedules drain runs; abstracted so tests can drive drains deterministically. */
-    interface Scheduler {
-        void schedule(Runnable task, long delayMillis);
-
-        void shutdown();
-    }
-
     enum Health { HEALTHY, RETRYING, GAVE_UP }
 
     record PendingRecord(String accountId, String region, String streamName, String tableName,
@@ -102,7 +96,7 @@ public class KinesisStreamingForwarder {
 
     private final KinesisService kinesisService;
     private final ObjectMapper objectMapper;
-    private final Scheduler scheduler;
+    private final DelayedTaskScheduler scheduler;
     private final ConcurrentHashMap<String, DestinationState> states = new ConcurrentHashMap<>();
 
     @Inject
@@ -111,19 +105,19 @@ public class KinesisStreamingForwarder {
     }
 
     /** Test seam: inject a deterministic Scheduler so drains run on demand rather than on real timers. */
-    KinesisStreamingForwarder(KinesisService kinesisService, ObjectMapper objectMapper, Scheduler scheduler) {
+    KinesisStreamingForwarder(KinesisService kinesisService, ObjectMapper objectMapper, DelayedTaskScheduler scheduler) {
         this.kinesisService = kinesisService;
         this.objectMapper = objectMapper;
         this.scheduler = scheduler;
     }
 
-    private static Scheduler defaultScheduler() {
+    private static DelayedTaskScheduler defaultScheduler() {
         ScheduledExecutorService exec = Executors.newScheduledThreadPool(2, r -> {
             Thread t = new Thread(r, "cdc-forward-drain");
             t.setDaemon(true);
             return t;
         });
-        return new Scheduler() {
+        return new DelayedTaskScheduler() {
             @Override
             public void schedule(Runnable task, long delayMillis) {
                 exec.schedule(task, delayMillis, TimeUnit.MILLISECONDS);
@@ -164,7 +158,7 @@ public class KinesisStreamingForwarder {
 
         Instant now = Instant.now();
         JsonNode sourceItem = newItem != null ? newItem : oldItem;
-        ObjectNode keys = buildKeys(sourceItem, table);
+        ObjectNode keys = DynamoDbKeyAttributes.of(sourceItem, table);
 
         // One serialized payload per precision in use: every destination sees the same event (same eventID),
         // stamped at the resolution its ApproximateCreationDateTimePrecision asks for.
@@ -488,20 +482,6 @@ public class KinesisStreamingForwarder {
         return timestamp.toEpochMilli();
     }
 
-    private ObjectNode buildKeys(JsonNode item, TableDefinition table) {
-        ObjectNode keys = objectMapper.createObjectNode();
-        if (item == null) {
-            return keys;
-        }
-        for (KeySchemaElement ks : table.getKeySchema()) {
-            String attrName = ks.getAttributeName();
-            if (item.has(attrName)) {
-                keys.set(attrName, item.get(attrName));
-            }
-        }
-        return keys;
-    }
-
     private String extractPartitionKey(JsonNode keys, TableDefinition table) {
         if (keys == null || keys.isEmpty()) {
             return "default";
@@ -512,13 +492,13 @@ public class KinesisStreamingForwarder {
             return "default";
         }
         if (pkValue.has("S")) {
-            return pkValue.get("S").asText();
+            return JsonNodes.asText(pkValue.get("S"));
         }
         if (pkValue.has("N")) {
-            return pkValue.get("N").asText();
+            return JsonNodes.asText(pkValue.get("N"));
         }
         if (pkValue.has("B")) {
-            return pkValue.get("B").asText();
+            return JsonNodes.asText(pkValue.get("B"));
         }
         return pkValue.toString();
     }

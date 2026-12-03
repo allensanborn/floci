@@ -1,12 +1,9 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsErrorResponse;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.dynamodb.model.DynamoDbStreamRecord;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
@@ -16,6 +13,10 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.List;
 
@@ -57,7 +58,7 @@ public class NativeDynamoDbStreamsJsonHandler {
     }
 
     private Response handleListStreams(JsonNode request, String region) {
-        String tableNameFilter = request.has("TableName") ? request.get("TableName").asText() : null;
+        String tableNameFilter = request.has("TableName") ? JsonNodes.asText(request.get("TableName")) : null;
 
         List<StreamDescription> streams =
                 streamService.listStreams(tableNameFilter, regionResolver.getAccountId(), region);
@@ -76,7 +77,7 @@ public class NativeDynamoDbStreamsJsonHandler {
     }
 
     private Response handleDescribeStream(JsonNode request, String region) {
-        String streamArn = request.path("StreamArn").asText();
+        String streamArn = JsonNodes.asText(request.path("StreamArn"));
         StreamDescription sd = streamService.describeStream(requireInScope(streamArn, region));
 
         // Fetch key schema from the table
@@ -92,12 +93,18 @@ public class NativeDynamoDbStreamsJsonHandler {
                     sd.getTableName(), streamArn);
         }
 
+        String exclusiveStartShardId = request.hasNonNull("ExclusiveStartShardId")
+                ? JsonNodes.asText(request.get("ExclusiveStartShardId")) : null;
+        Integer limit = request.hasNonNull("Limit") ? JsonNodes.asInt(request.get("Limit"), 0) : null;
+        DynamoDbStreamService.ShardsPage shards = streamService.describeShards(streamArn, exclusiveStartShardId, limit);
+
         ObjectNode response = objectMapper.createObjectNode();
-        response.set("StreamDescription", describeStreamToNode(sd, keySchema));
+        response.set("StreamDescription", describeStreamToNode(sd, keySchema, shards));
         return Response.ok(response).build();
     }
 
-    private ObjectNode describeStreamToNode(StreamDescription sd, List<KeySchemaElement> keySchema) {
+    private ObjectNode describeStreamToNode(StreamDescription sd, List<KeySchemaElement> keySchema,
+                                            DynamoDbStreamService.ShardsPage page) {
         ObjectNode node = objectMapper.createObjectNode();
         node.put("StreamArn", sd.getStreamArn());
         node.put("StreamLabel", sd.getStreamLabel());
@@ -116,24 +123,36 @@ public class NativeDynamoDbStreamsJsonHandler {
         node.set("KeySchema", keySchemaArray);
 
         ArrayNode shards = objectMapper.createArrayNode();
-        ObjectNode shard = objectMapper.createObjectNode();
-        shard.put("ShardId", DynamoDbStreamService.SHARD_ID);
-        ObjectNode seqRange = objectMapper.createObjectNode();
-        seqRange.put("StartingSequenceNumber", sd.getStartingSequenceNumber());
-        shard.set("SequenceNumberRange", seqRange);
-        shards.add(shard);
+        for (DynamoDbStreamService.ShardDescription description : page.shards()) {
+            ObjectNode shard = objectMapper.createObjectNode();
+            shard.put("ShardId", description.shardId());
+            if (description.parentShardId() != null) {
+                shard.put("ParentShardId", description.parentShardId());
+            }
+            ObjectNode seqRange = objectMapper.createObjectNode();
+            seqRange.put("StartingSequenceNumber", description.startingSequenceNumber());
+            if (description.endingSequenceNumber() != null) {
+                seqRange.put("EndingSequenceNumber", description.endingSequenceNumber());
+            }
+            shard.set("SequenceNumberRange", seqRange);
+            shards.add(shard);
+        }
         node.set("Shards", shards);
 
-        node.putNull("LastEvaluatedShardId");
+        if (page.lastEvaluatedShardId() != null) {
+            node.put("LastEvaluatedShardId", page.lastEvaluatedShardId());
+        } else {
+            node.putNull("LastEvaluatedShardId");
+        }
         return node;
     }
 
     private Response handleGetShardIterator(JsonNode request, String region) {
-        String streamArn = request.path("StreamArn").asText();
-        String shardId = request.path("ShardId").asText();
-        String iteratorType = request.path("ShardIteratorType").asText();
+        String streamArn = JsonNodes.asText(request.path("StreamArn"));
+        String shardId = JsonNodes.asText(request.path("ShardId"));
+        String iteratorType = JsonNodes.asText(request.path("ShardIteratorType"));
         String sequenceNumber = request.has("SequenceNumber")
-                ? request.get("SequenceNumber").asText() : null;
+                ? JsonNodes.asText(request.get("SequenceNumber")) : null;
 
         String iterator = streamService.getShardIterator(requireInScope(streamArn, region), shardId, iteratorType,
                 sequenceNumber);
@@ -144,8 +163,8 @@ public class NativeDynamoDbStreamsJsonHandler {
     }
 
     private Response handleGetRecords(JsonNode request, String region) {
-        String shardIterator = request.path("ShardIterator").asText();
-        Integer limit = request.has("Limit") ? request.get("Limit").asInt() : null;
+        String shardIterator = JsonNodes.asText(request.path("ShardIterator"));
+        Integer limit = request.has("Limit") ? JsonNodes.asInt(request.get("Limit"), 0) : null;
 
         requireInScope(streamService.streamArnOf(shardIterator), region);
         DynamoDbStreamService.GetRecordsResult result = streamService.getRecords(shardIterator, limit);
@@ -156,8 +175,11 @@ public class NativeDynamoDbStreamsJsonHandler {
             recordsArray.add(recordToNode(record));
         }
         response.set("Records", recordsArray);
-        response.put("NextShardIterator", result.nextShardIterator());
-        
+        // A closed shard read to its end has none, which tells the reader it is done.
+        if (result.nextShardIterator() != null) {
+            response.put("NextShardIterator", result.nextShardIterator());
+        }
+
         return Response.ok(response).build();
     }
 

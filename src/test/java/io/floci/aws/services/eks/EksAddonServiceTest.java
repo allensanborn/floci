@@ -1,9 +1,12 @@
 package io.floci.aws.services.eks;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JacksonExceptions;
+import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.RequestContext;
+import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.eks.model.Addon;
 import io.floci.aws.services.eks.model.AddonInfo;
@@ -16,7 +19,11 @@ import io.floci.aws.services.eks.model.Update;
 import io.floci.aws.services.eks.model.UpdateAddonRequest;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.model.IamRole;
+import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.Test;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -72,7 +79,7 @@ class EksAddonServiceTest {
 
         // Serialization roundtrip
         EksAddonService.StoredAddon stored = fixture.storage.scan(k -> true).getFirst();
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         EksAddonService.StoredAddon restored = mapper.readValue(
                 mapper.writeValueAsBytes(stored), EksAddonService.StoredAddon.class);
         assertEquals(stored, restored);
@@ -256,6 +263,107 @@ class EksAddonServiceTest {
 
         assertThrows(AwsException.class, () ->
                 fixture.service.delete(fixture.cluster, "kube-proxy", false));
+    }
+
+    @Test
+    void updatesAreListedWhateverTheClustersStatus() {
+        Fixture fixture = fixture();
+        fixture.service.recordUpdate(fixture.cluster, "LoggingUpdate", List.of(), null);
+        fixture.cluster.setStatus(ClusterStatus.UPDATING);
+
+        assertEquals(1, fixture.service.listUpdateIds(fixture.cluster, null, null, null, null).items().size());
+    }
+
+    @Test
+    void updatesPageOldestFirstWhateverTheLexicalOrderOfTheirIds() {
+        Fixture fixture = fixture();
+        String prefix = fixture.cluster.getArn() + "/" + fixture.cluster.getCreatedAt() + "/";
+        // Created in the order z, m, a: oldest first is not the lexical order of the ids.
+        List<String> ids = List.of("z-update", "m-update", "a-update");
+        for (int i = 0; i < ids.size(); i++) {
+            fixture.updatesStorage.put(prefix + ids.get(i), new EksAddonService.StoredUpdate(
+                    new Update(ids.get(i), "Successful", "LoggingUpdate", List.of(), 1_700_000_000.0 + i, List.of()),
+                    null, null));
+        }
+
+        PaginatedResult<String> first = fixture.service.listUpdateIds(fixture.cluster, null, null, 2, null);
+        assertEquals(List.of("z-update", "m-update"), first.items());
+        PaginatedResult<String> second = fixture.service.listUpdateIds(fixture.cluster, null, null, 2, first.nextToken());
+        assertEquals(List.of("a-update"), second.items());
+    }
+
+    @Test
+    void anUpdateToAnAddonNamedWithSpacesIsListedUnderTheTrimmedName() {
+        Fixture fixture = fixture();
+        fixture.service.recordUpdate(fixture.cluster, "AddonUpdate", List.of(), " vpc-cni ");
+
+        assertEquals(1, fixture.service.listUpdateIds(fixture.cluster, "vpc-cni", null, null, null).items().size());
+        assertEquals(1, fixture.service.listUpdateIds(fixture.cluster, " VPC-CNI", null, null, null).items().size());
+        assertEquals(0, fixture.service.listUpdateIds(fixture.cluster, null, null, null, null).items().size());
+    }
+
+    @Test
+    void hasAddonFindsAnInstalledAddonWhateverTheCaseOfTheName() {
+        Fixture fixture = fixture();
+        fixture.cluster.setVersion("1.29");
+        fixture.service.create(fixture.cluster, new CreateAddonRequest(
+                "eks-pod-identity-agent", null, null, null, null, null, null, null));
+
+        assertTrue(fixture.service.hasAddon(fixture.cluster, " EKS-Pod-Identity-Agent "));
+        assertFalse(fixture.service.hasAddon(fixture.cluster, "coredns"));
+    }
+
+    /** The node asks whether the agent is stored when it starts, which can be while the cluster is not ACTIVE. */
+    @Test
+    void anAddonIsInstalledWhileItIsStoredWhateverTheClustersStatus() {
+        Fixture fixture = fixture();
+        fixture.cluster.setVersion("1.29");
+        fixture.service.create(fixture.cluster, new CreateAddonRequest(
+                "eks-pod-identity-agent", null, null, null, null, null, null, null));
+        Cluster sameName = new Cluster();
+        sameName.setName("test-cluster");
+        sameName.setArn(fixture.cluster.getArn());
+        sameName.setCreatedAt(Instant.parse("2026-09-21T12:00:00Z"));
+
+        assertTrue(fixture.service.isInstalled(fixture.cluster, "eks-pod-identity-agent"));
+        assertTrue(fixture.service.isInstalled(fixture.cluster, " EKS-Pod-Identity-Agent "));
+        assertFalse(fixture.service.isInstalled(fixture.cluster, "coredns"));
+        assertFalse(fixture.service.isInstalled(fixture.cluster, null));
+        assertFalse(fixture.service.isInstalled(null, "eks-pod-identity-agent"));
+        // A cluster recreated under the same name starts without the earlier one's add-ons.
+        assertFalse(fixture.service.isInstalled(sameName, "eks-pod-identity-agent"));
+
+        fixture.cluster.setStatus(ClusterStatus.UPDATING);
+        assertTrue(fixture.service.isInstalled(fixture.cluster, "eks-pod-identity-agent"));
+
+        fixture.cluster.setStatus(ClusterStatus.ACTIVE);
+        fixture.service.delete(fixture.cluster, "eks-pod-identity-agent", false);
+        assertFalse(fixture.service.isInstalled(fixture.cluster, "eks-pod-identity-agent"));
+    }
+
+    /**
+     * Restoring a cluster at startup asks whether an add-on is installed with no request, so the request context
+     * holds the default account; the add-on is still found in the cluster's account.
+     */
+    @Test
+    void anAddonIsFoundInTheClustersAccountWhateverTheRequestsAccount() {
+        RequestContext request = new RequestContext();
+        @SuppressWarnings("unchecked")
+        Instance<RequestContext> context = mock(Instance.class);
+        when(context.get()).thenReturn(request);
+        AccountAwareStorageBackend<EksAddonService.StoredAddon> storage =
+                new AccountAwareStorageBackend<>(new InMemoryStorage<>(), context, "000000000000");
+        Fixture fixture = fixture();
+        fixture.cluster.setVersion("1.29");
+        EksAddonService service = new EksAddonService(storage, new InMemoryStorage<>(), new InMemoryStorage<>(),
+                fixture.catalog(), fixture.iam(), fixture.podIdentityAssociations());
+
+        request.setAccountId(ACCOUNT);
+        service.create(fixture.cluster(), new CreateAddonRequest(
+                "eks-pod-identity-agent", null, null, null, null, null, null, null));
+        request.setAccountId("000000000000");
+
+        assertTrue(service.isInstalled(fixture.cluster(), "eks-pod-identity-agent"));
     }
 
     @Test
@@ -695,13 +803,13 @@ class EksAddonServiceTest {
     // Expectations read the vendored catalog directly, so a regeneration does not rewrite these tests.
     private static JsonNode catalogAddon(String addon) {
         try (InputStream in = EksAddonServiceTest.class.getResourceAsStream("/eks/addon-versions.json")) {
-            for (JsonNode node : new ObjectMapper().readTree(in).path("addons")) {
-                if (addon.equals(node.path("addonName").asText())) {
+            for (JsonNode node : JacksonConfig.jsonMapper().readTree(in).path("addons")) {
+                if (addon.equals(node.path("addonName").asString())) {
                     return node;
                 }
             }
-        } catch (IOException exception) {
-            throw new UncheckedIOException(exception);
+        } catch (JacksonException | IOException exception) {
+            throw new UncheckedIOException(JacksonExceptions.asIOException(exception));
         }
         throw new AssertionError("no " + addon + " in the vendored catalog");
     }
@@ -710,8 +818,8 @@ class EksAddonServiceTest {
         List<String> versions = new ArrayList<>();
         for (JsonNode version : catalogAddon(addon).path("addonVersions")) {
             for (JsonNode compatibility : version.path("compatibilities")) {
-                if (clusterVersion.equals(compatibility.path("clusterVersion").asText())) {
-                    versions.add(version.path("addonVersion").asText());
+                if (clusterVersion.equals(compatibility.path("clusterVersion").asString())) {
+                    versions.add(version.path("addonVersion").asString());
                 }
             }
         }
@@ -722,9 +830,9 @@ class EksAddonServiceTest {
         List<String> defaults = new ArrayList<>();
         for (JsonNode version : catalogAddon(addon).path("addonVersions")) {
             for (JsonNode compatibility : version.path("compatibilities")) {
-                if (clusterVersion.equals(compatibility.path("clusterVersion").asText())
+                if (clusterVersion.equals(compatibility.path("clusterVersion").asString())
                         && compatibility.path("defaultVersion").asBoolean()) {
-                    defaults.add(version.path("addonVersion").asText());
+                    defaults.add(version.path("addonVersion").asString());
                 }
             }
         }

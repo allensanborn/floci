@@ -1,7 +1,7 @@
 package io.floci.aws.services.controltower.model;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.util.Map;
 
@@ -14,7 +14,7 @@ public class EnabledControl {
     private String driftStatus;
     private String lastOperationIdentifier;
     private JsonNode parameters;
-    private Map<String, String> tags;
+    private volatile Map<String, String> tags;
 
     public EnabledControl() {
     }

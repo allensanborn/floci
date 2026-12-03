@@ -7,6 +7,7 @@ import io.floci.aws.services.apigatewayv2.model.Integration;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -296,18 +297,13 @@ public class HttpProxyInvoker {
 
     // Pin to HTTP/1.1: the default HTTP_2 setting attempts cleartext-HTTP/2 negotiation
     // against http:// backends, which hangs against plain HTTP/1.1 servers (notably the
-    // in-JVM Vertx HttpServer used by ELBv2 listeners for HttpAlbIntegration). sslContext,
-    // when given, adds the extra CAs in floci.tls.extra-ca-path, and Floci's CA when TLS is
-    // on, to the JVM's roots.
+    // in-JVM Vertx HttpServer used by ELBv2 listeners for HttpAlbIntegration).
     private static HttpClient proxyClient(SSLContext sslContext) {
-        HttpClient.Builder builder = HttpClient.newBuilder()
+        return ContainerCaBundle.httpClientBuilder(sslContext)
                 .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(10))
-                .followRedirects(HttpClient.Redirect.NEVER);
-        if (sslContext != null) {
-            builder.sslContext(sslContext);
-        }
-        return builder.build();
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
     }
 
     public ProxyResult invoke(Integration integration, RequestContext ctx) {
@@ -350,7 +346,7 @@ public class HttpProxyInvoker {
             mapper.apply(integration.getRequestParameters(), builder, ctx);
             finalUrl = buildFinalUrl(builder);
             pinned = finalUrl.startsWith("http://") && (hasHeader(builder, "Host") || isNamedHost(finalUrl));
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | JacksonException e) {
             LOG.warnv("HTTP_PROXY: invalid target URL: {0}", e.getMessage());
             return errorResult("Bad Gateway: invalid target URL: " + e.getMessage());
         }

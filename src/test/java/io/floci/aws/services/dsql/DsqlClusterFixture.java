@@ -1,12 +1,12 @@
 package io.floci.aws.services.dsql;
 
 import com.github.dockerjava.api.DockerClient;
+import io.floci.aws.core.common.jdbc.JdbcConnections;
 import io.floci.aws.services.dsql.dataplane.DsqlEndpoint;
 import io.floci.aws.testutil.SigV4TokenTestHelper;
 import io.restassured.specification.RequestSpecification;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -43,6 +43,14 @@ public final class DsqlClusterFixture {
 
     /** Creates the cluster and waits until it is ACTIVE; skips the test class when Docker is not there. */
     public void create(DockerClient dockerClient) {
+        createAndAwait(dockerClient, "ACTIVE");
+    }
+
+    /**
+     * Creates the cluster and waits until its status is {@code status}; skips the test class when
+     * Docker is not there.
+     */
+    public void createAndAwait(DockerClient dockerClient, String status) {
         try {
             dockerClient.pingCmd().exec();
         } catch (Exception e) {
@@ -52,7 +60,24 @@ public final class DsqlClusterFixture {
                 .post("/cluster").then().statusCode(200).extract().path("identifier");
         host = identifier + ".dsql." + REGION + ".localhost.floci.io";
         await().atMost(Duration.ofMinutes(3)).pollInterval(Duration.ofMillis(500)).until(() ->
-                "ACTIVE".equals(dsql().get("/cluster/" + identifier).then().extract().path("status")));
+                status.equals(status()));
+    }
+
+    /** The cluster's status, as GetCluster reports it. */
+    public String status() {
+        return dsql().get("/cluster/" + identifier).then().extract().path("status");
+    }
+
+    /** Asks for the cluster's deletion without waiting for it to finish. */
+    public void requestDelete() {
+        if (identifier != null) {
+            dsql().delete("/cluster/" + identifier).then().statusCode(200);
+        }
+    }
+
+    /** Lists the account's clusters in the fixture's Region; ListClusters answers 200. */
+    public void listClusters() {
+        dsql().get("/cluster").then().statusCode(200);
     }
 
     public void delete() {
@@ -104,7 +129,7 @@ public final class DsqlClusterFixture {
     }
 
     public Connection connect(String user, String password) throws SQLException {
-        return DriverManager.getConnection(url(), properties(user, password));
+        return JdbcConnections.open(url(), properties(user, password));
     }
 
     public DsqlWireClient wireClient(String user, String password) throws Exception {

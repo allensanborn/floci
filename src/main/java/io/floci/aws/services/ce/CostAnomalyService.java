@@ -1,36 +1,40 @@
 package io.floci.aws.services.ce;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.Resettable;
+import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
 /** Stores Cost Anomaly Detection configuration without generating anomalies or notifications. */
 @ApplicationScoped
-public class CostAnomalyService implements Resettable {
+public class CostAnomalyService implements Resettable, StoredResourceArns {
 
     private static final BigDecimal MAX_THRESHOLD = new BigDecimal("10000000000");
     private static final Pattern TAG_TEXT = Pattern.compile("[\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*");
@@ -65,13 +69,13 @@ public class CostAnomalyService implements Resettable {
         validateMonitor(input);
         ObjectNode tags = tags(request, false);
         String account = monitors.accountId();
-        String type = input.path("MonitorType").textValue();
-        String dimension = input.path("MonitorDimension").asText();
+        String type = input.path("MonitorType").stringValue(null);
+        String dimension = JsonNodes.asText(input.path("MonitorDimension"));
         long count = monitors.scanForAccount(account, key -> true).stream()
                 .map(value -> value.path("definition"))
-                .filter(value -> type.equals(value.path("MonitorType").asText()))
+                .filter(value -> type.equals(JsonNodes.asText(value.path("MonitorType"))))
                 .filter(value -> !"DIMENSIONAL".equals(type)
-                        || "SERVICE".equals(dimension) == "SERVICE".equals(value.path("MonitorDimension").asText()))
+                        || "SERVICE".equals(dimension) == "SERVICE".equals(JsonNodes.asText(value.path("MonitorDimension"))))
                 .count();
         if (count >= ("CUSTOM".equals(type) ? 500 : 1)) {
             throw new AwsException("LimitExceededException", "The account's monitor limit has been reached.", 400);
@@ -178,7 +182,7 @@ public class CostAnomalyService implements Resettable {
         ObjectNode response = mapper.createObjectNode();
         ArrayNode output = response.putArray("ResourceTags");
         resourceTags.properties().forEach(entry -> output.addObject()
-                .put("Key", entry.getKey()).put("Value", entry.getValue().textValue()));
+                .put("Key", entry.getKey()).put("Value", entry.getValue().stringValue(null)));
         return response;
     }
 
@@ -203,6 +207,37 @@ public class CostAnomalyService implements Resettable {
             updatedTags.remove(tagText(key, true));
         }
         storage.putForAccount(account, arn, resource);
+    }
+
+    @Override
+    public String namespace() {
+        return "ce";
+    }
+
+    /** A request names a monitor or a subscription by its ARN: nothing to find. */
+    @Override
+    public Optional<String> find(String type, List<String> names, String region) {
+        return Optional.empty();
+    }
+
+    /**
+     * The tags of the anomaly monitor or subscription whose ARN is {@code arn}, in the request's account, where the
+     * handlers read: an ARN of another account names none. Both are stored under their whole ARN, so the read is in
+     * place under that key, a record stored before storage was account-aware included. Every write puts a new record,
+     * under this service's lock, so the read is of one whole set.
+     */
+    @Override
+    public Map<String, String> storedTags(String arn) {
+        if (!AwsArnUtils.isArnFor(arn, "ce") || !AwsArnUtils.parse(arn).accountId().equals(monitors.accountId())) {
+            return Map.of();
+        }
+        String account = monitors.accountId();
+        Map<String, String> tags = new LinkedHashMap<>();
+        AccountAwareStorageBackend.readInAccount(monitors, account, arn)
+                .or(() -> AccountAwareStorageBackend.readInAccount(subscriptions, account, arn))
+                .ifPresent(resource -> resource.path("tags").properties()
+                        .forEach(tag -> tags.put(tag.getKey(), JsonNodes.asText(tag.getValue(), ""))));
+        return tags;
     }
 
     @Override
@@ -233,15 +268,15 @@ public class CostAnomalyService implements Resettable {
         int maxResults = 100;
         if (present(request, "MaxResults")) {
             JsonNode value = request.get("MaxResults");
-            if (!value.isIntegralNumber() || !value.canConvertToInt() || value.intValue() < 1) {
+            if (!value.isIntegralNumber() || !JsonNodes.canConvertToInt(value) || JsonNodes.intValue(value) < 1) {
                 throw invalid("MaxResults must be a positive integer.");
             }
-            maxResults = value.intValue();
+            maxResults = JsonNodes.intValue(value);
         }
         String token = present(request, "NextPageToken") ? text(request, "NextPageToken", 8192) : null;
         int pageSize = Math.min(maxResults, Math.max(definitions.size(), 1));
         PaginatedResult<ObjectNode> page = Pagination.paginate(definitions,
-                value -> value.path(arnKey).asText(), pageSize, token, Integer.MAX_VALUE, Integer.MAX_VALUE,
+                value -> JsonNodes.asText(value.path(arnKey)), pageSize, token, Integer.MAX_VALUE, Integer.MAX_VALUE,
                 "InvalidNextTokenException", "NextPageToken");
         ObjectNode response = mapper.createObjectNode();
         response.putArray(responseKey).addAll(page.items());
@@ -346,7 +381,7 @@ public class CostAnomalyService implements Resettable {
         if (!value.isNumber()) {
             throw invalid("Threshold must be a nonnegative number.");
         }
-        BigDecimal amount = thresholdValue(value.asText());
+        BigDecimal amount = thresholdValue(JsonNodes.asText(value));
         ObjectNode result = mapper.createObjectNode();
         ObjectNode dimensions = result.putObject("Dimensions");
         dimensions.put("Key", "ANOMALY_TOTAL_IMPACT_ABSOLUTE");
@@ -476,7 +511,7 @@ public class CostAnomalyService implements Resettable {
 
     private boolean contains(JsonNode values, String value) {
         for (JsonNode item : values) {
-            if (value.equals(item.textValue())) {
+            if (value.equals(item.stringValue(null))) {
                 return true;
             }
         }
@@ -492,10 +527,10 @@ public class CostAnomalyService implements Resettable {
 
     private static String text(JsonNode parent, String name, int maximum) {
         JsonNode value = parent == null ? null : parent.get(name);
-        if (value == null || !value.isTextual() || value.textValue().length() > maximum) {
+        if (value == null || !value.isString() || value.stringValue(null).length() > maximum) {
             throw invalid(name + " must be a string of at most " + maximum + " characters.");
         }
-        return value.textValue();
+        return value.stringValue(null);
     }
 
     private static List<String> strings(JsonNode parent, String name, int maximum, int stringMaximum) {
@@ -505,16 +540,16 @@ public class CostAnomalyService implements Resettable {
         }
         List<String> result = new ArrayList<>();
         for (JsonNode element : value) {
-            if (!element.isTextual() || element.textValue().length() > stringMaximum) {
+            if (!element.isString() || element.stringValue(null).length() > stringMaximum) {
                 throw invalid(name + " must contain strings of at most " + stringMaximum + " characters.");
             }
-            result.add(element.textValue());
+            result.add(element.stringValue(null));
         }
         return result;
     }
 
     private static String singleRoot(ObjectNode expression, Set<String> supported) {
-        Iterator<String> fields = expression.fieldNames();
+        Iterator<String> fields = expression.propertyNames().iterator();
         if (expression.size() != 1 || !fields.hasNext()) {
             throw invalid("An expression must contain exactly one root operator.");
         }

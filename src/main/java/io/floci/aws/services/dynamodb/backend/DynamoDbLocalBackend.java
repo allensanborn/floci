@@ -1,24 +1,17 @@
 package io.floci.aws.services.dynamodb.backend;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.PropertyNamingStrategies;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.MissingNode;
-import com.fasterxml.jackson.databind.node.NullNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.databind.node.TextNode;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsPartitions;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.dynamodb.DynamoDbTableNames;
 import io.floci.aws.services.dynamodb.DynamoDbTtlIdentity;
+import io.floci.aws.services.dynamodb.NativeDynamoDbTableService;
 import io.floci.aws.services.dynamodb.model.AttributeDefinition;
 import io.floci.aws.services.dynamodb.model.GlobalSecondaryIndex;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
@@ -29,6 +22,16 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Typed;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.PropertyNamingStrategies;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.MissingNode;
+import tools.jackson.databind.node.NullNode;
+import tools.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.node.StringNode;
 
 import java.io.IOException;
 import java.net.URI;
@@ -90,7 +93,7 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
         this.tags = tags;
         this.kinesisService = kinesisService;
         this.objectMapper = objectMapper;
-        this.aws = objectMapper.copy().setPropertyNamingStrategy(PropertyNamingStrategies.UPPER_CAMEL_CASE);
+        this.aws = objectMapper.rebuild().propertyNamingStrategy(PropertyNamingStrategies.UPPER_CAMEL_CASE).build();
         this.readiness = readiness;
     }
 
@@ -136,7 +139,7 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
             }
             case "UntagResource" -> {
                 List<String> keys = new ArrayList<>();
-                body.path("TagKeys").forEach(key -> keys.add(key.asText()));
+                body.path("TagKeys").forEach(key -> keys.add(JsonNodes.asText(key)));
                 untagResource(scope, text(body, "ResourceArn"), keys);
                 yield new Reply(200, objectMapper.createObjectNode(), Map.of());
             }
@@ -203,7 +206,7 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
     private Reply send(Scope scope, Api api, String action, JsonNode body) {
         try {
             return client.send(scope, api, action, body);
-        } catch (IOException e) {
+        } catch (IOException | JacksonException e) {
             throw notAnswered(e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -231,12 +234,12 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
             }
             for (Map.Entry<String, JsonNode> field : object.properties()) {
                 JsonNode value = field.getValue();
-                if (value.isTextual() && "TableName".equals(field.getKey())) {
-                    field.setValue(TextNode.valueOf(tableName(scope, value.asText())));
-                } else if (value.isTextual()
+                if (value.isString() && "TableName".equals(field.getKey())) {
+                    field.setValue(StringNode.valueOf(tableName(scope, JsonNodes.asText(value))));
+                } else if (value.isString()
                         && ("StreamArn".equals(field.getKey()) || "ExclusiveStartStreamArn".equals(field.getKey()))) {
-                    field.setValue(TextNode.valueOf(localStreamArn(scope, value.asText())));
-                } else if (value.isContainerNode()) {
+                    field.setValue(StringNode.valueOf(localStreamArn(scope, JsonNodes.asText(value))));
+                } else if (value.isContainer()) {
                     toLocal(scope, value);
                 }
             }
@@ -293,12 +296,12 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
         if (node instanceof ObjectNode object) {
             for (Map.Entry<String, JsonNode> field : object.properties()) {
                 JsonNode value = field.getValue();
-                if (value.isTextual() && PUBLIC_ARN_FIELDS.contains(field.getKey())) {
-                    field.setValue(TextNode.valueOf(value.asText().replace(LOCAL_ARN_PREFIX, prefix)));
-                } else if (value.isTextual() && "awsRegion".equals(field.getKey())
-                        && LOCAL_REGION.equals(value.asText())) {
-                    field.setValue(TextNode.valueOf(region));
-                } else if (value.isContainerNode()) {
+                if (value.isString() && PUBLIC_ARN_FIELDS.contains(field.getKey())) {
+                    field.setValue(StringNode.valueOf(JsonNodes.asText(value).replace(LOCAL_ARN_PREFIX, prefix)));
+                } else if (value.isString() && "awsRegion".equals(field.getKey())
+                        && LOCAL_REGION.equals(JsonNodes.asText(value))) {
+                    field.setValue(StringNode.valueOf(region));
+                } else if (value.isContainer()) {
                     toPublic(value, prefix, region);
                 }
             }
@@ -369,7 +372,7 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
                 "ExclusiveStartKey", exclusiveStartKey));
         List<JsonNode> items = new ArrayList<>();
         reply.path("Items").forEach(items::add);
-        return new ScanPage(items, reply.path("ScannedCount").asInt(), present(reply.get("LastEvaluatedKey")));
+        return new ScanPage(items, JsonNodes.asInt(reply.path("ScannedCount"), 0), present(reply.get("LastEvaluatedKey")));
     }
 
     private static JsonNode present(JsonNode node) {
@@ -381,23 +384,49 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
                                        List<AttributeDefinition> attributeDefinitions, Long readCapacity,
                                        Long writeCapacity, List<GlobalSecondaryIndex> globalSecondaryIndexes,
                                        List<LocalSecondaryIndex> localSecondaryIndexes) {
+        CapacityUnits capacity = readCapacity != null && writeCapacity != null
+                ? new CapacityUnits(readCapacity, writeCapacity) : null;
+        return createLocalTable(scope, tableName, keySchema, attributeDefinitions, capacity, null,
+                globalSecondaryIndexes, localSecondaryIndexes);
+    }
+
+    @Override
+    public TableDefinition createTable(Scope scope, String tableName, List<KeySchemaElement> keySchema,
+                                       List<AttributeDefinition> attributeDefinitions, boolean onDemand,
+                                       ThroughputSpec throughput, List<GlobalSecondaryIndex> globalSecondaryIndexes,
+                                       List<LocalSecondaryIndex> localSecondaryIndexes) {
+        return createLocalTable(scope, tableName, keySchema, attributeDefinitions,
+                onDemand ? null : throughput.capacity(), throughput.warm(), globalSecondaryIndexes,
+                localSecondaryIndexes);
+    }
+
+    private TableDefinition createLocalTable(Scope scope, String tableName, List<KeySchemaElement> keySchema,
+                                             List<AttributeDefinition> attributeDefinitions, CapacityUnits capacity,
+                                             WarmUnits warm, List<GlobalSecondaryIndex> globalSecondaryIndexes,
+                                             List<LocalSecondaryIndex> localSecondaryIndexes) {
         ObjectNode body = body(tableName, "KeySchema", keySchema, "AttributeDefinitions", attributeDefinitions);
-        ObjectNode throughput = null;
-        if (readCapacity != null && writeCapacity != null) {
-            throughput = aws.createObjectNode()
-                    .put("ReadCapacityUnits", readCapacity)
-                    .put("WriteCapacityUnits", writeCapacity);
-            body.put("BillingMode", "PROVISIONED").set("ProvisionedThroughput", throughput);
+        if (capacity != null) {
+            body.put("BillingMode", "PROVISIONED").set("ProvisionedThroughput", capacity(capacity));
         } else {
             body.put("BillingMode", "PAY_PER_REQUEST");
+        }
+        if (warm != null) {
+            body.set("WarmThroughput", warm(warm));
         }
         if (globalSecondaryIndexes != null && !globalSecondaryIndexes.isEmpty()) {
             ArrayNode indexes = body.putArray("GlobalSecondaryIndexes");
             for (GlobalSecondaryIndex gsi : globalSecondaryIndexes) {
                 ObjectNode index = index(indexes, gsi.getIndexName(), gsi.getKeySchema(), gsi.getProjectionType(),
                         gsi.getNonKeyAttributes());
-                if (throughput != null) {
-                    index.set("ProvisionedThroughput", throughput.deepCopy());
+                if (capacity != null) {
+                    long read = gsi.getProvisionedThroughput().getReadCapacityUnits();
+                    long write = gsi.getProvisionedThroughput().getWriteCapacityUnits();
+                    index.set("ProvisionedThroughput",
+                            read > 0 && write > 0 ? capacity(new CapacityUnits(read, write)) : capacity(capacity));
+                }
+                if (gsi.getWarmReadUnitsPerSecond() != null || gsi.getWarmWriteUnitsPerSecond() != null) {
+                    index.set("WarmThroughput",
+                            warm(new WarmUnits(gsi.getWarmReadUnitsPerSecond(), gsi.getWarmWriteUnitsPerSecond())));
                 }
             }
         }
@@ -409,6 +438,56 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
             }
         }
         return table(call(scope, "CreateTable", body).path("TableDescription"));
+    }
+
+    @Override
+    public TableDefinition updateThroughput(Scope scope, String tableName, ThroughputChange change) {
+        ObjectNode body = body(tableName);
+        if (change.table().capacity() != null) {
+            body.set("ProvisionedThroughput", capacity(change.table().capacity()));
+        }
+        if (change.table().warm() != null) {
+            body.set("WarmThroughput", warm(change.table().warm()));
+        }
+        if (!change.indexes().isEmpty()) {
+            ArrayNode updates = body.putArray("GlobalSecondaryIndexUpdates");
+            change.indexes().forEach((indexName, spec) -> {
+                ObjectNode update = updates.addObject().putObject("Update").put("IndexName", indexName);
+                if (spec.capacity() != null) {
+                    update.set("ProvisionedThroughput", capacity(spec.capacity()));
+                }
+                if (spec.warm() != null) {
+                    update.set("WarmThroughput", warm(spec.warm()));
+                }
+            });
+        }
+        return table(call(scope, "UpdateTable", body).path("TableDescription"));
+    }
+
+    // ponytail: Local keeps no encryption setting and answers an UpdateTable that only sets one with
+    // "Nothing to update", so the setting gets CreateTable's checks and the table is left as it is.
+    @Override
+    public TableDefinition enableServerSideEncryption(Scope scope, String tableName, String sseType,
+                                                      String kmsMasterKeyId) {
+        NativeDynamoDbTableService.requireValidSseSpecification(sseType, kmsMasterKeyId);
+        return describeTable(scope, tableName);
+    }
+
+    private ObjectNode capacity(CapacityUnits capacity) {
+        return aws.createObjectNode()
+                .put("ReadCapacityUnits", capacity.readCapacityUnits())
+                .put("WriteCapacityUnits", capacity.writeCapacityUnits());
+    }
+
+    private ObjectNode warm(WarmUnits warm) {
+        ObjectNode node = aws.createObjectNode();
+        if (warm.readUnitsPerSecond() != null) {
+            node.put("ReadUnitsPerSecond", warm.readUnitsPerSecond());
+        }
+        if (warm.writeUnitsPerSecond() != null) {
+            node.put("WriteUnitsPerSecond", warm.writeUnitsPerSecond());
+        }
+        return node;
     }
 
     @Override
@@ -509,10 +588,10 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
     private TableDefinition table(JsonNode description) {
         TableDefinition table = aws.convertValue(description, TableDefinition.class);
         JsonNode spec = description.path("StreamSpecification");
-        table.setStreamEnabled(spec.path("StreamEnabled").asBoolean(false));
+        table.setStreamEnabled(JsonNodes.asBoolean(spec.path("StreamEnabled"), false));
         table.setStreamViewType(text(spec, "StreamViewType"));
         table.setStreamArn(table.isStreamEnabled() ? text(description, "LatestStreamArn") : null);
-        table.setTableId(description.path("TableId").asText());
+        table.setTableId(JsonNodes.asText(description.path("TableId")));
         return table;
     }
 
@@ -541,6 +620,36 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
             tagKeys.forEach(current::remove);
             tags.putForAccount(scope.accountId(), key, current);
         }
+    }
+
+    /**
+     * The tags Floci records for the table {@code arn} names in the account and Region it names, matched on the whole
+     * ARN, or for the table whose index it names, when DynamoDB Local describes that table, and for an index as
+     * holding it, as ListTagsOfResource asks it; none for a table DynamoDB Local no longer has.
+     */
+    @Override
+    public Map<String, String> storedTags(String arn) {
+        if (!AwsArnUtils.isArnFor(arn, "dynamodb")) {
+            return Map.of();
+        }
+        AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
+        String[] parts = parsed.resource().split("/", -1);
+        boolean index = parts.length == 4 && "index".equals(parts[2]);
+        if (!"table".equals(parts[0]) || parts.length != 2 && !index) {
+            return Map.of();
+        }
+        String tableArn = AwsArnUtils.Arn.of("dynamodb", parsed.region(), parsed.accountId(), "table/" + parts[1])
+                .toString();
+        if (!arn.equals(index ? tableArn + "/index/" + parts[3] : tableArn)) {
+            return Map.of();
+        }
+        Map<String, String> held = AccountAwareStorageBackend.readInAccount(tags, parsed.accountId(),
+                key(parsed.region(), parts[1])).orElse(Map.of());
+        if (held.isEmpty() || !findTable(new Scope(parsed.accountId(), parsed.region()), parts[1])
+                .map(table -> !index || table.holdsIndex(parts[3])).orElse(false)) {
+            return Map.of();
+        }
+        return held;
     }
 
     private String existingTableKey(Scope scope, String resourceArn) {
@@ -617,7 +726,7 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
                 }
                 JsonNode page = call(scope, "ListTables", request);
                 for (JsonNode tableName : page.path("TableNames")) {
-                    String name = tableName.asText();
+                    String name = JsonNodes.asText(tableName);
                     resources.add(new ExplorerResource(
                             AwsArnUtils.Arn.of("dynamodb", region, accountId, "table/" + name).toString(),
                             "dynamodb:table", "dynamodb", region, accountId, Instant.now(),
@@ -652,7 +761,7 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
         try {
             reply = client.send(PROBE, Api.DYNAMODB, "ListTables", objectMapper.createObjectNode().put("Limit", 1),
                     Duration.ofNanos(Math.max(1, deadline - System.nanoTime())));
-        } catch (IOException e) {
+        } catch (JacksonException | IOException e) {
             if (System.nanoTime() - deadline >= 0) {
                 throw new IllegalStateException("DynamoDB Local at " + client.endpoint() + " is not reachable after "
                         + readiness.toSeconds() + "s", e);
@@ -698,12 +807,12 @@ public class DynamoDbLocalBackend implements DynamoDbBackend {
 
     private static Map<String, String> tagsFrom(JsonNode tagList) {
         Map<String, String> result = new LinkedHashMap<>();
-        tagList.forEach(tag -> result.put(tag.path("Key").asText(), tag.path("Value").asText()));
+        tagList.forEach(tag -> result.put(JsonNodes.asText(tag.path("Key")), JsonNodes.asText(tag.path("Value"))));
         return result;
     }
 
     private static String text(JsonNode node, String field) {
         JsonNode value = node == null ? null : node.get(field);
-        return value == null || value.isNull() ? null : value.asText();
+        return value == null || value.isNull() ? null : JsonNodes.asText(value);
     }
 }

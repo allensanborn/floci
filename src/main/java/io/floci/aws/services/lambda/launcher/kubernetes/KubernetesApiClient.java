@@ -1,12 +1,16 @@
 package io.floci.aws.services.lambda.launcher.kubernetes;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.NullNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JacksonExceptions;
+import io.floci.aws.core.common.JsonNodes;
+import io.floci.aws.services.lambda.launcher.InvocationLogTail;
 import jakarta.enterprise.context.ApplicationScoped;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.node.NullNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
@@ -36,6 +40,8 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
@@ -96,7 +102,7 @@ public class KubernetesApiClient {
         }
     };
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private final Object lock = new Object();
     private volatile boolean initialized;
     private URI baseUri;
@@ -185,10 +191,10 @@ public class KubernetesApiClient {
             if (e.getStatusCode() != 409) {
                 throw e;
             }
-            String name = configMap.path("metadata").path("name").asText();
+            String name = JsonNodes.asText(configMap.path("metadata").path("name"));
             JsonNode existing = getOptional(configMapPath(namespace, name)).orElseThrow(() -> e);
             ((ObjectNode) configMap.path("metadata"))
-                    .put("resourceVersion", existing.path("metadata").path("resourceVersion").asText());
+                    .put("resourceVersion", JsonNodes.asText(existing.path("metadata").path("resourceVersion")));
             send("PUT", configMapPath(namespace, name), configMap, 200);
         }
     }
@@ -199,9 +205,35 @@ public class KubernetesApiClient {
      * underlying connection and the kubelet stops the follow.
      */
     public InputStream openPodLogStream(String namespace, String podName, String containerName) {
+        return openPodLogs(namespace, podName, containerName, "&follow=true");
+    }
+
+    public String readPodLogTail(String namespace, String podName, Instant since) {
+        return podLogSnapshot(namespace, podName, since, 4096).encoded();
+    }
+
+    public Supplier<String> capturePodLogTail(String namespace, String podName, boolean initialization) {
+        Instant since = initialization ? Instant.EPOCH
+                : podLogSnapshot(namespace, podName, Instant.EPOCH, 1).lastTimestamp().plusNanos(1);
+        return () -> readPodLogTail(namespace, podName, since);
+    }
+
+    private InvocationLogTail podLogSnapshot(String namespace, String podName, Instant since, int lines) {
+        String options = "&follow=false&timestamps=true&tailLines=" + lines + "&sinceTime="
+                + URLEncoder.encode(since.truncatedTo(ChronoUnit.SECONDS).toString(), StandardCharsets.UTF_8);
+        try (InputStream logs = openPodLogs(namespace, podName, "runtime", options)) {
+            return InvocationLogTail.readTimestamped(logs, since);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Could not read invocation logs for pod " + podName, e);
+        } catch (KubernetesApiException e) {
+            throw new IllegalStateException("Could not read invocation logs for pod " + podName, e);
+        }
+    }
+
+    private InputStream openPodLogs(String namespace, String podName, String containerName, String options) {
         ensureInitialized();
         String path = podPath(namespace, podName) + "/log?container="
-                + URLEncoder.encode(containerName, StandardCharsets.UTF_8) + "&follow=true";
+                + URLEncoder.encode(containerName, StandardCharsets.UTF_8) + options;
         try {
             HttpResponse<InputStream> response = http.send(requestBuilder(path).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
             if (response.statusCode() != 200) {
@@ -233,8 +265,8 @@ public class KubernetesApiClient {
                         new String(response.body(), StandardCharsets.UTF_8));
             }
             return response.body().length == 0 ? NullNode.getInstance() : mapper.readTree(response.body());
-        } catch (IOException e) {
-            throw new UncheckedIOException("Kubernetes API " + method + " " + path + " failed: " + e.getMessage(), e);
+        } catch (JacksonException | IOException e) {
+            throw new UncheckedIOException("Kubernetes API " + method + " " + path + " failed: " + e.getMessage(), JacksonExceptions.asIOException(e));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted calling Kubernetes API " + method + " " + path, e);
@@ -253,8 +285,8 @@ public class KubernetesApiClient {
                         new String(response.body(), StandardCharsets.UTF_8));
             }
             return Optional.of(mapper.readTree(response.body()));
-        } catch (IOException e) {
-            throw new UncheckedIOException("Kubernetes API GET " + path + " failed: " + e.getMessage(), e);
+        } catch (JacksonException | IOException e) {
+            throw new UncheckedIOException("Kubernetes API GET " + path + " failed: " + e.getMessage(), JacksonExceptions.asIOException(e));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted calling Kubernetes API GET " + path, e);
@@ -328,28 +360,28 @@ public class KubernetesApiClient {
         }
         JsonNode root;
         try (InputStream in = Files.newInputStream(path)) {
-            root = new ObjectMapper(new YAMLFactory()).readTree(in);
-        } catch (IOException e) {
+            root = JacksonConfig.yamlMapper().readTree(in);
+        } catch (JacksonException | IOException e) {
             throw new IllegalStateException("Could not read kubeconfig at " + path + ": " + e.getMessage(), e);
         }
 
-        String currentContextName = root.path("current-context").asText(null);
+        String currentContextName = JsonNodes.asText(root.path("current-context"), null);
         if (currentContextName == null || currentContextName.isBlank()) {
             throw new IllegalStateException("kubeconfig at " + path + " has no current-context set");
         }
         JsonNode context = findNamed(root.path("contexts"), currentContextName, "context")
                 .orElseThrow(() -> new IllegalStateException(
                         "kubeconfig context '" + currentContextName + "' not found in " + path));
-        String clusterName = context.path("cluster").asText(null);
+        String clusterName = JsonNodes.asText(context.path("cluster"), null);
         JsonNode cluster = findNamed(root.path("clusters"), clusterName, "cluster")
                 .orElseThrow(() -> new IllegalStateException(
                         "kubeconfig cluster '" + clusterName + "' not found in " + path));
-        String userName = context.path("user").asText(null);
+        String userName = JsonNodes.asText(context.path("user"), null);
         JsonNode user = userName == null ? JsonNodeFactory.instance.objectNode()
                 : findNamed(root.path("users"), userName, "user")
                         .orElseGet(JsonNodeFactory.instance::objectNode);
 
-        String server = cluster.path("server").asText(null);
+        String server = JsonNodes.asText(cluster.path("server"), null);
         if (server == null || server.isBlank()) {
             throw new IllegalStateException("kubeconfig cluster '" + clusterName + "' has no server URL in " + path);
         }
@@ -357,7 +389,7 @@ public class KubernetesApiClient {
 
         // Matches kubectl: when set, this wins over any certificate-authority (chain
         // validation is skipped either way, so a CA to validate against is moot).
-        boolean insecureSkipTlsVerify = cluster.path("insecure-skip-tls-verify").asBoolean(false);
+        boolean insecureSkipTlsVerify = JsonNodes.asBoolean(cluster.path("insecure-skip-tls-verify"), false);
         X509TrustManager trustManager;
         if (insecureSkipTlsVerify) {
             trustManager = INSECURE_TRUST_MANAGER;
@@ -373,7 +405,7 @@ public class KubernetesApiClient {
             keyManagers = keyManagersFromPem(certBytes, keyBytes);
         }
 
-        String token = user.path("token").asText(null);
+        String token = JsonNodes.asText(user.path("token"), null);
         Supplier<String> execTokenSupplier = user.has("exec")
                 ? EksTokenMinter.tokenSupplierIfRecognized(user.path("exec")).orElse(null)
                 : null;
@@ -420,7 +452,7 @@ public class KubernetesApiClient {
             return Optional.empty();
         }
         for (JsonNode entry : array) {
-            if (name.equals(entry.path("name").asText(null))) {
+            if (name.equals(JsonNodes.asText(entry.path("name"), null))) {
                 return Optional.of(entry.path(childKey));
             }
         }
@@ -429,11 +461,11 @@ public class KubernetesApiClient {
 
     /** Reads a `<field>` (a path, resolved relative to the kubeconfig) or `<field>-data` (base64) entry. */
     private static byte[] pemBytes(JsonNode node, String fileField, String dataField, Path kubeconfigPath) {
-        String data = node.path(dataField).asText(null);
+        String data = JsonNodes.asText(node.path(dataField), null);
         if (data != null && !data.isBlank()) {
             return Base64.getDecoder().decode(data);
         }
-        String file = node.path(fileField).asText(null);
+        String file = JsonNodes.asText(node.path(fileField), null);
         if (file == null || file.isBlank()) {
             return null;
         }

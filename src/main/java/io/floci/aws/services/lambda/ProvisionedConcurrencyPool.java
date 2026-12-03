@@ -1,6 +1,5 @@
 package io.floci.aws.services.lambda;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -22,6 +21,7 @@ import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -109,13 +109,18 @@ public class ProvisionedConcurrencyPool implements Resettable {
         }
     }
 
+    /**
+     * Provisioned environments are not bounded by {@code warm-pool-max-total}, which bounds idle warm
+     * containers: as on AWS, their ceilings are the function's reserved concurrency and the region's
+     * concurrency, plus {@code warm-pool-max-per-function} locally.
+     */
     @Inject
     public ProvisionedConcurrencyPool(LambdaRuntimeLauncher launcher, LambdaFunctionStore functions,
                                      LambdaAliasStore aliases, StorageFactory storageFactory,
                                      EmulatorConfig config, Clock clock) {
         this(launcher, functions, aliases, storageFactory.create("lambda",
                         "lambda-provisioned-concurrency.json", new TypeReference<>() {}),
-                clock, WarmPool.resolveMaxPerFunction(config), WarmPool.resolveMaxTotal(config),
+                clock, WarmPool.resolveMaxPerFunction(config), 0,
                 config.services().lambda().ephemeral(), WarmPool.resolveDrainTimeout(config));
     }
 

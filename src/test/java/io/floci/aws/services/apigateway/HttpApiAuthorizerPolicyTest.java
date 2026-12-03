@@ -1,7 +1,6 @@
 package io.floci.aws.services.apigateway;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.apigatewayv2.ApiGatewayV2Service;
 import io.floci.aws.services.apigatewayv2.AuthorizerPolicyFixtures;
@@ -29,9 +28,12 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -50,7 +52,7 @@ class HttpApiAuthorizerPolicyTest {
 
     @BeforeEach
     void setUp() {
-        mapper = new ObjectMapper();
+        mapper = JacksonConfig.jsonMapper();
         gateway = mock(ApiGatewayV2Service.class);
         lambda = mock(LambdaService.class);
         headers = mock(HttpHeaders.class);
@@ -93,7 +95,7 @@ class HttpApiAuthorizerPolicyTest {
         when(lambda.invokeTarget(eq("us-east-1"), eq("arn:aws:lambda:us-east-1:000000000000:function:" + "authorizer"), any(byte[].class), eq(InvocationType.RequestResponse)))
                 .thenAnswer(invocation -> {
                     JsonNode event = mapper.readTree((byte[]) invocation.getArgument(2));
-                    String arn = event.path("1.0".equals(version) ? "methodArn" : "routeArn").asText();
+                    String arn = event.path("1.0".equals(version) ? "methodArn" : "routeArn").asString();
                     assertEquals("arn:aws:execute-api:us-east-1:000000000000:api/test/GET/items", arn);
                     String rendered = AuthorizerPolicyFixtures.renderStatements(statements, arn);
                     return result("{\"principalId\":\"user\",\"policyDocument\":{\"Version\":\"2012-10-17\","
@@ -116,6 +118,38 @@ class HttpApiAuthorizerPolicyTest {
                 + "{\"Effect\":\"Deny\",\"Action\":\"*\",\"Resource\":\"*\","
                 + "\"Condition\":{\"IpAddress\":{\"aws:SourceIp\":\"" + sourceIp + "\"}}}]";
         assertPolicy("2.0", statements, 403);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "1.0, 203.0.113.42, /requestContext/identity/sourceIp",
+            "1.0, 2001:db8::42, /requestContext/identity/sourceIp",
+            "2.0, 203.0.113.42, /requestContext/http/sourceIp",
+            "2.0, 2001:db8::42, /requestContext/http/sourceIp"
+    })
+    void authorizerAndProxyEventsCarryTransportAddress(String version, String sourceIp, String authorizerField) {
+        when(remoteAddress.hostAddress()).thenReturn(sourceIp);
+        when(headers.getHeaderString("X-Forwarded-For")).thenReturn("198.51.100.42");
+        AtomicReference<JsonNode> authorizerEvent = new AtomicReference<>();
+        AtomicReference<JsonNode> backendEvent = new AtomicReference<>();
+        when(lambda.invokeTarget(eq("us-east-1"), eq("arn:aws:lambda:us-east-1:000000000000:function:" + "authorizer"), any(byte[].class), eq(InvocationType.RequestResponse)))
+                .thenAnswer(invocation -> {
+                    authorizerEvent.set(mapper.readTree((byte[]) invocation.getArgument(2)));
+                    return result("{\"principalId\":\"user\",\"policyDocument\":{\"Version\":\"2012-10-17\","
+                            + "\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}]}}");
+                });
+        when(lambda.invokeTarget(eq("us-east-1"), eq("arn:aws:lambda:us-east-1:000000000000:function:" + "backend"), any(byte[].class), eq(InvocationType.RequestResponse)))
+                .thenAnswer(invocation -> {
+                    backendEvent.set(mapper.readTree((byte[]) invocation.getArgument(2)));
+                    return result("{\"statusCode\":200,\"body\":\"allowed\"}");
+                });
+
+        try (Response response = controller(version, false).handleGet(headers, uri, "api", "test", "items")) {
+            assertEquals(200, response.getStatus(), "payload version " + version);
+        }
+
+        assertEquals(sourceIp, authorizerEvent.get().at(authorizerField).asString());
+        assertEquals(sourceIp, backendEvent.get().at("/requestContext/http/sourceIp").asString());
     }
 
     @ParameterizedTest

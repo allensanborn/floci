@@ -21,7 +21,7 @@ class AlarmEvaluatorForcedStateTest {
     private final CloudWatchMetricsService service = new CloudWatchMetricsService(
             new InMemoryStorage<>(), new InMemoryStorage<>(), new RegionResolver(REGION, "000000000000"));
     @SuppressWarnings("unchecked")
-    private final AlarmEvaluator evaluator = new AlarmEvaluator(service, mock(Instance.class));
+    private final AlarmEvaluator evaluator = new AlarmEvaluator(service, mock(Instance.class), null);
 
     private void putAlarm(int period) {
         MetricAlarm alarm = new MetricAlarm();

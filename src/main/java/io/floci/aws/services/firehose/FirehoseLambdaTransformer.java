@@ -1,9 +1,7 @@
 package io.floci.aws.services.firehose;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.firehose.model.DeliveryStreamDescription;
 import io.floci.aws.services.firehose.model.DeliveryStreamDescription.ProcessingConfiguration;
@@ -17,6 +15,8 @@ import io.floci.aws.services.s3.S3Service;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
@@ -296,8 +296,7 @@ public class FirehoseLambdaTransformer {
         Map<String, Object> event = new LinkedHashMap<>();
         event.put("invocationId", UUID.randomUUID().toString());
         event.put("deliveryStreamArn", stream.getDeliveryStreamARN());
-        event.put("region", AwsArnUtils.regionOrDefault(stream.getDeliveryStreamARN(),
-                regionResolver.getDefaultRegion()));
+        event.put("region", regionResolver.regionOf(stream.getDeliveryStreamARN()));
         List<Map<String, Object>> eventRecords = new ArrayList<>(records.size());
         for (int i = 0; i < records.size(); i++) {
             Map<String, Object> eventRecord = new LinkedHashMap<>();
@@ -358,7 +357,7 @@ public class FirehoseLambdaTransformer {
 
     private static String text(JsonNode node, String field) {
         JsonNode value = node.get(field);
-        return value == null || !value.isTextual() ? null : value.asText();
+        return value == null || !value.isString() ? null : JsonNodes.asText(value);
     }
 
     // ── error output ─────────────────────────────────────────────────────────

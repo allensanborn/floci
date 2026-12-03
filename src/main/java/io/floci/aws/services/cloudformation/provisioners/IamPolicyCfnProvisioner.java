@@ -1,6 +1,5 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
@@ -10,6 +9,7 @@ import io.floci.aws.services.iam.IamService.InlinePolicyChange;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -378,6 +378,6 @@ public class IamPolicyCfnProvisioner implements CfnResourceProvisioner {
     }
 
     private void deleteLegacyManagedPolicy(StackResource resource) {
-        IamManagedPolicyDeletes.detachRolesAndDeletePolicy(iamService, resource);
+        IamManagedPolicyDeletes.detachAndDeletePolicy(iamService, resource);
     }
 }

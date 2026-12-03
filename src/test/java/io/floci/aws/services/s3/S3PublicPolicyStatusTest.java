@@ -1,7 +1,8 @@
 package io.floci.aws.services.s3;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
 
@@ -15,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class S3PublicPolicyStatusTest {
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = JacksonConfig.jsonMapper();
 
     @Test
     void wildcardPrincipalAllowIsPublic() {
@@ -77,6 +78,35 @@ class S3PublicPolicyStatusTest {
                 {"Statement":[{"Principal":"*","Resource":"*","Action":"s3:GetObject","Effect":"Allow",
                 "Condition":{"ArnEquals":{"aws:PrincipalArn":"arn:aws:iam::111122223333:role/app"}}}]}
                 """));
+    }
+
+    @Test
+    void principalArnResourceWildcardWithFixedAccountIsNotPublic() {
+        for (String condition : List.of(
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::111122223333:role/app-*\"}",
+                "\"StringLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::111122223333:role/app-*\"}")) {
+            assertFalse(isPublic("""
+                    {"Statement":[{"Principal":{"AWS":"*"},"Resource":"arn:aws:s3:::b/*",
+                    "Action":"s3:GetObject","Effect":"Allow","Condition":{%s}}]}
+                    """.formatted(condition)), condition);
+        }
+    }
+
+    @Test
+    void principalOrSourceArnWithWildcardAccountOrUnfixedSourceArnIsPublic() {
+        for (String condition : List.of(
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::*:role/app-*\"}",
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::11112222333?:role/app\"}",
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam:::role/app-*\"}",
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"*\"}",
+                "\"ArnLike\":{\"aws:PrincipalArn\":\"arn:aws:iam::111122223333:role/${aws:username}\"}",
+                "\"ArnLike\":{\"aws:SourceArn\":\"arn:aws:s3:::*\"}",
+                "\"ArnLike\":{\"aws:SourceArn\":\"arn:aws:lambda:us-east-1:111122223333:function:app-*\"}")) {
+            assertTrue(isPublic("""
+                    {"Statement":[{"Principal":{"AWS":"*"},"Resource":"arn:aws:s3:::b/*",
+                    "Action":"s3:GetObject","Effect":"Allow","Condition":{%s}}]}
+                    """.formatted(condition)), condition);
+        }
     }
 
     @Test

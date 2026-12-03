@@ -1,16 +1,9 @@
 package io.floci.aws.core.common;
 
-import com.fasterxml.jackson.core.JacksonException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.DecimalNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.dataformat.cbor.CBORFactory;
-import com.fasterxml.jackson.dataformat.cbor.CBORGenerator;
 import com.google.gson.JsonParseException;
 import io.floci.aws.services.cloudwatch.metrics.CloudWatchMetricsJsonHandler;
 import io.floci.aws.services.dynamodb.DynamoDbJsonHandler;
+import io.floci.aws.services.dynamodb.DynamoDbRequestShapes;
 import io.floci.aws.services.dynamodb.DynamoDbStreamsJsonHandler;
 import io.floci.aws.services.eventbridgev2.EventBridgeV2Handler;
 import io.floci.aws.services.kinesis.KinesisJsonHandler;
@@ -21,11 +14,25 @@ import io.floci.aws.services.stepfunctions.StepFunctionsJsonHandler;
 import io.floci.aws.services.translate.TranslateJsonHandler;
 import io.smallrye.common.annotation.RunOnVirtualThread;
 import jakarta.inject.Inject;
-import jakarta.ws.rs.*;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.HeaderParam;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriInfo;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.DecimalNode;
+import tools.jackson.databind.node.ObjectNode;
+import tools.jackson.dataformat.cbor.CBORGenerator;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -43,8 +50,8 @@ import java.util.zip.GZIPInputStream;
  * Generic dispatcher for all AWS services that use the application/cbor protocol,
  * via either smithy-rpc-v2-cbor path routing or the legacy X-Amz-Target header.
  * <p>
- * Currently supported services: DynamoDB (incl. Streams), SQS, SNS, Kinesis,
- * Step Functions, CloudWatch Metrics, and EventBridge V2.
+ * RPC v2 requests reuse the target-routed JSON service dispatchers. Existing CBOR-only services
+ * and legacy X-Amz-Target routes retain their format-specific handlers.
  * <p>
  * Requests run on virtual threads, as in {@link AwsJsonController}, so a ReceiveMessage or
  * GetActivityTask long poll does not hold one of the shared request workers while it waits.
@@ -53,8 +60,10 @@ import java.util.zip.GZIPInputStream;
 public class AwsJsonCborController {
 
     private static final Logger LOG = Logger.getLogger(AwsJsonCborController.class);
-    private static final ObjectMapper CBOR_MAPPER = new ObjectMapper(new CBORFactory());
+    private static final ObjectMapper CBOR_MAPPER = JacksonConfig.cborMapper();
+    private static final RpcV2CborCodec RPC_CODEC = RpcV2CborCodec.load();
     private static final String GENERIC_CBOR_MEDIA_TYPE = "application/cbor";
+    private static final String EVENT_STREAM_MEDIA_TYPE = "application/vnd.amazon.eventstream";
     private static final String AWS_CBOR_1_1_MEDIA_TYPE = "application/x-amz-cbor-1.1";
 
     /** The RPC v2 path parameters {@link IamEnforcementFilter} authorizes, as this endpoint dispatches them. */
@@ -64,6 +73,8 @@ public class AwsJsonCborController {
     private final ObjectMapper objectMapper;
     private final ResolvedServiceCatalog catalog;
     private final RegionResolver regionResolver;
+    private final AwsJsonController jsonController;
+    private final AwsJson11Controller json11Controller;
     private final DynamoDbJsonHandler dynamoDbJsonHandler;
     private final DynamoDbStreamsJsonHandler dynamoDbStreamsJsonHandler;
     private final SqsJsonHandler sqsJsonHandler;
@@ -86,10 +97,13 @@ public class AwsJsonCborController {
                                  CloudWatchMetricsJsonHandler cloudWatchMetricsJsonHandler,
                                  MarketplaceEntitlementController marketplaceEntitlementController,
                                  EventBridgeV2Handler eventBridgeV2Handler,
-                                 TranslateJsonHandler translateJsonHandler) {
+                                 TranslateJsonHandler translateJsonHandler,
+                                 AwsJsonController jsonController, AwsJson11Controller json11Controller) {
         this.objectMapper = objectMapper;
         this.catalog = catalog;
         this.regionResolver = regionResolver;
+        this.jsonController = jsonController;
+        this.json11Controller = json11Controller;
         this.dynamoDbJsonHandler = dynamoDbJsonHandler;
         this.dynamoDbStreamsJsonHandler = dynamoDbStreamsJsonHandler;
         this.sqsJsonHandler = sqsJsonHandler;
@@ -144,8 +158,7 @@ public class AwsJsonCborController {
     private static byte[] writeCbor(JsonNode node, boolean legacyDialect, Set<String> timestampMembers)
             throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        CBORFactory factory = (CBORFactory) CBOR_MAPPER.getFactory();
-        try (CBORGenerator gen = factory.createGenerator(out)) {
+        try (CBORGenerator gen = (CBORGenerator) CBOR_MAPPER.createGenerator(out)) {
             writeNodeToCbor(gen, node, false, legacyDialect, timestampMembers);
         }
         return out.toByteArray();
@@ -165,10 +178,10 @@ public class AwsJsonCborController {
             boolean legacyDialect, Set<String> timestampMembers) throws Exception {
         if (node.isObject()) {
             gen.writeStartObject();
-            Iterator<Map.Entry<String, JsonNode>> fields = node.fields();
+            Iterator<Map.Entry<String, JsonNode>> fields = node.properties().iterator();
             while (fields.hasNext()) {
                 Map.Entry<String, JsonNode> entry = fields.next();
-                gen.writeFieldName(entry.getKey());
+                gen.writeName(entry.getKey());
                 boolean timestamp = isTimestampField(entry.getKey()) || timestampMembers.contains(entry.getKey());
                 writeNodeToCbor(gen, entry.getValue(), timestamp, legacyDialect, timestampMembers);
             }
@@ -187,18 +200,18 @@ public class AwsJsonCborController {
             // A blob member (e.g. Translate's TranslatedDocument.Content) is a CBOR byte
             // string on the wire, never base64 text.
             gen.writeBinary(node.binaryValue());
-        } else if (node.isTextual()) {
-            gen.writeString(node.textValue());
+        } else if (node.isString()) {
+            gen.writeString(node.stringValue(null));
         } else if (node.isDouble() || node.isFloat()) {
             gen.writeNumber(node.doubleValue());
         } else if (node.isLong() || node.isInt()) {
-            gen.writeNumber(node.longValue());
+            gen.writeNumber(JsonNodes.longValue(node));
         } else if (node.isBoolean()) {
             gen.writeBoolean(node.booleanValue());
         } else if (node.isNull()) {
             gen.writeNull();
         } else {
-            gen.writeString(node.asText());
+            gen.writeString(JsonNodes.asText(node));
         }
     }
 
@@ -240,13 +253,13 @@ public class AwsJsonCborController {
         gen.writeTag(1);
         if (!legacyDialect) {
             if (node.isIntegralNumber()) {
-                gen.writeNumber(node.longValue());
+                gen.writeNumber(JsonNodes.longValue(node));
             } else {
-                gen.writeNumber(node.doubleValue());
+                gen.writeNumber(JsonNodes.doubleValue(node));
             }
             return;
         }
-        BigDecimal epochSeconds = node.decimalValue();
+        BigDecimal epochSeconds = JsonNodes.decimalValue(node);
         long epochMillis = epochSeconds.movePointRight(3).setScale(0, RoundingMode.HALF_UP).longValueExact();
         gen.writeNumber(epochMillis);
     }
@@ -281,7 +294,7 @@ public class AwsJsonCborController {
     private static void normalizeLegacyCborTimestampsFromMillis(JsonNode node, boolean isTimestamp) {
         if (node.isObject()) {
             ObjectNode object = (ObjectNode) node;
-            Iterator<Map.Entry<String, JsonNode>> fields = object.fields();
+            Iterator<Map.Entry<String, JsonNode>> fields = object.properties().iterator();
             while (fields.hasNext()) {
                 Map.Entry<String, JsonNode> entry = fields.next();
                 boolean fieldIsTimestamp = isTimestampField(entry.getKey());
@@ -307,7 +320,7 @@ public class AwsJsonCborController {
 
     /** Exact millis-to-seconds conversion (see {@link #normalizeLegacyCborTimestampsFromMillis}). */
     private static JsonNode millisToSeconds(JsonNode millisNode) {
-        BigDecimal epochMillis = millisNode.decimalValue();
+        BigDecimal epochMillis = JsonNodes.decimalValue(millisNode);
         return DecimalNode.valueOf(epochMillis.movePointLeft(3));
     }
 
@@ -321,35 +334,50 @@ public class AwsJsonCborController {
     @POST
     @Path("service/{serviceId}/operation/{operation}")
     @Consumes({GENERIC_CBOR_MEDIA_TYPE, AWS_CBOR_1_1_MEDIA_TYPE})
-    @Produces({GENERIC_CBOR_MEDIA_TYPE, AWS_CBOR_1_1_MEDIA_TYPE})
+    @Produces({GENERIC_CBOR_MEDIA_TYPE, AWS_CBOR_1_1_MEDIA_TYPE, EVENT_STREAM_MEDIA_TYPE})
     @RunOnVirtualThread
     public Response handleSmithyRpcV2Cbor(
             @PathParam(RPC_V2_SERVICE_PARAMETER) String serviceId,
             @PathParam(RPC_V2_OPERATION_PARAMETER) String operation,
             @Context HttpHeaders httpHeaders,
+            @Context UriInfo uriInfo,
             byte[] body) {
 
         LOG.debugv("Smithy RPC v2 CBOR: service={0}, operation={1}", serviceId, operation);
 
         try {
             JsonNode request = bodyToJson(httpHeaders, body);
+            boolean modeled = RPC_CODEC.supports(serviceId);
+            if (modeled) {
+                request = RPC_CODEC.decodeRequest(serviceId, operation, request);
+            }
             String region = regionResolver.resolveRegion(httpHeaders);
 
-            Response delegated = dispatchCbor(serviceId, operation, request, region);
+            Response delegated = dispatchCbor(serviceId, operation, request, region, httpHeaders, uriInfo);
             if (delegated == null) {
-                return Response.status(404).build();
+                return cborUnknownOperationError("Unknown service or operation: " + serviceId + "." + operation,
+                        httpHeaders);
             }
 
-            JsonNode responseNode = delegated.getEntity() instanceof JsonNode
-                    ? (JsonNode) delegated.getEntity()
-                    : objectMapper.valueToTree(delegated.getEntity());
-            byte[] cborBytes = nodeToSmithyCbor(responseNode, timestampMembers(serviceId));
-            String responseContentType = responseContentType(httpHeaders);
-            return Response.status(delegated.getStatus())
-                    .header("smithy-protocol", "rpc-v2-cbor")
-                    .type(responseContentType)
-                    .entity(cborBytes)
-                    .build();
+            boolean successful = delegated.getStatus() >= 200 && delegated.getStatus() < 300;
+            Response.ResponseBuilder response = Response.fromResponse(delegated)
+                    .status(successful ? 200 : delegated.getStatus())
+                    .header(HttpHeaders.CONTENT_LENGTH, null)
+                    .header("X-Amz-Crc32", null)
+                    .header("smithy-protocol", "rpc-v2-cbor");
+            if (delegated.getMediaType() != null
+                    && MediaType.valueOf(EVENT_STREAM_MEDIA_TYPE).isCompatible(delegated.getMediaType())
+                    && delegated.getEntity() instanceof byte[] frames) {
+                return response.type(EVENT_STREAM_MEDIA_TYPE)
+                        .entity(RPC_CODEC.encodeEventStream(serviceId, operation, frames)).build();
+            }
+            if (modeled && successful && !RPC_CODEC.hasOutput(serviceId, operation)) {
+                return response.entity(null).type((String) null).build();
+            }
+            JsonNode responseNode = responseNode(delegated.getEntity());
+            byte[] cborBytes = modeled ? RPC_CODEC.encodeResponse(serviceId, operation, responseNode)
+                    : nodeToSmithyCbor(responseNode, timestampMembers(serviceId));
+            return response.type(responseContentType(httpHeaders)).entity(cborBytes).build();
         } catch (AwsException e) {
             return cborErrorResponse(e, "smithy-protocol", responseContentType(httpHeaders));
         } catch (JacksonException e) {
@@ -446,6 +474,7 @@ public class AwsJsonCborController {
                     if (targetMatch.prefix().startsWith("DynamoDBStreams_")) {
                         yield dynamoDbStreamsJsonHandler.handle(action, request, region);
                     }
+                    DynamoDbRequestShapes.check(action, request);
                     yield dynamoDbJsonHandler.handle(action, request, region);
                 }
                 case "sqs" -> sqsJsonHandler.handle(action, request, region);
@@ -508,7 +537,8 @@ public class AwsJsonCborController {
     /**
      * Dispatches a CBOR request to the appropriate service handler by SDK service ID.
      */
-    private Response dispatchCbor(String serviceId, String operation, JsonNode request, String region) throws Exception {
+    private Response dispatchCbor(String serviceId, String operation, JsonNode request, String region,
+            HttpHeaders headers, UriInfo uriInfo) throws Exception {
         ServiceDescriptor descriptor = catalog.byCborSdkServiceId(serviceId).orElse(null);
         if (descriptor == null) {
             return null;
@@ -518,6 +548,7 @@ public class AwsJsonCborController {
                 if ("DynamoDB Streams".equals(serviceId) || serviceId.startsWith("DynamoDBStreams")) {
                     yield dynamoDbStreamsJsonHandler.handle(operation, request, region);
                 }
+                DynamoDbRequestShapes.check(operation, request);
                 yield dynamoDbJsonHandler.handle(operation, request, region);
             }
             case "sqs" -> sqsJsonHandler.handle(operation, request, region);
@@ -525,11 +556,40 @@ public class AwsJsonCborController {
             case "kinesis" -> kinesisJsonHandler.handle(operation, request, region);
             case "states" -> sfnJsonHandler.handle(operation, request, region);
             case "monitoring" -> cloudWatchMetricsJsonHandler.handle(operation, request, region);
-            case "marketplace" -> marketplaceEntitlementController.handle(operation, request, region);
+            case "marketplace" -> descriptor.cborSdkServiceIds().contains(serviceId)
+                    ? marketplaceEntitlementController.handle(operation, request, region)
+                    : dispatchJson(serviceId, operation, request, region, headers, uriInfo);
             case "eventsv2" -> eventBridgeV2Handler.handle(operation, request, region);
             case "translate" -> translateJsonHandler.handleCbor(operation, request, region);
-            default -> null;
+            default -> dispatchJson(serviceId, operation, request, region, headers, uriInfo);
         };
+    }
+
+    private Response dispatchJson(String serviceId, String operation, JsonNode request, String region,
+            HttpHeaders headers, UriInfo uriInfo) throws Exception {
+        ServiceCatalog.TargetMatch target = catalog.matchTarget(serviceId + "." + operation).orElse(null);
+        if (target == null || target.jsonOnly() || !target.descriptor().supportsProtocol(ServiceProtocol.JSON)) {
+            return null;
+        }
+        if (request == null || !request.isObject()) {
+            throw new AwsException("SerializationException", "Request body must be a structure", 400);
+        }
+        String authorization = AwsJson11Controller.requestAuthorization(headers, uriInfo);
+        Response response = json11Controller.dispatch(target, request, region, authorization, uriInfo.getBaseUri());
+        return response != null ? response : jsonController.dispatch(target, request, region, null);
+    }
+
+    private JsonNode responseNode(Object entity) throws IOException {
+        if (entity instanceof JsonNode node) {
+            return node;
+        }
+        if (entity instanceof String json) {
+            return objectMapper.readTree(json);
+        }
+        if (entity instanceof byte[] json) {
+            return objectMapper.readTree(json);
+        }
+        return objectMapper.valueToTree(entity);
     }
 
     /** The timestamp members a service's responses carry under names {@link #isTimestampField} does not match. */

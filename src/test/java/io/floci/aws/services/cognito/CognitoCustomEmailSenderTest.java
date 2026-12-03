@@ -1,9 +1,8 @@
 package io.floci.aws.services.cognito;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.TlsCertificateManager;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.InMemoryStorage;
@@ -21,12 +20,17 @@ import io.floci.aws.services.lambda.LambdaService;
 import io.floci.aws.services.lambda.model.InvocationType;
 import io.floci.aws.services.ses.SesService;
 import io.floci.aws.services.sns.SnsService;
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -73,6 +77,7 @@ import static org.mockito.Mockito.when;
  * The CustomEmailSender trigger: Cognito hands its email codes, encrypted under the pool's KMS key
  * as AWS Encryption SDK messages, to a Lambda function instead of sending the email itself.
  */
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class CognitoCustomEmailSenderTest {
     private static final String REGION = "us-east-1";
     private static final String ACCOUNT_ID = "000000000000";
@@ -80,7 +85,7 @@ class CognitoCustomEmailSenderTest {
     private static final String CUSTOM_MESSAGE = "arn:aws:lambda:us-east-1:000000000000:function:custom-message";
     private static final List<String> AUTH_FLOWS = List.of("ALLOW_USER_PASSWORD_AUTH", "ALLOW_USER_AUTH",
             "ALLOW_REFRESH_TOKEN_AUTH");
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private KmsService kms;
     private String keyArn;
@@ -106,7 +111,7 @@ class CognitoCustomEmailSenderTest {
                 new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(),
                 "http://localhost:4566", "cloudfront.net", regionResolver, lambda, mock(AcmService.class),
                 codes,
-                new CognitoMessageDispatcher(ses, sns, REGION), mock(TlsCertificateManager.class),
+                new CognitoMessageDispatcher(ses, sns, regionResolver), mock(TlsCertificateManager.class),
                 Clock.systemUTC(), true, new CustomSenderCodeEncryptor(kms));
     }
 

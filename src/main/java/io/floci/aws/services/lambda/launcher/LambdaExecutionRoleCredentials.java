@@ -58,6 +58,16 @@ public class LambdaExecutionRoleCredentials {
 
     /** A session for {@code roleArn} assumed on behalf of {@code functionName} in {@code functionAccountId}. */
     public Optional<SessionCreds> forRole(String roleArn, String functionAccountId, String functionName) {
+        return forRole(roleArn, functionAccountId, functionName, null);
+    }
+
+    /**
+     * A session for {@code roleArn} assumed on behalf of {@code functionName} in {@code functionAccountId}, its
+     * permissions scoped by the inline {@code sessionPolicy} as an assumed role's are by the one it is assumed with;
+     * none where it is null.
+     */
+    public Optional<SessionCreds> forRole(String roleArn, String functionAccountId, String functionName,
+                                          String sessionPolicy) {
         if (roleArn == null || roleArn.isBlank()
                 || functionAccountId == null || functionAccountId.isBlank()) {
             return Optional.empty();
@@ -83,15 +93,32 @@ public class LambdaExecutionRoleCredentials {
             return Optional.empty();
         }
 
-        SessionCreds credentials = new SessionCreds(
-                "ASIA" + random(UPPER_ALPHANUMERIC, 16),
-                random(SECRET_CHARACTERS, 40),
-                random(SECRET_CHARACTERS, 200));
+        SessionCreds credentials = mint();
         String assumedRoleId = role.get().getRoleId() != null ? role.get().getRoleId() + ":" + functionName : null;
         iamService.registerLambdaExecutionRoleSession(
                 functionAccountId, credentials.accessKeyId(), credentials.secretAccessKey(),
-                credentials.sessionToken(), roleArn, functionName, assumedRoleId);
+                credentials.sessionToken(), roleArn, functionName, assumedRoleId, sessionPolicy);
         return Optional.of(credentials);
+    }
+
+    /**
+     * A session of {@code accountId}'s root that assumes no role, as GetSessionToken mints for the root, for a
+     * workload that runs with IAM enforcement off and a role IAM does not hold. It acts as the account's fallback
+     * credentials do, and its own access key tells its calls apart from every other caller of the account.
+     * Revoked with {@link #unregister}, or by the startup sweep when the process stopped before revoking it.
+     */
+    public SessionCreds forAccount(String accountId) {
+        SessionCreds credentials = mint();
+        iamService.registerWorkloadAccountSession(accountId, credentials.accessKeyId(),
+                credentials.secretAccessKey(), credentials.sessionToken());
+        return credentials;
+    }
+
+    private static SessionCreds mint() {
+        return new SessionCreds(
+                "ASIA" + random(UPPER_ALPHANUMERIC, 16),
+                random(SECRET_CHARACTERS, 40),
+                random(SECRET_CHARACTERS, 200));
     }
 
     public void unregister(String accountId, String accessKeyId) {

@@ -1,9 +1,8 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.appsync.AppSyncService;
 import io.floci.aws.services.appsync.AppSyncServiceFixture;
 import io.floci.aws.services.appsync.model.ApiKey;
@@ -19,9 +18,14 @@ import io.floci.aws.services.appsync.model.SchemaCreationStatusType;
 import io.floci.aws.services.cloudformation.CfnDropPolicyTable;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -49,13 +53,14 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /** The AppSync CFN provisioner in isolation, with only AppSyncService mocked. */
+@ResourceLock(ParallelLocks.PORTS)
 class AppSyncCfnProvisionerTest {
 
     private static final String API_ID = "abcd1234";
 
     private final AppSyncService appSync = mock(AppSyncService.class);
     private final AppSyncCfnProvisioner provisioner = new AppSyncCfnProvisioner(appSync);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     private ProvisionContext ctx() {
         // Identity resolution: these templates carry no intrinsics, and resolveNode's contract for
@@ -63,7 +68,7 @@ class AppSyncCfnProvisionerTest {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null || node.isNull() ? null : node.asText();
+            return node == null || node.isNull() ? null : JsonNodes.asText(node);
         });
         when(engine.resolveNode(any())).thenAnswer(inv -> inv.getArgument(0));
         return new ProvisionContext(engine, "eu-west-1", "000000000000", "my-stack");
@@ -1240,7 +1245,8 @@ class AppSyncCfnProvisionerTest {
     void aRollbackThatTheServiceRefusesLeavesTheApiKeyAsTheUpdateLeftItAndKeepsTheSnapshot() throws Exception {
         Instant start = Instant.parse("2026-01-01T00:00:00Z");
         AppSyncServiceFixture.MutableClock clock = new AppSyncServiceFixture.MutableClock(start);
-        AppSyncService real = AppSyncServiceFixture.create(clock);
+        // CloudFormation provisions in its stack's Region, eu-west-1 here, and the service answers for it.
+        AppSyncService real = AppSyncServiceFixture.create(clock, "eu-west-1");
         AppSyncCfnProvisioner onRealService = new AppSyncCfnProvisioner(real);
         GraphqlApi created = real.createGraphqlApi(Map.of("name", "keys", "authenticationType", "API_KEY"), "eu-west-1");
         long soonExpiry = start.getEpochSecond() + Duration.ofHours(25).getSeconds();
@@ -1267,7 +1273,8 @@ class AppSyncCfnProvisionerTest {
 
     @Test
     void aSnapshotThatIsNotJsonFailsTheRollbackNamingTheResourceAndChangesNothing() {
-        AppSyncService real = AppSyncServiceFixture.create(Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC));
+        AppSyncService real = AppSyncServiceFixture.create(
+                Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC), "eu-west-1");
         AppSyncCfnProvisioner onRealService = new AppSyncCfnProvisioner(real);
         GraphqlApi created = real.createGraphqlApi(Map.of("name", "corrupt", "authenticationType", "API_KEY"), "eu-west-1");
         real.createDataSource(created.getApiId(), Map.of("name", "ds", "type", "NONE", "description", "kept"), "eu-west-1");

@@ -1,15 +1,14 @@
 package io.floci.aws.services.organizations;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.ClosedAccountLookup;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.ServicePrincipals;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.iam.PrincipalOrganization;
 import io.floci.aws.services.iam.RootAccessOrganization;
 import io.floci.aws.services.iam.ScpProvider;
 import io.floci.aws.services.organizations.model.CreateAccountStatus;
@@ -26,6 +25,10 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.security.SecureRandom;
 import java.time.Instant;
@@ -60,7 +63,8 @@ import java.util.regex.Pattern;
  * @see <a href="https://docs.aws.amazon.com/organizations/latest/APIReference/Welcome.html">AWS Organizations API Reference</a>
  */
 @ApplicationScoped
-public class OrganizationsService implements ScpProvider, RootAccessOrganization {
+public class OrganizationsService implements ScpProvider, RootAccessOrganization,
+        PrincipalOrganization, ClosedAccountLookup {
 
     private static final Logger LOG = Logger.getLogger(OrganizationsService.class);
 
@@ -127,7 +131,8 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
     private static final String FEATURE_SET_CONSOLIDATED_BILLING = "CONSOLIDATED_BILLING";
 
     private static final String STATUS_ACTIVE = "ACTIVE";
-    private static final String STATUS_PENDING_CLOSURE = "PENDING_CLOSURE";
+    private static final String STATUS_SUSPENDED = "SUSPENDED";
+    private static final String STATE_CLOSED = "CLOSED";
 
     /** CreateAccount's RoleName default, the role AWS preconfigures in every account it creates. */
     private static final String DEFAULT_ACCOUNT_ACCESS_ROLE_NAME = "OrganizationAccountAccessRole";
@@ -694,7 +699,21 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
         return requireAccount(requireOrganizationForCaller(callerAccountId), accountId);
     }
 
-    public Optional<OrganizationAccount> findAccountForPortal(String accountId) {
+    /**
+     * Renames an account in the organization that holds it, as Account Management's {@code PutAccountName} does,
+     * so {@code DescribeAccount} and {@code ListAccounts} answer the new name. Does nothing for an account in no
+     * organization.
+     */
+    public void renameAccount(String accountId, String name) {
+        findOrganizationForAccount(accountId).ifPresent(organization -> accountIn(organization, accountId)
+                .ifPresent(account -> {
+                    account.setName(name);
+                    accounts.putForAccount(organization.getMasterAccountId(), accountId, account);
+                }));
+    }
+
+    /** The record of an account in the organization that holds it, empty for an account in no organization. */
+    public Optional<OrganizationAccount> findAccount(String accountId) {
         if (accountId == null || !ACCOUNT_ID_PATTERN.matcher(accountId).matches()) {
             return Optional.empty();
         }
@@ -748,9 +767,7 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
             throw new AwsException("MasterCannotLeaveOrganizationException",
                     "The management account can't be removed from the organization.", 400);
         }
-        detachAllPoliciesFrom(organization, account.getId());
-        accounts.deleteForAccount(organization.getMasterAccountId(), account.getId());
-        placementChanged(organization, account.getId());
+        removeMember(organization, account);
     }
 
     public void leaveOrganization(String callerAccountId) {
@@ -759,7 +776,16 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
             throw new AwsException("MasterCannotLeaveOrganizationException",
                     "The management account can't leave the organization.", 400);
         }
-        OrganizationAccount account = requireAccount(organization, callerAccountId);
+        removeMember(organization, requireAccount(organization, callerAccountId));
+    }
+
+    /** As on AWS, a closed account stays in its organization until its post-closure period ends. */
+    private void removeMember(Organization organization, OrganizationAccount account) {
+        if (isClosed(account)) {
+            throw new AwsException("ConstraintViolationException",
+                    "You can't remove a closed account from the organization until its post-closure period ends.",
+                    400);
+        }
         detachAllPoliciesFrom(organization, account.getId());
         accounts.deleteForAccount(organization.getMasterAccountId(), account.getId());
         placementChanged(organization, account.getId());
@@ -772,9 +798,31 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
             throw new AwsException("ConstraintViolationException",
                     "The management account can't be closed.", 400);
         }
-        account.setStatus(STATUS_PENDING_CLOSURE);
+        if (isClosed(account)) {
+            throw new AwsException("AccountAlreadyClosedException",
+                    "You attempted to close an account that is already closed.", 400);
+        }
+        // AWS holds the account in PENDING_CLOSURE for the few minutes closing takes, which Floci does not wait out.
+        account.setStatus(STATUS_SUSPENDED);
         accounts.putForAccount(organization.getMasterAccountId(), accountId, account);
         return account;
+    }
+
+    /**
+     * The State of an account, the field that supersedes Status. The two differ only for a closed account: its
+     * State is CLOSED while its Status is SUSPENDED, because State keeps SUSPENDED for an account AWS suspended.
+     */
+    public static String accountState(OrganizationAccount account) {
+        return isClosed(account) ? STATE_CLOSED : account.getStatus();
+    }
+
+    @Override
+    public boolean isClosed(String accountId) {
+        return findAccount(accountId).filter(OrganizationsService::isClosed).isPresent();
+    }
+
+    private static boolean isClosed(OrganizationAccount account) {
+        return STATUS_SUSPENDED.equals(account.getStatus());
     }
 
     // ──────────────────────────── Policies ────────────────────────────
@@ -1122,6 +1170,65 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
         return levels.isEmpty() ? null : levels;
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Answered for any account the organization holds, the management account included: it is
+     * a member of its own organization, so its principals carry the keys too. The lookup is not
+     * scoped to a caller, the account asked about being the one a policy is evaluated for rather
+     * than the one that called.</p>
+     *
+     * <p>It is read on the authorization path, so it reads as little as it can: an emulator
+     * holding no organization at all answers from the store's own emptiness, and an account that
+     * is in one is found once and carries its own parent into the path rather than being looked
+     * up again.</p>
+     */
+    @Override
+    public Optional<OrganizationContext> organizationContextOf(String accountId) {
+        if (accountId == null || accountId.isBlank() || organizations.isEmptyInAllAccounts()) {
+            return Optional.empty();
+        }
+        OrganizationAccount member = accounts.scanAllAccounts().stream()
+                .filter(account -> accountId.equals(account.getId()))
+                .findFirst()
+                .orElse(null);
+        Optional<Organization> organization = member == null
+                ? organizationManagedBy(accountId)
+                : organizationById(member.getOrganizationId());
+        return organization.map(found -> new OrganizationContext(
+                found.getId(), found.getMasterAccountId(), parentPath(found, member)));
+    }
+
+    /** The organization this account manages, which is the one holding no member row for it. */
+    private Optional<Organization> organizationManagedBy(String accountId) {
+        return organizations.scanAllAccounts().stream()
+                .filter(organization -> accountId.equals(organization.getMasterAccountId()))
+                .findFirst();
+    }
+
+    /**
+     * The path an account's principals carry, which stops at the account's parent rather than at
+     * the account: the published condition for the key compares a path ending in an OU. An
+     * account the organization holds no row for is at its root, which is where the management
+     * account sits.
+     *
+     * <p>A chain that cannot be walked, an account naming a parent the organization no longer
+     * holds, is no path rather than a failed call: the caller asked for an authorization decision,
+     * and a key with no value is answered by every condition written on it. {@link
+     * #effectiveScpLevels} answers an organization it cannot resolve the same way.
+     */
+    private String parentPath(Organization organization, OrganizationAccount member) {
+        String rootId = organization.getRoot().getId();
+        String parentId = member == null || member.getParentId() == null || member.getParentId().isBlank()
+                ? rootId : member.getParentId();
+        try {
+            return organizationPath(organization.getId(), rootId, parentId,
+                    id -> parentOf(organization, id));
+        } catch (AwsException e) {
+            return null;
+        }
+    }
+
     // ──────────────────────────── Tags ────────────────────────────
 
     public Map<String, String> listTagsForResource(String callerAccountId, String resourceId) {
@@ -1186,6 +1293,10 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
         if (accountId.equals(organization.getMasterAccountId())) {
             throw new AwsException("ConstraintViolationException",
                     "The management account can't be registered as a delegated administrator.", 400);
+        }
+        if (isClosed(account)) {
+            throw new AwsException("ConstraintViolationException",
+                    "You cannot register a suspended account as a delegated administrator.", 400);
         }
         if (account.getDelegatedServices().containsKey(servicePrincipal)) {
             throw new AwsException("AccountAlreadyRegisteredException",
@@ -1261,6 +1372,23 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
         organization.setResourcePolicyContent(content);
         organizations.putForAccount(organization.getMasterAccountId(), organization.getId(), organization);
         return resourcePolicyView(organization);
+    }
+
+    /**
+     * The resource policy of the organization an Organizations ARN names, read in the management account the ARN
+     * names, whichever account asks: the one that delegates its administration to member accounts, naming the
+     * organization's resources it governs; empty for another ARN or an organization with no policy.
+     */
+    public Optional<String> storedResourcePolicy(String arn) {
+        Optional<String> resource = AwsArnUtils.resourceIfArnFor(arn, "organizations");
+        String[] path = resource.map(value -> value.split("/", -1)).orElse(new String[0]);
+        if (path.length < 2 || !path[1].startsWith("o-")) {
+            return Optional.empty();
+        }
+        String management = AwsArnUtils.parse(arn).accountId();
+        return organizations.getForAccount(management, path[1])
+                .filter(organization -> management.equals(organization.getMasterAccountId()))
+                .map(Organization::getResourcePolicyContent);
     }
 
     public ResourcePolicyView describeResourcePolicy(String callerAccountId) {
@@ -1593,6 +1721,12 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
                 .toList();
     }
 
+    private Optional<OrganizationAccount> accountIn(Organization organization, String accountId) {
+        return accountsIn(organization).stream()
+                .filter(account -> accountId.equals(account.getId()))
+                .findFirst();
+    }
+
     private List<OrganizationalUnit> organizationalUnitsIn(Organization organization) {
         return organizationalUnits.scanAllAccounts().stream()
                 .filter(ou -> organization.getId().equals(ou.getOrganizationId()))
@@ -1623,9 +1757,7 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
         if (accountId == null || !ACCOUNT_ID_PATTERN.matcher(accountId).matches()) {
             throw invalidInput("Account id must be 12 digits.");
         }
-        return accountsIn(organization).stream()
-                .filter(account -> accountId.equals(account.getId()))
-                .findFirst()
+        return accountIn(organization, accountId)
                 .orElseThrow(() -> new AwsException("AccountNotFoundException",
                         "We can't find an AWS account with the AccountId " + accountId + ".", 400));
     }
@@ -2029,7 +2161,7 @@ public class OrganizationsService implements ScpProvider, RootAccessOrganization
     /** Child values win, matching how AWS resolves a conflicting key further down the tree. */
     private ObjectNode deepMerge(ObjectNode parent, ObjectNode child) {
         ObjectNode merged = parent.deepCopy();
-        child.fields().forEachRemaining(entry -> {
+        child.properties().iterator().forEachRemaining(entry -> {
             JsonNode existing = merged.get(entry.getKey());
             if (existing instanceof ObjectNode existingObject && entry.getValue() instanceof ObjectNode childObject) {
                 merged.set(entry.getKey(), deepMerge(existingObject, childObject));

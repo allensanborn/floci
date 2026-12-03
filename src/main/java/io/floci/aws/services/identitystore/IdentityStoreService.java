@@ -1,10 +1,7 @@
 package io.floci.aws.services.identitystore;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.Resettable;
@@ -15,6 +12,10 @@ import io.floci.aws.services.identitystore.model.Membership;
 import io.floci.aws.services.identitystore.model.User;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Instant;
 import java.util.Comparator;
@@ -219,6 +220,30 @@ public class IdentityStoreService implements Resettable {
         return users.getForAccount(GLOBAL_PARTITION, userKey(storeId, userId));
     }
 
+    /** The user of the identity store {@code storeId} whose {@code UserName} is {@code userName}, if it holds one. */
+    public Optional<User> findUserByName(String storeId, String userName) {
+        if (storeId == null || userName == null) {
+            return Optional.empty();
+        }
+        return listUsersAll(storeId, userName).stream().findFirst();
+    }
+
+    /** The group {@code groupId} of the identity store {@code storeId}, if the store holds one. */
+    public Optional<Group> findGroup(String storeId, String groupId) {
+        if (storeId == null || groupId == null) {
+            return Optional.empty();
+        }
+        return groups.getForAccount(GLOBAL_PARTITION, groupKey(storeId, groupId));
+    }
+
+    /** The group of the identity store {@code storeId} whose {@code DisplayName} is {@code displayName}, if any. */
+    public Optional<Group> findGroupByDisplayName(String storeId, String displayName) {
+        if (storeId == null || displayName == null) {
+            return Optional.empty();
+        }
+        return listGroupsAll(storeId, displayName).stream().findFirst();
+    }
+
     public synchronized void updateUser(JsonNode request) {
         String storeId = requireStore(required(request, "IdentityStoreId"));
         String userId = requireResourceId(required(request, "UserId"), "UserId");
@@ -291,6 +316,15 @@ public class IdentityStoreService implements Resettable {
                 .orElseThrow(() -> notFound("Group membership not found."));
     }
 
+    /**
+     * The membership of that id, which its id alone names, as every identity store's ids are its own; empty when there
+     * is none.
+     */
+    public Optional<Membership> findMembership(String membershipId) {
+        return memberships.scanForAccount(GLOBAL_PARTITION, key -> key.endsWith("::" + membershipId)).stream()
+                .findFirst();
+    }
+
     public synchronized void deleteMembership(JsonNode request) {
         String storeId = requireStore(required(request, "IdentityStoreId"));
         String membershipId = requireResourceId(required(request, "MembershipId"), "MembershipId");
@@ -351,10 +385,10 @@ public class IdentityStoreService implements Resettable {
         }
         return StreamSupport.stream(groupIds.spliterator(), false)
                 .map(node -> {
-                    if (!node.isTextual()) {
+                    if (!node.isString()) {
                         throw validation("GroupIds must contain strings.");
                     }
-                    return requireResourceId(node.textValue(), "GroupId");
+                    return requireResourceId(node.stringValue(null), "GroupId");
                 })
                 .toList();
     }
@@ -429,10 +463,10 @@ public class IdentityStoreService implements Resettable {
                 throw validation("The only supported unique group attribute path is displayName.");
             }
             JsonNode value = unique.get("AttributeValue");
-            if (value == null || !value.isTextual()) {
+            if (value == null || !value.isString()) {
                 throw validation("AlternateIdentifier.UniqueAttribute.AttributeValue must be a string.");
             }
-            return listGroupsAll(storeId, value.textValue()).stream().findFirst()
+            return listGroupsAll(storeId, value.stringValue(null)).stream().findFirst()
                     .orElseThrow(() -> notFound("Group not found."));
         }
         JsonNode external = alternate.get("ExternalId");
@@ -448,16 +482,16 @@ public class IdentityStoreService implements Resettable {
         if (unique != null) {
             String path = text(unique, "AttributePath");
             JsonNode value = unique.get("AttributeValue");
-            if (value == null || !value.isTextual()) {
+            if (value == null || !value.isString()) {
                 throw validation("AlternateIdentifier.UniqueAttribute.AttributeValue must be a string.");
             }
             if ("userName".equals(path)) {
-                return listUsersAll(storeId, value.textValue()).stream().findFirst()
+                return listUsersAll(storeId, value.stringValue(null)).stream().findFirst()
                         .orElseThrow(() -> notFound("User not found."));
             }
             if ("emails.value".equals(path)) {
                 return scanUsers(storeId).stream()
-                        .filter(user -> arrayHasValue(user.attributes().get("Emails"), "Value", value.textValue()))
+                        .filter(user -> arrayHasValue(user.attributes().get("Emails"), "Value", value.stringValue(null)))
                         .findFirst()
                         .orElseThrow(() -> notFound("User not found."));
             }
@@ -580,7 +614,7 @@ public class IdentityStoreService implements Resettable {
             throw validation("The request body must be a JSON object.");
         }
         ObjectNode copy = mapper.createObjectNode();
-        request.fields().forEachRemaining(entry -> {
+        request.properties().iterator().forEachRemaining(entry -> {
             if (!excluded.contains(entry.getKey())) {
                 copy.set(entry.getKey(), entry.getValue().deepCopy());
             }
@@ -611,10 +645,10 @@ public class IdentityStoreService implements Resettable {
     }
 
     static String memberUserId(JsonNode member) {
-        if (member == null || !member.isObject() || member.size() != 1 || !member.path("UserId").isTextual()) {
+        if (member == null || !member.isObject() || member.size() != 1 || !member.path("UserId").isString()) {
             throw validation("MemberId must contain exactly one UserId string.");
         }
-        return requireResourceId(member.path("UserId").textValue(), "MemberId.UserId");
+        return requireResourceId(member.path("UserId").stringValue(null), "MemberId.UserId");
     }
 
     static String required(JsonNode request, String field) {
@@ -635,7 +669,7 @@ public class IdentityStoreService implements Resettable {
 
     static String text(JsonNode request, String field) {
         JsonNode value = request == null ? null : request.get(field);
-        return value != null && value.isTextual() ? value.textValue() : null;
+        return value != null && value.isString() ? value.stringValue(null) : null;
     }
 
     private static String optionalTextLength(JsonNode request, String field, int min, int max) {
@@ -657,7 +691,7 @@ public class IdentityStoreService implements Resettable {
         if (!node.isIntegralNumber()) {
             throw validation("MaxResults must be an integer.");
         }
-        int value = node.intValue();
+        int value = JsonNodes.intValue(node);
         if (value < 1 || value > 100) {
             throw validation("MaxResults must be between 1 and 100.");
         }

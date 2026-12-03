@@ -12,7 +12,6 @@ import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.WaitContainerCondition;
 import com.github.dockerjava.core.command.WaitContainerResultCallback;
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.services.lambda.launcher.ImageCacheService;
 import io.floci.aws.testing.ThreadStates;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -36,7 +35,7 @@ class ContainerConcurrentRemovalTest {
     private final Closeable waitStream = mock(Closeable.class);
     private final ConflictException conflict = new ConflictException("removal already in progress");
     private final ContainerLifecycleManager manager = new ContainerLifecycleManager(
-            docker, mock(ImageCacheService.class), mock(ContainerDetector.class), mock(EmulatorConfig.class));
+            docker, docker, mock(ImageCacheService.class), mock(ContainerDetector.class), mock(EmulatorConfig.class));
 
     private void removalConflict(boolean running) {
         StopContainerCmd stop = mock(StopContainerCmd.class, RETURNS_SELF);

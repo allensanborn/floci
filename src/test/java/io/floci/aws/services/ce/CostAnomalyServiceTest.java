@@ -1,22 +1,25 @@
 package io.floci.aws.services.ce;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
+import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.core.storage.PersistentStorage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -27,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CostAnomalyServiceTest {
 
     private static final String ACCOUNT = "111111111111";
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private CostAnomalyService service;
 
     @BeforeEach
@@ -41,7 +44,7 @@ class CostAnomalyServiceTest {
         CostAnomalyService china = new CostAnomalyService(AccountAwareStorageBackend.inMemory(ACCOUNT),
                 AccountAwareStorageBackend.inMemory(ACCOUNT), mapper, new RegionResolver("cn-north-1", ACCOUNT));
 
-        String arn = china.createMonitor(customMonitor("china")).path("MonitorArn").asText();
+        String arn = china.createMonitor(customMonitor("china")).path("MonitorArn").asString();
 
         assertTrue(arn.startsWith("arn:aws-cn:ce::" + ACCOUNT + ":anomalymonitor/"), arn);
     }
@@ -49,16 +52,16 @@ class CostAnomalyServiceTest {
     @Test
     void definitionsAreCopiedAndCustomMonitorNamesDoNotActAsIdempotencyKeys() {
         ObjectNode request = customMonitor("same-name");
-        String first = service.createMonitor(request).path("MonitorArn").asText();
+        String first = service.createMonitor(request).path("MonitorArn").asString();
         ((ObjectNode) request.get("AnomalyMonitor")).put("MonitorName", "changed-input");
-        String second = service.createMonitor(customMonitor("same-name")).path("MonitorArn").asText();
+        String second = service.createMonitor(customMonitor("same-name")).path("MonitorArn").asString();
         assertNotEquals(first, second);
-        assertEquals("same-name", monitor(first).path("MonitorName").asText());
+        assertEquals("same-name", monitor(first).path("MonitorName").asString());
         assertFalse(monitor(first).has("LastEvaluatedDate"));
 
         ObjectNode returned = (ObjectNode) monitor(first);
         returned.put("MonitorName", "changed-output");
-        assertEquals("same-name", monitor(first).path("MonitorName").asText());
+        assertEquals("same-name", monitor(first).path("MonitorName").asString());
     }
 
     @Test
@@ -76,8 +79,8 @@ class CostAnomalyServiceTest {
         ObjectNode request = mapper.valueToTree(Map.of("AnomalyMonitor", Map.of(
                 "MonitorName", "tag-costs", "MonitorType", "DIMENSIONAL", "MonitorDimension", "TAG",
                 "MonitorSpecification", Map.of("Tags", Map.of("Key", "Environment")))));
-        String arn = service.createMonitor(request).path("MonitorArn").asText();
-        assertEquals("Environment", monitor(arn).path("MonitorSpecification").path("Tags").path("Key").asText());
+        String arn = service.createMonitor(request).path("MonitorArn").asString();
+        assertEquals("Environment", monitor(arn).path("MonitorSpecification").path("Tags").path("Key").asString());
 
         ((ObjectNode) request.get("AnomalyMonitor")).remove("MonitorSpecification");
         assertError("ValidationException", () -> service.createMonitor(request));
@@ -85,15 +88,15 @@ class CostAnomalyServiceTest {
 
     @Test
     void legacyThresholdIsNormalizedAndExpressionUpdatesReplaceIt() {
-        String monitorArn = service.createMonitor(customMonitor("legacy-threshold")).path("MonitorArn").asText();
+        String monitorArn = service.createMonitor(customMonitor("legacy-threshold")).path("MonitorArn").asString();
         ObjectNode request = subscriptionRequest(monitorArn);
         ObjectNode definition = (ObjectNode) request.get("AnomalySubscription");
         definition.remove("ThresholdExpression");
         definition.put("Threshold", 12.5);
-        String arn = service.createSubscription(request).path("SubscriptionArn").asText();
+        String arn = service.createSubscription(request).path("SubscriptionArn").asString();
         JsonNode stored = subscription(arn);
-        assertEquals("12.5", stored.path("ThresholdExpression").path("Dimensions").path("Values").get(0).asText());
-        assertEquals(ACCOUNT, stored.path("AccountId").asText());
+        assertEquals("12.5", stored.path("ThresholdExpression").path("Dimensions").path("Values").get(0).asString());
+        assertEquals(ACCOUNT, stored.path("AccountId").asString());
         assertFalse(stored.has("Threshold"));
         assertFalse(stored.path("Subscribers").get(0).has("Status"));
 
@@ -102,15 +105,15 @@ class CostAnomalyServiceTest {
         service.updateSubscription(update);
         JsonNode changed = subscription(arn);
         assertEquals("ANOMALY_TOTAL_IMPACT_PERCENTAGE",
-                changed.path("ThresholdExpression").path("Dimensions").path("Key").asText());
+                changed.path("ThresholdExpression").path("Dimensions").path("Key").asString());
         assertFalse(changed.has("Threshold"));
-        assertEquals("DAILY", changed.path("Frequency").asText());
+        assertEquals("DAILY", changed.path("Frequency").asString());
     }
 
     @Test
     void invalidPartialSubscriptionUpdatesAreAtomic() {
-        String monitorArn = service.createMonitor(customMonitor("atomic")).path("MonitorArn").asText();
-        String arn = service.createSubscription(subscriptionRequest(monitorArn)).path("SubscriptionArn").asText();
+        String monitorArn = service.createMonitor(customMonitor("atomic")).path("MonitorArn").asString();
+        String arn = service.createSubscription(subscriptionRequest(monitorArn)).path("SubscriptionArn").asString();
         JsonNode before = subscription(arn).deepCopy();
         ObjectNode frequencyUpdate = mapper.createObjectNode()
                 .put("SubscriptionArn", arn).put("SubscriptionName", "must-not-stick").put("Frequency", "IMMEDIATE");
@@ -125,7 +128,7 @@ class CostAnomalyServiceTest {
 
     @Test
     void invalidThresholdExpressionsDoNotCreateSubscriptions() {
-        String monitorArn = service.createMonitor(customMonitor("invalid-expression")).path("MonitorArn").asText();
+        String monitorArn = service.createMonitor(customMonitor("invalid-expression")).path("MonitorArn").asString();
         for (String value : List.of("-1", "10000000001", "NaN")) {
             ObjectNode request = subscriptionRequest(monitorArn);
             ((ObjectNode) request.get("AnomalySubscription"))
@@ -142,14 +145,54 @@ class CostAnomalyServiceTest {
 
     @Test
     void monitorDeletionDoesNotCascadeToSubscriptionOrPreventPartialUpdates() {
-        String monitorArn = service.createMonitor(customMonitor("delete-first")).path("MonitorArn").asText();
-        String arn = service.createSubscription(subscriptionRequest(monitorArn)).path("SubscriptionArn").asText();
+        String monitorArn = service.createMonitor(customMonitor("delete-first")).path("MonitorArn").asString();
+        String arn = service.createSubscription(subscriptionRequest(monitorArn)).path("SubscriptionArn").asString();
         service.deleteMonitor(mapper.createObjectNode().put("MonitorArn", monitorArn));
         service.updateSubscription(mapper.createObjectNode()
                 .put("SubscriptionArn", arn).put("SubscriptionName", "retained"));
-        assertEquals("retained", subscription(arn).path("SubscriptionName").asText());
+        assertEquals("retained", subscription(arn).path("SubscriptionName").asString());
         service.deleteSubscription(mapper.createObjectNode().put("SubscriptionArn", arn));
         assertEquals(0, service.getSubscriptions(mapper.createObjectNode()).path("AnomalySubscriptions").size());
+    }
+
+    /**
+     * IAM's lookup reads the tags of the monitor or subscription the ARN names, as the tag calls leave them, and
+     * nothing for another account's, an unknown or another service's ARN.
+     */
+    @Test
+    void storedTagsAreTheTagsOfTheMonitorOrSubscriptionTheArnNames() {
+        String monitorArn = service.createMonitor(customMonitor("tagged")).path("MonitorArn").asString();
+        String subscriptionArn = service.createSubscription(subscriptionRequest(monitorArn))
+                .path("SubscriptionArn").asString();
+        service.tagResource(tagRequest(monitorArn, "team", "data"));
+        service.tagResource(tagRequest(monitorArn, "env", "dev"));
+        ObjectNode untag = mapper.createObjectNode().put("ResourceArn", monitorArn);
+        untag.putArray("ResourceTagKeys").add("env");
+        service.untagResource(untag);
+        service.tagResource(tagRequest(subscriptionArn, "team", "web"));
+
+        assertEquals("ce", service.namespace());
+        assertEquals(Map.of("team", "data"), service.storedTags(monitorArn));
+        assertEquals(Map.of("team", "web"), service.storedTags(subscriptionArn));
+        assertTrue(service.storedTags(monitorArn.replace(ACCOUNT, "222222222222")).isEmpty());
+        assertTrue(service.storedTags(monitorArn.substring(0, monitorArn.lastIndexOf('/') + 1) + "missing").isEmpty());
+        assertTrue(service.storedTags("arn:aws:budgets::" + ACCOUNT + ":budget/tagged").isEmpty());
+    }
+
+    /** A monitor stored before storage was account-aware is read in place: the lookup migrates nothing. */
+    @Test
+    void storedTagsReadAPreAccountAwareMonitorInPlace() {
+        InMemoryStorage<String, ObjectNode> raw = new InMemoryStorage<>();
+        CostAnomalyService legacyState = new CostAnomalyService(new AccountAwareStorageBackend<>(raw, null, ACCOUNT),
+                AccountAwareStorageBackend.inMemory(ACCOUNT), mapper, new RegionResolver("us-east-1", ACCOUNT));
+        String arn = "arn:aws:ce::" + ACCOUNT + ":anomalymonitor/legacy";
+        ObjectNode record = mapper.createObjectNode();
+        record.putObject("definition").put("MonitorArn", arn);
+        record.putObject("tags").put("team", "data");
+        raw.put(arn, record);
+
+        assertEquals(Map.of("team", "data"), legacyState.storedTags(arn));
+        assertEquals(Set.of(arn), raw.keys());
     }
 
     @Test
@@ -159,7 +202,7 @@ class CostAnomalyServiceTest {
         for (int index = 0; index < 50; index++) {
             tags.addObject().put("Key", "key-" + index).put("Value", "value");
         }
-        String arn = service.createMonitor(request).path("MonitorArn").asText();
+        String arn = service.createMonitor(request).path("MonitorArn").asString();
         ObjectNode resource = mapper.createObjectNode().put("ResourceArn", arn);
         ObjectNode update = resource.deepCopy();
         update.putArray("ResourceTags").addObject().put("Key", "extra").put("Value", "not-stored");
@@ -183,7 +226,7 @@ class CostAnomalyServiceTest {
         }
         ObjectNode first = service.getMonitors(mapper.createObjectNode().put("MaxResults", 1));
         ObjectNode rest = service.getMonitors(mapper.createObjectNode().put("MaxResults", Integer.MAX_VALUE)
-                .put("NextPageToken", first.path("NextPageToken").asText()));
+                .put("NextPageToken", first.path("NextPageToken").asString()));
         assertEquals(2, rest.path("AnomalyMonitors").size());
         assertFalse(rest.has("NextPageToken"));
         assertError("ValidationException",
@@ -200,18 +243,18 @@ class CostAnomalyServiceTest {
         CostAnomalyService original = persistentService(directory);
         ObjectNode request = customMonitor("persistent");
         request.putArray("ResourceTags").addObject().put("Key", "Owner").put("Value", "billing");
-        String monitorArn = original.createMonitor(request).path("MonitorArn").asText();
+        String monitorArn = original.createMonitor(request).path("MonitorArn").asString();
         String subscriptionArn = original.createSubscription(subscriptionRequest(monitorArn))
-                .path("SubscriptionArn").asText();
+                .path("SubscriptionArn").asString();
         original.updateMonitor(mapper.createObjectNode().put("MonitorArn", monitorArn).put("MonitorName", "saved"));
 
         CostAnomalyService restored = persistentService(directory);
         assertEquals("saved", restored.getMonitors(mapper.createObjectNode())
-                .path("AnomalyMonitors").get(0).path("MonitorName").asText());
+                .path("AnomalyMonitors").get(0).path("MonitorName").asString());
         assertEquals(subscriptionArn, restored.getSubscriptions(mapper.createObjectNode())
-                .path("AnomalySubscriptions").get(0).path("SubscriptionArn").asText());
+                .path("AnomalySubscriptions").get(0).path("SubscriptionArn").asString());
         assertEquals("billing", restored.listTags(mapper.createObjectNode().put("ResourceArn", monitorArn))
-                .path("ResourceTags").get(0).path("Value").asText());
+                .path("ResourceTags").get(0).path("Value").asString());
         restored.clear();
         CostAnomalyService afterReset = persistentService(directory);
         assertTrue(afterReset.getMonitors(mapper.createObjectNode()).path("AnomalyMonitors").isEmpty());
@@ -228,6 +271,12 @@ class CostAnomalyServiceTest {
         return new CostAnomalyService(new AccountAwareStorageBackend<>(monitors, null, ACCOUNT),
                 new AccountAwareStorageBackend<>(subscriptions, null, ACCOUNT), mapper,
                 new RegionResolver("us-east-1", ACCOUNT));
+    }
+
+    private ObjectNode tagRequest(String arn, String key, String value) {
+        ObjectNode request = mapper.createObjectNode().put("ResourceArn", arn);
+        request.putArray("ResourceTags").addObject().put("Key", key).put("Value", value);
+        return request;
     }
 
     private ObjectNode customMonitor(String name) {

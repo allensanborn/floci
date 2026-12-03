@@ -2,10 +2,12 @@ package io.floci.aws.services.dsql;
 
 import com.github.dockerjava.api.DockerClient;
 import io.floci.aws.core.common.PostgresWire;
+import io.floci.aws.core.common.jdbc.JdbcConnections;
 import io.floci.aws.services.dsql.dataplane.DsqlEndpoint;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.testing.EnforcementFixtures;
 import io.floci.aws.testing.PartitionCleanup;
+import io.floci.aws.testing.SidecarContainersProfile;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import jakarta.inject.Inject;
@@ -25,7 +27,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -55,7 +56,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * endpoint with TLS and an IAM token, with the refusals measured on AWS (eu-west-1, 2026-10-16).
  */
 @QuarkusTest
-@TestProfile(DsqlDatabasesProfile.class)
+@TestProfile(SidecarContainersProfile.class)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @Tag("docker")
 class DsqlDataPlaneIntegrationTest {
@@ -112,7 +113,7 @@ class DsqlDataPlaneIntegrationTest {
         PSQLException plain = assertThrows(PSQLException.class, () -> {
             Properties properties = cluster.properties("admin", cluster.adminToken());
             properties.setProperty("sslmode", "disable");
-            DriverManager.getConnection(cluster.url(), properties).close();
+            JdbcConnections.open(cluster.url(), properties).close();
         });
         assertEquals("unable to accept connection, SSL is mandatory. AWS Authentication is required.",
                 plain.getServerErrorMessage().getMessage());
@@ -124,7 +125,7 @@ class DsqlDataPlaneIntegrationTest {
             PSQLException unnamed = assertThrows(PSQLException.class, () -> {
                 Properties properties = cluster.properties("admin", password);
                 properties.setProperty("sslfactory", "org.postgresql.ssl.NonValidatingFactory");
-                DriverManager.getConnection(cluster.url(), properties).close();
+                JdbcConnections.open(cluster.url(), properties).close();
             });
             assertEquals("unable to accept connection, sni was not received",
                     unnamed.getServerErrorMessage().getMessage());
@@ -152,7 +153,7 @@ class DsqlDataPlaneIntegrationTest {
 
         PSQLException otherDatabase = assertThrows(PSQLException.class, () -> {
             Properties properties = cluster.properties("admin", cluster.adminToken());
-            DriverManager.getConnection("jdbc:postgresql://127.0.0.1:" + endpoint.port() + "/other", properties)
+            JdbcConnections.open("jdbc:postgresql://127.0.0.1:" + endpoint.port() + "/other", properties)
                     .close();
         });
         assertEquals("database \"other\" is not currently accepting connections",
@@ -239,7 +240,7 @@ class DsqlDataPlaneIntegrationTest {
     void tlsWithNoSslRequestFirstIsTakenForTheAlpnProtocolPostgresql() throws Exception {
         Properties properties = cluster.properties("admin", cluster.adminToken());
         properties.setProperty("sslNegotiation", "direct");
-        try (Connection connection = DriverManager.getConnection(cluster.url(), properties);
+        try (Connection connection = JdbcConnections.open(cluster.url(), properties);
              Statement statement = connection.createStatement();
              ResultSet row = statement.executeQuery("SELECT current_user")) {
             assertTrue(row.next());
@@ -514,7 +515,7 @@ class DsqlDataPlaneIntegrationTest {
             Properties custom = cluster.properties("admin", cluster.adminToken());
             custom.setProperty("options", "-c " + name + "=x");
             PSQLException refused = assertThrows(PSQLException.class, () ->
-                    DriverManager.getConnection(cluster.url(), custom).close());
+                    JdbcConnections.open(cluster.url(), custom).close());
             assertEquals("42704", refused.getSQLState());
             assertEquals("unrecognized configuration parameter \"" + name + "\"",
                     refused.getServerErrorMessage().getMessage());
@@ -524,7 +525,7 @@ class DsqlDataPlaneIntegrationTest {
         Properties unknown = cluster.properties("admin", cluster.adminToken());
         unknown.setProperty("options", "-c nosuch_parameter=1");
         PSQLException fromTheDatabase = assertThrows(PSQLException.class, () ->
-                DriverManager.getConnection(cluster.url(), unknown).close());
+                JdbcConnections.open(cluster.url(), unknown).close());
         assertEquals("42704", fromTheDatabase.getSQLState());
         assertEquals("unrecognized configuration parameter \"nosuch_parameter\"",
                 fromTheDatabase.getServerErrorMessage().getMessage());
@@ -534,7 +535,7 @@ class DsqlDataPlaneIntegrationTest {
         Properties ignored = cluster.properties("admin", cluster.adminToken());
         ignored.setProperty("options", "--dsql.iam_session_user=spoofed --search_path=elsewhere"
                 + " -c search_path=first -c search_path=second");
-        try (Connection connection = DriverManager.getConnection(cluster.url(), ignored);
+        try (Connection connection = JdbcConnections.open(cluster.url(), ignored);
              Statement statement = connection.createStatement();
              ResultSet row = statement.executeQuery("SELECT current_setting('search_path'), sys.iam_session_user()")) {
             assertTrue(row.next());

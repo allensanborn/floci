@@ -1,17 +1,19 @@
 package io.floci.aws.services.cloudformation;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.cloudformation.provisioners.CfnResourceDispatcher;
 import io.floci.aws.services.dynamodb.DynamoDbService;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.Map;
 import java.util.function.Function;
 
+import static io.floci.aws.services.cloudformation.provisioners.DynamoDbCreateCalls.onDemandCreate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -41,7 +43,7 @@ class DynamoDbStreamSpecificationCfnProvisionerTest {
             "arn:aws:dynamodb:us-east-1:000000000000:table/" + TABLE;
     private static final String STREAM_ARN = TABLE_ARN + "/stream/2026-01-01T00:00:00.000";
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private DynamoDbService dynamoDbService;
     private CfnResourceDispatcher provisioner;
 
@@ -64,8 +66,7 @@ class DynamoDbStreamSpecificationCfnProvisionerTest {
 
     /** Make provisioning take the update path: the table already exists, with a live stream. */
     private void existingStreamedTable() {
-        when(dynamoDbService.createTable(anyString(), anyList(), anyList(), any(), any(),
-                anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDbService))
                 .thenThrow(new AwsException("ResourceInUseException", "Table already exists", 400));
         when(dynamoDbService.describeTable(TABLE, "us-east-1"))
                 .thenReturn(streamed("NEW_AND_OLD_IMAGES"));
@@ -134,7 +135,7 @@ class DynamoDbStreamSpecificationCfnProvisionerTest {
                 .thenReturn(streamed("KEYS_ONLY"));
 
         provisionTable("""
-                {"TableName":"stream-repro",
+                {"TableName":"stream-repro","BillingMode":"PAY_PER_REQUEST",
                  "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],
                  "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
                  "StreamSpecification":{"StreamViewType":"KEYS_ONLY"}}
@@ -154,7 +155,7 @@ class DynamoDbStreamSpecificationCfnProvisionerTest {
                 .thenReturn(streamed("NEW_AND_OLD_IMAGES"));
 
         provisionTable("""
-                {"TableName":"stream-repro",
+                {"TableName":"stream-repro","BillingMode":"PAY_PER_REQUEST",
                  "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],
                  "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
                  "StreamSpecification":{}}
@@ -168,7 +169,7 @@ class DynamoDbStreamSpecificationCfnProvisionerTest {
     @Test
     void tableWithoutStreamSpecificationGetsNoStreamAndNoStreamArnAttribute() throws Exception {
         StackResource resource = provisionTable("""
-                {"TableName":"stream-repro",
+                {"TableName":"stream-repro","BillingMode":"PAY_PER_REQUEST",
                  "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],
                  "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}]}
                 """);
@@ -188,7 +189,7 @@ class DynamoDbStreamSpecificationCfnProvisionerTest {
         when(dynamoDbService.disableStream(TABLE, "us-east-1")).thenReturn(streamDisabled());
 
         StackResource resource = reprovisionTable("""
-                {"TableName":"stream-repro",
+                {"TableName":"stream-repro","BillingMode":"PAY_PER_REQUEST",
                  "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],
                  "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}]}
                 """, Map.of("Arn", TABLE_ARN, "StreamArn", STREAM_ARN));
@@ -208,7 +209,7 @@ class DynamoDbStreamSpecificationCfnProvisionerTest {
                 .thenReturn(streamed("NEW_AND_OLD_IMAGES"));
 
         StackResource resource = provisionTable("""
-                {"TableName":"stream-repro",
+                {"TableName":"stream-repro","BillingMode":"PAY_PER_REQUEST",
                  "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],
                  "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
                  "StreamSpecification":{"StreamViewType":"NEW_AND_OLD_IMAGES"}}
@@ -222,7 +223,7 @@ class DynamoDbStreamSpecificationCfnProvisionerTest {
     @Test
     void streamlessTableIsNotDisabledAgain() throws Exception {
         provisionTable("""
-                {"TableName":"stream-repro",
+                {"TableName":"stream-repro","BillingMode":"PAY_PER_REQUEST",
                  "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],
                  "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}]}
                 """);
@@ -241,7 +242,7 @@ class DynamoDbStreamSpecificationCfnProvisionerTest {
                 .thenReturn(streamed("KEYS_ONLY"));
 
         StackResource resource = reprovisionTable("""
-                {"TableName":"stream-repro",
+                {"TableName":"stream-repro","BillingMode":"PAY_PER_REQUEST",
                  "KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],
                  "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],
                  "StreamSpecification":{"StreamViewType":"KEYS_ONLY"}}

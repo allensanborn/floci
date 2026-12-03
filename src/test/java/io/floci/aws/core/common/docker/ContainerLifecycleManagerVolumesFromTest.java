@@ -8,7 +8,6 @@ import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.VolumesFrom;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
-import io.floci.aws.services.lambda.launcher.ImageCacheService;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -75,7 +74,7 @@ class ContainerLifecycleManagerVolumesFromTest {
         ImageCacheService imageCacheService = mock(ImageCacheService.class);
         when(imageCacheService.ensureImageExists(any())).thenAnswer(invocation -> invocation.getArgument(0));
         ContainerLifecycleManager manager = new ContainerLifecycleManager(
-                dockerClient, imageCacheService, mock(ContainerDetector.class), config);
+                dockerClient, dockerClient, imageCacheService, mock(ContainerDetector.class), config);
 
         manager.create(spec);
 

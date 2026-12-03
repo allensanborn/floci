@@ -1,7 +1,5 @@
 package io.floci.aws.services.apigatewayv2;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.testing.AwsTestClients;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
@@ -17,6 +15,8 @@ import software.amazon.awssdk.services.apigatewayv2.model.Route;
 import software.amazon.awssdk.services.apigatewayv2.model.UpdateIntegrationResponse;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.Message;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashMap;
 import java.util.List;
@@ -28,7 +28,9 @@ import static io.restassured.RestAssured.given;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -128,21 +130,21 @@ class ApiGatewayV2SqsSendMessageIntegrationTest {
                 JsonNode integration = json("CreateIntegration", Map.of("ApiId", api,
                         "IntegrationType", "AWS_PROXY", "IntegrationSubtype", SUBTYPE,
                         "RequestParameters", parameters("http://localhost/000000000000/json")), 201);
-                assertEquals(SUBTYPE, integration.path("IntegrationSubtype").asText());
-                assertEquals("$request.body", integration.path("RequestParameters").path("MessageBody").asText());
-                assertEquals("0", integration.path("RequestParameters").path("DelaySeconds").asText());
+                assertEquals(SUBTYPE, integration.path("IntegrationSubtype").asString());
+                assertEquals("$request.body", integration.path("RequestParameters").path("MessageBody").asString());
+                assertEquals("0", integration.path("RequestParameters").path("DelaySeconds").asString());
 
                 JsonNode numeric = json("CreateIntegration", Map.of("ApiId", api,
                         "IntegrationType", "AWS_PROXY", "IntegrationSubtype", SUBTYPE,
                         "RequestParameters", Map.of("QueueUrl", "http://localhost/000000000000/json",
                                 "MessageBody", "$request.body", "DelaySeconds", 5)), 201);
-                assertEquals("5", numeric.path("RequestParameters").path("DelaySeconds").asText());
+                assertEquals("5", numeric.path("RequestParameters").path("DelaySeconds").asString());
 
                 JsonNode nested = json("CreateIntegration", Map.of("ApiId", api,
                         "IntegrationType", "AWS_PROXY", "IntegrationSubtype", SUBTYPE,
                         "RequestParameters", Map.of("QueueUrl", "http://localhost/000000000000/json",
                                 "MessageBody", Map.of("nested", "value"))), 400);
-                assertEquals("BadRequestException", nested.path("__type").asText());
+                assertEquals("BadRequestException", nested.path("__type").asString());
 
                 Map<String, Object> nullQueue = new HashMap<>();
                 nullQueue.put("QueueUrl", null);
@@ -150,7 +152,7 @@ class ApiGatewayV2SqsSendMessageIntegrationTest {
                 JsonNode absent = json("CreateIntegration", Map.of("ApiId", api,
                         "IntegrationType", "AWS_PROXY", "IntegrationSubtype", SUBTYPE,
                         "RequestParameters", nullQueue), 400);
-                assertEquals("BadRequestException", absent.path("__type").asText());
+                assertEquals("BadRequestException", absent.path("__type").asString());
             } finally {
                 client.deleteApi(b -> b.apiId(api));
             }
@@ -469,6 +471,47 @@ class ApiGatewayV2SqsSendMessageIntegrationTest {
                     assertThat(message.messageAttributes().get("Stage").stringValue(), equalTo("test"));
                     assertThat(message.messageAttributes().get("Route").stringValue(), equalTo("POST /send"));
                     assertThat(message.messageAttributes().get("Path").stringValue(), equalTo("/test/send"));
+                });
+    }
+
+    @Test
+    void invokeResolvesRequestPathWithoutTheStage() {
+        String attributes = "{\"Path\":{\"DataType\":\"String\",\"StringValue\":\"${request.path}\"}}";
+        withSendMessageRoute("sqs-invoke-request-path",
+                queueUrl -> Map.of("QueueUrl", queueUrl, "MessageBody", "$request.path",
+                        "MessageAttributes", attributes),
+                (sqs, queueUrl, api) -> {
+                    given().post("/execute-api/" + api + "/test/send").then().statusCode(200);
+                    Message message = onlyMessage(sqs, queueUrl);
+                    assertThat(message.body(), equalTo("/send"));
+                    assertThat(message.messageAttributes().get("Path").stringValue(), equalTo("/send"));
+                });
+    }
+
+    @Test
+    void invokeResolvesAccountDomainRequestIdAndRequestTimeContextVariables() {
+        String attributes = "{\"Account\":{\"DataType\":\"String\",\"StringValue\":\"${context.accountId}\"},"
+                + "\"Domain\":{\"DataType\":\"String\",\"StringValue\":\"${context.domainName}\"},"
+                + "\"Prefix\":{\"DataType\":\"String\",\"StringValue\":\"${context.domainPrefix}\"},"
+                + "\"Request\":{\"DataType\":\"String\",\"StringValue\":\"${context.requestId}\"},"
+                + "\"Extended\":{\"DataType\":\"String\",\"StringValue\":\"${context.extendedRequestId}\"},"
+                + "\"Time\":{\"DataType\":\"String\",\"StringValue\":\"${context.requestTime}\"}}";
+        withSendMessageRoute("sqs-invoke-context-host",
+                queueUrl -> Map.of("QueueUrl", queueUrl, "MessageBody", "$context.requestTimeEpoch",
+                        "MessageAttributes", attributes),
+                (sqs, queueUrl, api) -> {
+                    long before = System.currentTimeMillis();
+                    given().post("/execute-api/" + api + "/test/send").then().statusCode(200);
+                    Message message = onlyMessage(sqs, queueUrl);
+                    assertThat(Long.parseLong(message.body()), greaterThanOrEqualTo(before - 1000));
+                    assertThat(message.messageAttributes().get("Account").stringValue(), equalTo("000000000000"));
+                    assertThat(message.messageAttributes().get("Domain").stringValue(), equalTo("localhost"));
+                    assertThat(message.messageAttributes().get("Prefix").stringValue(), equalTo("localhost"));
+                    String requestId = message.messageAttributes().get("Request").stringValue();
+                    assertThat(requestId, matchesPattern(".+"));
+                    assertThat(message.messageAttributes().get("Extended").stringValue(), equalTo(requestId));
+                    assertThat(message.messageAttributes().get("Time").stringValue(),
+                            matchesPattern("\\d{2}/[A-Z][a-z]{2}/\\d{4}:\\d{2}:\\d{2}:\\d{2} \\+0000"));
                 });
     }
 

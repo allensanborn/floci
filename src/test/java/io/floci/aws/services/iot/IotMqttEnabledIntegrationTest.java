@@ -1,8 +1,6 @@
 package io.floci.aws.services.iot;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.IotDataRequests;
 import io.floci.aws.testing.IotMqttTlsProfile;
 import io.floci.aws.testing.PartitionCleanup;
@@ -28,6 +26,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.services.iotdataplane.IotDataPlaneClient;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -38,6 +39,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +49,7 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.equalTo;
@@ -62,7 +65,7 @@ class IotMqttEnabledIntegrationTest {
 
     static final int AWS_MAX_PAYLOAD = 128 * 1024;
     private static final String BROKER_URI = "tcp://127.0.0.1:" + IotMqttTlsProfile.PLAIN_PORT;
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final ObjectMapper OBJECT_MAPPER = JacksonConfig.jsonMapper();
     private static final String BUILDING_RULE_SQL = "SELECT *, topic() AS topic, clientid() AS cid "
             + "FROM '$aws/things/+/shadow/name/building/update/accepted' WHERE endswith(clientToken, 'inbound')";
     private static final String TKLOCAL_CONNECTED_SQL =
@@ -209,6 +212,87 @@ class IotMqttEnabledIntegrationTest {
         awaitPublishedEvent(topic, payload);
     }
 
+    /** As documented for AWS IoT: one member of a shared subscription group gets each message. */
+    @Test
+    void sharedSubscriptionGroupGetsEachPublishOnceWhileAPlainSubscriberGetsEveryOne() throws Exception {
+        String topic = "shared/" + uniqueClientId("group") + "/events";
+        String sharedFilter = "$share/workers/" + topic;
+        String markerTopic = topic + "/done";
+        List<String> sent = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            sent.add(Integer.toString(i));
+        }
+
+        try (MqttTestClient first = connectMqtt("shared-first");
+             MqttTestClient second = connectMqtt("shared-second");
+             MqttTestClient plain = connectMqtt("shared-plain")) {
+            for (MqttTestClient member : List.of(first, second)) {
+                member.subscribe(sharedFilter);
+                member.subscribe(markerTopic);
+            }
+            plain.subscribe(topic);
+
+            try (MqttTestClient publisher = connectMqtt("shared-pub")) {
+                for (String message : sent) {
+                    publisher.publish(topic, json(message));
+                }
+                publisher.publish(markerTopic, json("done"));
+            }
+
+            for (String message : sent) {
+                plain.assertNextPublish(topic, json(message));
+            }
+            // Each member's copies arrive in publish order, so its marker comes after its share.
+            List<String> shared = new ArrayList<>();
+            for (MqttTestClient member : List.of(first, second)) {
+                for (MqttPublish publish : member.takePublishesUntil(markerTopic)) {
+                    assertEquals(topic, publish.topic());
+                    shared.add(new String(publish.payload(), StandardCharsets.UTF_8));
+                }
+            }
+            shared.sort(Comparator.comparingInt(Integer::parseInt));
+            assertEquals(sent, shared);
+        }
+    }
+
+    @Test
+    void eachSharedSubscriptionGroupGetsItsOwnCopy() throws Exception {
+        String topic = "shared/" + uniqueClientId("groups") + "/events";
+        byte[] payload = json("{}");
+
+        try (MqttTestClient alpha = connectMqtt("shared-alpha");
+             MqttTestClient beta = connectMqtt("shared-beta")) {
+            alpha.subscribe("$share/alpha/shared/+/events");
+            beta.subscribe("$share/beta/" + topic);
+
+            try (MqttTestClient publisher = connectMqtt("shared-groups-pub")) {
+                publisher.publish(topic, payload);
+            }
+
+            alpha.assertNextPublish(topic, payload);
+            beta.assertNextPublish(topic, payload);
+        }
+    }
+
+    /**
+     * As documented for AWS IoT: a share name is required and is at most 128 characters. Paho refuses a
+     * + or # in it before sending, so {@code IotMqttBrokerServiceTest} covers those.
+     */
+    @Test
+    void subscribeRefusesASharedSubscriptionWithoutAValidShareName() throws Exception {
+        List<String> invalid = List.of(
+                "$share/devices",
+                "$share//devices/#",
+                "$share/" + "s".repeat(129) + "/devices/#");
+
+        try (MqttTestClient client = connectMqtt("shared-invalid")) {
+            for (String filter : invalid) {
+                assertThrows(MqttException.class, () -> client.subscribe(filter), filter);
+            }
+            client.subscribe("$share/" + "s".repeat(128) + "/devices/#");
+        }
+    }
+
     /** Measured on AWS IoT: a data plane Publish reaches every matching subscriber and runs the matching rule once. */
     @Test
     void dataPlanePublishReachesAWildcardSubscriberAndFiresItsRuleOnce() throws Exception {
@@ -229,7 +313,7 @@ class IotMqttEnabledIntegrationTest {
             assertFalse(received.retained(), "a live copy carries RETAIN 0");
             List<JsonNode> fired = awaitMessages(queueUrl, 1);
             assertEquals(1, fired.size(), "the rule fired once: " + fired);
-            assertEquals("on", fired.get(0).path("cmd").asText());
+            assertEquals("on", fired.get(0).path("cmd").asString());
         } finally {
             deleteRule(rule);
         }
@@ -386,8 +470,8 @@ class IotMqttEnabledIntegrationTest {
             MqttPublish accepted = subscriber.takePublish();
             JsonNode payload = readJson(accepted.payload());
             assertEquals("$aws/things/phase7Thing/shadow/update/accepted", accepted.topic());
-            assertEquals("blue", payload.path("state").path("desired").path("color").asText());
-            assertEquals("token-1", payload.path("clientToken").asText());
+            assertEquals("blue", payload.path("state").path("desired").path("color").asString());
+            assertEquals("token-1", payload.path("clientToken").asString());
         }
     }
 
@@ -405,8 +489,8 @@ class IotMqttEnabledIntegrationTest {
             MqttPublish accepted = subscriber.takePublish();
             JsonNode payload = readJson(accepted.payload());
             assertEquals("$aws/things/phase7Mqtt5Thing/shadow/update/accepted", accepted.topic());
-            assertEquals("purple", payload.path("state").path("desired").path("color").asText());
-            assertEquals("mqtt5-token", payload.path("clientToken").asText());
+            assertEquals("purple", payload.path("state").path("desired").path("color").asString());
+            assertEquals("mqtt5-token", payload.path("clientToken").asString());
         }
     }
 
@@ -425,7 +509,7 @@ class IotMqttEnabledIntegrationTest {
             assertEquals("$aws/things/phase7Thing/shadow/update/rejected", rejected.topic());
             assertEquals(400, payload.path("code").asInt());
             assertTrue(payload.path("code").isInt(), payload.toString());
-            assertEquals("Invalid JSON", payload.path("message").asText());
+            assertEquals("Invalid JSON", payload.path("message").asString());
         }
     }
 
@@ -443,7 +527,7 @@ class IotMqttEnabledIntegrationTest {
                 JsonNode getPayload = readJson(getAccepted.payload());
                 assertEquals("$aws/things/phase7GetDelete/shadow/get/accepted", getAccepted.topic());
                 assertTrue(getPayload.path("state").path("reported").path("online").asBoolean());
-                assertEquals("get-token", getPayload.path("clientToken").asText());
+                assertEquals("get-token", getPayload.path("clientToken").asString());
 
                 publisher.publish("$aws/things/phase7GetDelete/shadow/delete", json("{\"clientToken\":\"delete-token\"}"));
                 MqttPublish deleteAccepted = subscriber.takePublish();
@@ -451,7 +535,7 @@ class IotMqttEnabledIntegrationTest {
                 assertEquals("$aws/things/phase7GetDelete/shadow/delete/accepted", deleteAccepted.topic());
                 assertEquals(getPayload.path("version").asLong(), deletePayload.path("version").asLong());
                 assertTrue(deletePayload.path("timestamp").isNumber(), deletePayload.toString());
-                assertEquals("delete-token", deletePayload.path("clientToken").asText());
+                assertEquals("delete-token", deletePayload.path("clientToken").asString());
                 assertTrue(deletePayload.path("state").isMissingNode(), deletePayload.toString());
             }
         }
@@ -483,9 +567,9 @@ class IotMqttEnabledIntegrationTest {
                 JsonNode deltaPayload = readJson(delta.payload());
                 assertEquals("$aws/things/phase7Documents/shadow/update/documents", documents.topic());
                 assertEquals("$aws/things/phase7Documents/shadow/update/delta", delta.topic());
-                assertEquals("red", documentsPayload.path("previous").path("state").path("reported").path("color").asText());
-                assertEquals("blue", documentsPayload.path("current").path("state").path("desired").path("color").asText());
-                assertEquals("blue", deltaPayload.path("state").path("color").asText());
+                assertEquals("red", documentsPayload.path("previous").path("state").path("reported").path("color").asString());
+                assertEquals("blue", documentsPayload.path("current").path("state").path("desired").path("color").asString());
+                assertEquals("blue", deltaPayload.path("state").path("color").asString());
             }
         }
     }
@@ -508,15 +592,15 @@ class IotMqttEnabledIntegrationTest {
                 MqttPublish updateAccepted = subscriber.takePublish();
                 JsonNode updatePayload = readJson(updateAccepted.payload());
                 assertEquals(updateTopic + "/accepted", updateAccepted.topic());
-                assertEquals("auto", updatePayload.path("state").path("desired").path("mode").asText());
-                assertEquals("named-update", updatePayload.path("clientToken").asText());
+                assertEquals("auto", updatePayload.path("state").path("desired").path("mode").asString());
+                assertEquals("named-update", updatePayload.path("clientToken").asString());
 
                 publisher.publish(getTopic, json("{\"clientToken\":\"named-get\"}"));
                 MqttPublish getAccepted = subscriber.takePublish();
                 JsonNode getPayload = readJson(getAccepted.payload());
                 assertEquals(getTopic + "/accepted", getAccepted.topic());
-                assertEquals("auto", getPayload.path("state").path("desired").path("mode").asText());
-                assertEquals("named-get", getPayload.path("clientToken").asText());
+                assertEquals("auto", getPayload.path("state").path("desired").path("mode").asString());
+                assertEquals("named-get", getPayload.path("clientToken").asString());
             }
         }
     }
@@ -610,9 +694,9 @@ class IotMqttEnabledIntegrationTest {
             List<String> bodies = receiveMessages(queueUrl);
             assertEquals(1, bodies.size(), "one message per matching update: " + bodies);
             JsonNode message = OBJECT_MAPPER.readTree(bodies.get(0));
-            assertEquals("$aws/things/" + thing + "/shadow/name/building/update/accepted", message.path("topic").asText());
-            assertEquals("N/A", message.path("cid").asText());
-            assertEquals("x:inbound", message.path("clientToken").asText());
+            assertEquals("$aws/things/" + thing + "/shadow/name/building/update/accepted", message.path("topic").asString());
+            assertEquals("N/A", message.path("cid").asString());
+            assertEquals("x:inbound", message.path("clientToken").asString());
             assertEquals(21, message.at("/state/desired/temp").asInt());
             assertTrue(message.at("/metadata/desired/temp/timestamp").isNumber(), message.toString());
             assertEquals(1, message.path("version").asInt());
@@ -643,9 +727,9 @@ class IotMqttEnabledIntegrationTest {
             List<String> bodies = awaitMessages(queueUrl);
             assertEquals(1, bodies.size(), "one message per matching update: " + bodies);
             JsonNode message = OBJECT_MAPPER.readTree(bodies.get(0));
-            assertEquals("$aws/things/" + thing + "/shadow/name/building/update/accepted", message.path("topic").asText());
-            assertEquals("N/A", message.path("cid").asText());
-            assertEquals("x:inbound", message.path("clientToken").asText());
+            assertEquals("$aws/things/" + thing + "/shadow/name/building/update/accepted", message.path("topic").asString());
+            assertEquals("N/A", message.path("cid").asString());
+            assertEquals("x:inbound", message.path("clientToken").asString());
             assertEquals(21, message.at("/state/desired/temp").asInt());
             assertEquals(2, message.path("version").asInt());
             assertEquals(List.of(), receiveMessages(queueUrl), "a nonmatching clientToken reaches no rule");
@@ -676,7 +760,7 @@ class IotMqttEnabledIntegrationTest {
             Map<String, JsonNode> byTopic = new HashMap<>();
             for (String body : receiveMessages(queueUrl)) {
                 JsonNode message = OBJECT_MAPPER.readTree(body);
-                byTopic.put(message.path("topic").asText(), message);
+                byTopic.put(message.path("topic").asString(), message);
             }
             JsonNode updated = byTopic.get("$aws/things/" + thing + "/shadow/update/accepted");
             JsonNode deleted = byTopic.get("$aws/things/" + thing + "/shadow/delete/accepted");
@@ -713,18 +797,18 @@ class IotMqttEnabledIntegrationTest {
             assertEquals(2, messages.size(), "only the tklocal client's two events: " + messages);
             Map<String, JsonNode> byType = new HashMap<>();
             for (JsonNode message : messages) {
-                assertEquals(clientId, message.path("clientId").asText(), message.toString());
-                byType.put(message.path("eventType").asText(), message);
+                assertEquals(clientId, message.path("clientId").asString(), message.toString());
+                byType.put(message.path("eventType").asString(), message);
             }
             JsonNode connected = byType.get("connected");
             JsonNode disconnected = byType.get("disconnected");
             assertEquals(Set.of("connected", "disconnected"), byType.keySet());
-            assertEquals(connected.path("sessionIdentifier").asText(), disconnected.path("sessionIdentifier").asText());
+            assertEquals(connected.path("sessionIdentifier").asString(), disconnected.path("sessionIdentifier").asString());
             assertEquals(0, connected.path("versionNumber").asLong());
             assertEquals(0, disconnected.path("versionNumber").asLong());
-            assertEquals("127.0.0.1", connected.path("ipAddress").asText());
+            assertEquals("127.0.0.1", connected.path("ipAddress").asString());
             assertTrue(disconnected.path("clientInitiatedDisconnect").asBoolean(), disconnected.toString());
-            assertEquals("CLIENT_INITIATED_DISCONNECT", disconnected.path("disconnectReason").asText());
+            assertEquals("CLIENT_INITIATED_DISCONNECT", disconnected.path("disconnectReason").asString());
         } finally {
             deleteRule(connectedRule);
             deleteRule(disconnectedRule);
@@ -745,7 +829,7 @@ class IotMqttEnabledIntegrationTest {
             JsonNode payload = readJson(received.payload());
             assertEquals(accepted, received.topic());
             assertEquals(21, payload.at("/state/desired/temp").asInt());
-            assertEquals("rest-token", payload.path("clientToken").asText());
+            assertEquals("rest-token", payload.path("clientToken").asString());
             assertEquals(1, payload.path("version").asInt());
         }
     }
@@ -764,8 +848,8 @@ class IotMqttEnabledIntegrationTest {
             List<JsonNode> messages = awaitMessages(queueUrl, 1);
             assertEquals(1, messages.size(), messages.toString());
             JsonNode disconnected = messages.get(0);
-            assertEquals(clientId, disconnected.path("clientId").asText());
-            assertEquals("CONNECTION_LOST", disconnected.path("disconnectReason").asText());
+            assertEquals(clientId, disconnected.path("clientId").asString());
+            assertEquals("CONNECTION_LOST", disconnected.path("disconnectReason").asString());
             assertTrue(disconnected.path("clientInitiatedDisconnect").isBoolean(), disconnected.toString());
             assertFalse(disconnected.path("clientInitiatedDisconnect").asBoolean());
         } finally {
@@ -784,8 +868,8 @@ class IotMqttEnabledIntegrationTest {
 
             assertEquals(1, messages.size(), messages.toString());
             JsonNode disconnected = messages.get(0);
-            assertEquals("tklocal-silent-" + suffix, disconnected.path("clientId").asText());
-            assertEquals("MQTT_KEEP_ALIVE_TIMEOUT", disconnected.path("disconnectReason").asText());
+            assertEquals("tklocal-silent-" + suffix, disconnected.path("clientId").asString());
+            assertEquals("MQTT_KEEP_ALIVE_TIMEOUT", disconnected.path("disconnectReason").asString());
             assertTrue(disconnected.path("clientInitiatedDisconnect").isBoolean(), disconnected.toString());
             assertFalse(disconnected.path("clientInitiatedDisconnect").asBoolean());
         } finally {
@@ -811,11 +895,141 @@ class IotMqttEnabledIntegrationTest {
 
             List<JsonNode> messages = awaitMessages(queueUrl, 1);
             assertEquals(1, messages.size(), messages.toString());
-            assertEquals("CONNECTION_LOST", messages.get(0).path("disconnectReason").asText());
+            assertEquals("CONNECTION_LOST", messages.get(0).path("disconnectReason").asString());
             assertFalse(messages.get(0).path("clientInitiatedDisconnect").asBoolean());
         } finally {
             deleteRule(disconnectedRule);
         }
+    }
+
+    @Test
+    void persistentSessionResumesItsSubscriptionsAndReceivesTheQos1MessagesQueuedWhileOffline() throws Exception {
+        String clientId = uniqueClientId("persistent");
+        String topic = "devices/" + clientId + "/commands";
+        try (MqttTestClient device = MqttTestClient.connect(clientId, false)) {
+            assertFalse(device.sessionPresent());
+            device.subscribe(topic, 1);
+        }
+        awaitSessionsEnded(clientId, 1);
+
+        try (MqttTestClient publisher = connectMqtt("persistent-pub")) {
+            publisher.publish(topic, json("{\"seq\":0}"), 0);
+            publisher.publish(topic, json("{\"seq\":1}"), 1);
+        }
+
+        try (MqttTestClient device = MqttTestClient.connect(clientId, false)) {
+            assertTrue(device.sessionPresent());
+            MqttPublish queued = device.takePublish();
+            assertEquals(topic, queued.topic());
+            assertArrayEquals(json("{\"seq\":1}"), queued.payload());
+            assertEquals(1, queued.qos());
+
+            try (MqttTestClient publisher = connectMqtt("persistent-live-pub")) {
+                publisher.publish(topic, json("{\"seq\":2}"), 1);
+            }
+            device.assertNextPublish(topic, json("{\"seq\":2}"));
+        }
+    }
+
+    @Test
+    void cleanSessionConnectDiscardsThePersistentSession() throws Exception {
+        String clientId = uniqueClientId("persistent-discarded");
+        String topic = "devices/" + clientId + "/commands";
+        try (MqttTestClient device = MqttTestClient.connect(clientId, false)) {
+            device.subscribe(topic, 1);
+        }
+        awaitSessionsEnded(clientId, 1);
+        try (MqttTestClient publisher = connectMqtt("persistent-discarded-pub")) {
+            publisher.publish(topic, json("{}"), 1);
+        }
+
+        byte[] marker = json("{\"marker\":true}");
+        try (MqttTestClient device = MqttTestClient.connect(clientId, true)) {
+            assertFalse(device.sessionPresent());
+            device.subscribe(topic, 1);
+            try (MqttTestClient publisher = connectMqtt("persistent-discarded-pub")) {
+                publisher.publish(topic, marker, 1);
+            }
+            device.assertNextPublish(topic, marker);
+        }
+        awaitSessionsEnded(clientId, 2);
+
+        String markerTopic = "devices/" + clientId + "/marker";
+        try (MqttTestClient device = MqttTestClient.connect(clientId, false)) {
+            assertFalse(device.sessionPresent());
+            device.subscribe(markerTopic, 1);
+            try (MqttTestClient publisher = connectMqtt("persistent-discarded-pub")) {
+                publisher.publish(topic, json("{}"), 1);
+                publisher.publish(markerTopic, marker, 1);
+            }
+            device.assertNextPublish(markerTopic, marker);
+        }
+    }
+
+    @Test
+    void listSubscriptionsReportsADisconnectedPersistentSession() throws Exception {
+        String clientId = uniqueClientId("persistent-listed");
+        String topic = "devices/" + clientId + "/commands";
+        try (MqttTestClient device = MqttTestClient.connect(clientId, false)) {
+            device.subscribe(topic, 1);
+        }
+        awaitSessionsEnded(clientId, 1);
+
+        given()
+        .when()
+            .get("/connections/{clientId}/subscriptions", clientId)
+        .then()
+            .statusCode(200)
+            .body("subscriptions[0].topicFilter", equalTo(topic));
+
+        MqttTestClient.connect(clientId, true).close();
+        awaitSessionsEnded(clientId, 2);
+
+        given()
+        .when()
+            .get("/connections/{clientId}/subscriptions", clientId)
+        .then()
+            .statusCode(404)
+            .body("__type", equalTo("ResourceNotFoundException"));
+    }
+
+    @Test
+    void mqtt5SessionWithAnExpiryIntervalResumesWithItsQueuedMessages() throws Exception {
+        String clientId = uniqueClientId("mqtt5-persistent");
+        String topic = "devices/" + clientId + "/commands";
+        try (Mqtt5TestClient device = Mqtt5TestClient.connect(clientId, false, 60L)) {
+            assertFalse(device.sessionPresent());
+            device.subscribe(topic, 1);
+        }
+        awaitSessionsEnded(clientId, 1);
+        try (MqttTestClient publisher = connectMqtt("mqtt5-persistent-pub")) {
+            publisher.publish(topic, json("{}"), 1);
+        }
+
+        try (Mqtt5TestClient device = Mqtt5TestClient.connect(clientId, false, 60L)) {
+            assertTrue(device.sessionPresent());
+            MqttPublish queued = device.takePublish();
+            assertEquals(topic, queued.topic());
+            assertEquals(1, queued.qos());
+        }
+    }
+
+    @Test
+    void mqtt5SessionWithoutAnExpiryIntervalEndsWithItsConnection() throws Exception {
+        String clientId = uniqueClientId("mqtt5-ephemeral");
+        try (Mqtt5TestClient device = Mqtt5TestClient.connect(clientId, false, null)) {
+            device.subscribe("devices/" + clientId + "/commands", 1);
+        }
+        awaitSessionsEnded(clientId, 1);
+
+        try (Mqtt5TestClient device = Mqtt5TestClient.connect(clientId, false, null)) {
+            assertFalse(device.sessionPresent());
+        }
+    }
+
+    private void awaitSessionsEnded(String clientId, int count) throws InterruptedException {
+        String topic = "$aws/events/presence/disconnected/" + clientId;
+        awaitPublishedEvents(event -> topic.equals(event.topic()), count, "MQTT session of " + clientId + " did not end");
     }
 
     private String createQueue(String queueName) {
@@ -951,16 +1165,20 @@ class IotMqttEnabledIntegrationTest {
     }
 
     private void awaitPublishedEvent(String topic, byte[] payload) throws InterruptedException {
+        awaitPublishedEvents(event -> topic.equals(event.topic()) && Arrays.equals(payload, event.payload()), 1,
+                "MQTT publish event was not recorded");
+    }
+
+    private void awaitPublishedEvents(Predicate<IotPublishEvent> matches, int count, String failure)
+            throws InterruptedException {
         Instant deadline = Instant.now().plus(Duration.ofSeconds(2));
         while (Instant.now().isBefore(deadline)) {
-            boolean found = eventRecorder.recentEvents().stream()
-                    .anyMatch(event -> topic.equals(event.topic()) && Arrays.equals(payload, event.payload()));
-            if (found) {
+            if (eventRecorder.recentEvents().stream().filter(matches).count() >= count) {
                 return;
             }
             Thread.sleep(25);
         }
-        throw new AssertionError("MQTT publish event was not recorded");
+        throw new AssertionError(failure);
     }
 
     /** An MQTT 3.1.1 CONNECT over a plain socket, so the test decides exactly which packets follow it. */
@@ -997,12 +1215,17 @@ class IotMqttEnabledIntegrationTest {
     private static final class MqttTestClient implements AutoCloseable {
         private final MqttClient client;
         private final BlockingQueue<MqttPublish> publishes = new LinkedBlockingQueue<>();
+        private boolean sessionPresent;
 
         private MqttTestClient(MqttClient client) {
             this.client = client;
         }
 
         static MqttTestClient connect(String clientId) throws MqttException {
+            return connect(clientId, true);
+        }
+
+        static MqttTestClient connect(String clientId, boolean cleanSession) throws MqttException {
             MqttClient client = new MqttClient(BROKER_URI, clientId, new MemoryPersistence());
             client.setTimeToWait(10_000);
             MqttTestClient testClient = new MqttTestClient(client);
@@ -1020,12 +1243,16 @@ class IotMqttEnabledIntegrationTest {
                 public void deliveryComplete(IMqttDeliveryToken token) {
                 }
             });
-            client.connect(connectOptions());
+            testClient.sessionPresent = client.connectWithResult(connectOptions(cleanSession)).getSessionPresent();
             return testClient;
         }
 
         boolean isConnected() {
             return client.isConnected();
+        }
+
+        boolean sessionPresent() {
+            return sessionPresent;
         }
 
         void subscribe(String topic) throws MqttException {
@@ -1047,6 +1274,22 @@ class IotMqttEnabledIntegrationTest {
         MqttPublish takePublish() throws InterruptedException {
             return Optional.ofNullable(publishes.poll(2, TimeUnit.SECONDS))
                     .orElseThrow(() -> new AssertionError("No MQTT publish received"));
+        }
+
+        /** Every publish before the first one on {@code markerTopic}, which is consumed. */
+        List<MqttPublish> takePublishesUntil(String markerTopic) throws InterruptedException {
+            List<MqttPublish> taken = new ArrayList<>();
+            MqttPublish next;
+            while (!(next = takePublish()).topic().equals(markerTopic)) {
+                taken.add(next);
+            }
+            return taken;
+        }
+
+        void assertNextPublish(String topic, byte[] payload) throws InterruptedException {
+            MqttPublish next = takePublish();
+            assertEquals(topic, next.topic());
+            assertArrayEquals(payload, next.payload());
         }
 
         void awaitDisconnected() throws InterruptedException {
@@ -1074,9 +1317,9 @@ class IotMqttEnabledIntegrationTest {
             client.close();
         }
 
-        private static MqttConnectOptions connectOptions() {
+        private static MqttConnectOptions connectOptions(boolean cleanSession) {
             MqttConnectOptions options = new MqttConnectOptions();
-            options.setCleanSession(true);
+            options.setCleanSession(cleanSession);
             options.setConnectionTimeout(2);
             options.setKeepAliveInterval(60);
             options.setAutomaticReconnect(false);
@@ -1087,12 +1330,18 @@ class IotMqttEnabledIntegrationTest {
     private static final class Mqtt5TestClient implements AutoCloseable {
         private final org.eclipse.paho.mqttv5.client.MqttClient client;
         private final BlockingQueue<MqttPublish> publishes = new LinkedBlockingQueue<>();
+        private boolean sessionPresent;
 
         private Mqtt5TestClient(org.eclipse.paho.mqttv5.client.MqttClient client) {
             this.client = client;
         }
 
         static Mqtt5TestClient connect(String clientId) throws org.eclipse.paho.mqttv5.common.MqttException {
+            return connect(clientId, true, null);
+        }
+
+        static Mqtt5TestClient connect(String clientId, boolean cleanStart, Long sessionExpiryInterval)
+                throws org.eclipse.paho.mqttv5.common.MqttException {
             org.eclipse.paho.mqttv5.client.MqttClient client =
                     new org.eclipse.paho.mqttv5.client.MqttClient(BROKER_URI, clientId, null);
             Mqtt5TestClient testClient = new Mqtt5TestClient(client);
@@ -1124,7 +1373,8 @@ class IotMqttEnabledIntegrationTest {
                 }
             });
             client.setTimeToWait(10_000);
-            client.connect(connectOptions());
+            testClient.sessionPresent = client.connectWithResult(connectOptions(cleanStart, sessionExpiryInterval))
+                    .getSessionPresent();
             return testClient;
         }
 
@@ -1132,8 +1382,16 @@ class IotMqttEnabledIntegrationTest {
             return client.isConnected();
         }
 
+        boolean sessionPresent() {
+            return sessionPresent;
+        }
+
         void subscribe(String topic) throws org.eclipse.paho.mqttv5.common.MqttException {
-            client.subscribe(topic, 0);
+            subscribe(topic, 0);
+        }
+
+        void subscribe(String topic, int qos) throws org.eclipse.paho.mqttv5.common.MqttException {
+            client.subscribe(topic, qos);
         }
 
         void publish(String topic, byte[] payload) throws org.eclipse.paho.mqttv5.common.MqttException {
@@ -1161,10 +1419,11 @@ class IotMqttEnabledIntegrationTest {
             client.close();
         }
 
-        private static MqttConnectionOptions connectOptions() {
+        private static MqttConnectionOptions connectOptions(boolean cleanStart, Long sessionExpiryInterval) {
             MqttConnectionOptions options =
                     new MqttConnectionOptions();
-            options.setCleanStart(true);
+            options.setCleanStart(cleanStart);
+            options.setSessionExpiryInterval(sessionExpiryInterval);
             options.setConnectionTimeout(2);
             options.setKeepAliveInterval(60);
             options.setAutomaticReconnect(false);

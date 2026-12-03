@@ -1,13 +1,12 @@
 package io.floci.aws.services.emrserverless;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.PullImageResultCallback;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.PushResponseItem;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.AwsTestClients;
 import io.floci.aws.testing.DockerAvailability;
 import io.floci.aws.testing.PartitionCleanup;
@@ -21,12 +20,15 @@ import jakarta.inject.Inject;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.ecr.EcrClient;
 import software.amazon.awssdk.services.s3.S3Client;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.Map;
 import java.util.UUID;
@@ -55,6 +57,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @QuarkusTest
 @TestProfile(EmrServerlessCustomImageNightlyIntegrationTest.Profile.class)
 @EnabledIfSystemProperty(named = "nightly.checks.enabled", matches = "true")
+// Bounded waits: two pushes of up to thirty minutes each and five job runs of up to five minutes each, 85 minutes, past
+// the default two; with its setup's 21, the Nightly checks job's timeout counts them.
+@Timeout(value = 85, unit = TimeUnit.MINUTES)
 class EmrServerlessCustomImageNightlyIntegrationTest {
 
     /**
@@ -79,7 +84,7 @@ class EmrServerlessCustomImageNightlyIntegrationTest {
     private static final String TAG = "7.5.0";
     // The release's EMR Serverless image, which the runner's default template names and a custom image is built on.
     private static final String BASE_IMAGE = "public.ecr.aws/emr-serverless/spark/emr-7.5.0:latest";
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = JacksonConfig.jsonMapper();
 
     @RegisterExtension
     final PartitionCleanup cleanup = new PartitionCleanup();
@@ -97,7 +102,9 @@ class EmrServerlessCustomImageNightlyIntegrationTest {
         RestAssuredJsonUtils.configureAwsContentTypes();
     }
 
+    // The base image's pull alone may take its twenty minutes.
     @BeforeEach
+    @Timeout(value = 21, unit = TimeUnit.MINUTES)
     void setUp() throws InterruptedException {
         // Enabled, the check needs Docker: without a daemon it fails rather than pass having run nothing.
         assertTrue(DockerAvailability.isAvailable(), "the nightly check needs a Docker daemon");

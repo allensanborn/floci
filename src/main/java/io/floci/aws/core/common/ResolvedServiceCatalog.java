@@ -1,6 +1,7 @@
 package io.floci.aws.core.common;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.storage.StorageCatalog;
 import io.floci.aws.services.accessanalyzer.AccessAnalyzerController;
 import io.floci.aws.services.account.AccountController;
 import io.floci.aws.services.amazonmq.AmazonMqController;
@@ -29,12 +30,14 @@ import io.floci.aws.services.cloudfront.CloudFrontController;
 import io.floci.aws.services.cloudfront.CloudFrontKeyValueStoreController;
 import io.floci.aws.services.cloudfront.CloudFrontServingController;
 import io.floci.aws.services.cloudwatch.metrics.OtlpMetricsController;
+import io.floci.aws.services.cloudwatch.metrics.PromQlController;
 import io.floci.aws.services.codeartifact.CodeArtifactController;
 import io.floci.aws.services.codeartifact.CodeArtifactMavenController;
 import io.floci.aws.services.codeartifact.CodeArtifactPypiController;
 import io.floci.aws.services.codegurureviewer.CodeGuruReviewerController;
 import io.floci.aws.services.cognito.CognitoOAuthController;
 import io.floci.aws.services.cognito.CognitoWellKnownController;
+import io.floci.aws.services.cognitoidentity.CognitoIdentityWellKnownController;
 import io.floci.aws.services.connect.ConnectController;
 import io.floci.aws.services.controlcatalog.ControlCatalogController;
 import io.floci.aws.services.controltower.ControlTowerControlController;
@@ -55,6 +58,8 @@ import io.floci.aws.services.iot.IotController;
 import io.floci.aws.services.iot.IotDataController;
 import io.floci.aws.services.iot.IotDomainConfigurationController;
 import io.floci.aws.services.iot.IotFleetIndexingController;
+import io.floci.aws.services.iot.IotLoggingController;
+import io.floci.aws.services.kinesisvideo.KinesisVideoController;
 import io.floci.aws.services.lakeformation.LakeFormationController;
 import io.floci.aws.services.lambda.LambdaController;
 import io.floci.aws.services.lambda.durable.DurableExecutionController;
@@ -124,7 +129,7 @@ import java.util.Optional;
 import java.util.Set;
 
 @ApplicationScoped
-public class ResolvedServiceCatalog {
+public class ResolvedServiceCatalog implements StorageCatalog {
 
     /**
      * Signing scopes that share another service's IAM namespace. S3 Express One Zone clients sign
@@ -313,7 +318,8 @@ public class ResolvedServiceCatalog {
                         config.storage().services().cloudwatchmetrics().flushIntervalMs(), AwsNamespaces.CW, ServiceProtocol.QUERY,
                         protocols(ServiceProtocol.QUERY, ServiceProtocol.JSON, ServiceProtocol.CBOR),
                         Set.of("GraniteServiceVersion20100801."), Set.of("monitoring"),
-                        Set.of("GraniteServiceVersion20100801"), Set.of(OtlpMetricsController.class), "CloudWatchVersion20130116."),
+                        Set.of("GraniteServiceVersion20100801"),
+                        Set.of(OtlpMetricsController.class, PromQlController.class), "CloudWatchVersion20130116."),
                 descriptor("paymentcryptography", "paymentcryptography",
                         config.services().paymentcryptography().enabled(), true,
                         "paymentcryptography",
@@ -593,6 +599,10 @@ public class ResolvedServiceCatalog {
                 descriptor("macie2", "macie2", config.services().macie2().enabled(), true,
                         "macie2", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
                         protocols(ServiceProtocol.REST_JSON), Set.of(), Set.of("macie2"), Set.of(), Set.of(MacieController.class)),
+                descriptor("kinesisvideo", "kinesisvideo", config.services().kinesisvideo().enabled(), true,
+                        "kinesisvideo", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
+                        protocols(ServiceProtocol.REST_JSON), Set.of(), Set.of("kinesisvideo"), Set.of(),
+                        Set.of(KinesisVideoController.class)),
                 descriptor("account", "account", config.services().account().enabled(), true,
                         "account", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
                         protocols(ServiceProtocol.REST_JSON), Set.of(), Set.of("account"), Set.of(), Set.of(AccountController.class)),
@@ -654,7 +664,12 @@ public class ResolvedServiceCatalog {
                 descriptor("ec2messages", "ec2messages", config.services().ssm().enabled(), false,
                         null, null, 5000L, null, ServiceProtocol.JSON,
                         protocols(ServiceProtocol.JSON),
-                        Set.of("AmazonSSMMessageDeliveryService."), Set.of("ec2messages"), Set.of(), Set.of()),
+                        Set.of("AmazonSSMMessageDeliveryService.", "EC2WindowsMessageDeliveryService."),
+                        Set.of("ec2messages"), Set.of(), Set.of()),
+                descriptor("ssmmessages", "ssmmessages", config.services().ssm().enabled(), false,
+                        null, null, 5000L, null, ServiceProtocol.REST_JSON,
+                        protocols(ServiceProtocol.REST_JSON),
+                        Set.of(), Set.of("ssmmessages"), Set.of(), Set.of()),
                 descriptor("ec2-instance-connect", "ec2-instance-connect", config.services().ec2instanceconnect().enabled(), false,
                         null, null, 5000L, null, ServiceProtocol.JSON,
                         protocols(ServiceProtocol.JSON),
@@ -664,7 +679,7 @@ public class ResolvedServiceCatalog {
                         protocols(ServiceProtocol.JSON),
                         Set.of("TransferService."), Set.of("transfer"), Set.of(), Set.of()),
                 descriptor("route53", "route53", config.services().route53().enabled(), true,
-                        "route53", config.storage().mode(), 5000L, null, ServiceProtocol.REST_XML,
+                        "route53", config.storage().mode(), 5000L, AwsNamespaces.ROUTE53, ServiceProtocol.REST_XML,
                         protocols(ServiceProtocol.REST_XML),
                         Set.of(), Set.of("route53"), Set.of(), Set.of(Route53Controller.class)),
                 descriptor("textract", "textract", config.services().textract().enabled(), true,
@@ -755,7 +770,8 @@ public class ResolvedServiceCatalog {
                         // signs under its own name while IotController serves its /things/*/jobs routes
                         Set.of(), Set.of("iot", "execute-api", "iot-jobs-data"), Set.of(),
                         Set.of(IotController.class, IotDomainConfigurationController.class,
-                                IotAuthorizerController.class, IotFleetIndexingController.class)),
+                                IotAuthorizerController.class, IotFleetIndexingController.class,
+                                IotLoggingController.class)),
                 descriptor("iotdata", "iotdata", config.services().iotdata().enabled(), true,
                         "iot", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
                         protocols(ServiceProtocol.REST_JSON),
@@ -810,7 +826,8 @@ public class ResolvedServiceCatalog {
                         config.services().cognitoidentity().enabled(), true,
                         "cognitoidentity", config.storage().mode(), 5000L, null, ServiceProtocol.JSON,
                         protocols(ServiceProtocol.JSON),
-                        Set.of("AWSCognitoIdentityService."), Set.of("cognito-identity"), Set.of(), Set.of()),
+                        Set.of("AWSCognitoIdentityService."), Set.of("cognito-identity"), Set.of(),
+                        Set.of(CognitoIdentityWellKnownController.class)),
                 descriptor("globalaccelerator", "globalaccelerator",
                         config.services().globalaccelerator().enabled(), true,
                         "globalaccelerator", config.storage().mode(), 5000L, null, ServiceProtocol.JSON,
@@ -948,6 +965,14 @@ public class ResolvedServiceCatalog {
 
     public List<ServiceDescriptor> allStatusDescriptors() {
         return catalog.allStatusDescriptors();
+    }
+
+    @Override
+    public List<StoredService> storedServices() {
+        return all().stream()
+                .filter(d -> d.enabled() && d.supportsStorage())
+                .map(d -> new StoredService(d.storageKey(), d.storageMode()))
+                .toList();
     }
 
     private static ServiceDescriptor descriptor(

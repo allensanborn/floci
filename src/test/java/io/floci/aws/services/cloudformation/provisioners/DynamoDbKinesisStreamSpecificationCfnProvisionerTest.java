@@ -1,8 +1,8 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
@@ -16,17 +16,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashMap;
 import java.util.List;
 
+import static io.floci.aws.services.cloudformation.provisioners.DynamoDbCreateCalls.onDemandCreate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -49,17 +50,20 @@ class DynamoDbKinesisStreamSpecificationCfnProvisionerTest {
     private static final String OTHER_STREAM_ARN = "arn:aws:kinesis:us-east-1:000000000000:stream/orders-audit";
     private static final String MILLISECOND = KinesisStreamingDestination.PRECISION_MILLISECOND;
     private static final String MICROSECOND = KinesisStreamingDestination.PRECISION_MICROSECOND;
-    private static final String DECLARED = "{\"TableName\":\"orders\",\"KinesisStreamSpecification\":"
+    private static final String DECLARED = "{\"TableName\":\"orders\","
+            + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":"
             + "{\"StreamArn\":\"" + STREAM_ARN + "\"}}";
-    private static final String DECLARED_MICROSECOND = "{\"TableName\":\"orders\",\"KinesisStreamSpecification\":"
+    private static final String DECLARED_MICROSECOND = "{\"TableName\":\"orders\","
+            + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":"
             + "{\"StreamArn\":\"" + STREAM_ARN + "\",\"ApproximateCreationDateTimePrecision\":\"MICROSECOND\"}}";
-    private static final String DECLARED_OTHER = "{\"TableName\":\"orders\",\"KinesisStreamSpecification\":"
+    private static final String DECLARED_OTHER = "{\"TableName\":\"orders\","
+            + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":"
             + "{\"StreamArn\":\"" + OTHER_STREAM_ARN + "\"}}";
-    private static final String UNDECLARED = "{\"TableName\":\"orders\"}";
+    private static final String UNDECLARED = "{\"TableName\":\"orders\",\"BillingMode\":\"PAY_PER_REQUEST\"}";
 
     private final DynamoDbService dynamoDb = mock(DynamoDbService.class);
     private final NativeDynamoDbTableService tableService = mock(NativeDynamoDbTableService.class);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private final NativeDynamoDbBackend backend =
             new NativeDynamoDbBackend(null, null, tableService, dynamoDb, null, null, mapper);
     private final DynamoDbCfnProvisioner provisioner = new DynamoDbCfnProvisioner(
@@ -69,7 +73,7 @@ class DynamoDbKinesisStreamSpecificationCfnProvisionerTest {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null ? null : node.asText();
+            return node == null ? null : JsonNodes.asText(node);
         });
         when(engine.resolveNode(any())).thenAnswer(inv -> inv.getArgument(0));
         return new ProvisionContext(engine, REGION, "000000000000", "my-stack");
@@ -113,13 +117,13 @@ class DynamoDbKinesisStreamSpecificationCfnProvisionerTest {
     }
 
     private void newTable() {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenReturn(table());
         when(dynamoDb.describeTable(TABLE_NAME, REGION)).thenReturn(table());
     }
 
     private void existingTable(TableDefinition current) {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenThrow(new AwsException("ResourceInUseException", "Table already exists", 400));
         when(dynamoDb.describeTable(TABLE_NAME, REGION)).thenReturn(current);
     }
@@ -154,28 +158,28 @@ class DynamoDbKinesisStreamSpecificationCfnProvisionerTest {
     @Test
     void blockWithoutAStreamArnFailsModelValidationBeforeTheTableIsCreated() throws Exception {
         StackResource r = resource();
-        JsonNode props = props("{\"TableName\":\"orders\",\"KinesisStreamSpecification\":{}}");
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":{}}");
         ProvisionContext ctx = ctx();
 
         AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));
 
         assertEquals("InvalidRequest", e.getErrorCode());
-        verify(dynamoDb, never()).createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(),
-                anyString());
+        onDemandCreate(verify(dynamoDb, never()));
     }
 
     @Test
     void unknownPrecisionFailsModelValidationBeforeTheTableIsCreated() throws Exception {
         StackResource r = resource();
-        JsonNode props = props("{\"TableName\":\"orders\",\"KinesisStreamSpecification\":"
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":"
                 + "{\"StreamArn\":\"" + STREAM_ARN + "\",\"ApproximateCreationDateTimePrecision\":\"SECOND\"}}");
         ProvisionContext ctx = ctx();
 
         AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));
 
         assertEquals("InvalidRequest", e.getErrorCode());
-        verify(dynamoDb, never()).createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(),
-                anyString());
+        onDemandCreate(verify(dynamoDb, never()));
     }
 
     @ParameterizedTest
@@ -183,7 +187,8 @@ class DynamoDbKinesisStreamSpecificationCfnProvisionerTest {
     void blockThatIsNotAnObjectFailsTemplateValidationBeforeTheTableIsCreated(String value, String found)
             throws Exception {
         StackResource r = resource();
-        JsonNode props = props("{\"TableName\":\"orders\",\"KinesisStreamSpecification\":" + value + "}");
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":" + value + "}");
         ProvisionContext ctx = ctx();
 
         AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));
@@ -198,7 +203,8 @@ class DynamoDbKinesisStreamSpecificationCfnProvisionerTest {
     void updateWithABlockThatIsNotAnObjectLeavesTheDeclaredDestinationActive() throws Exception {
         existingTable(table(active(STREAM_ARN, MILLISECOND)));
         StackResource r = existingResource();
-        JsonNode props = props("{\"TableName\":\"orders\",\"KinesisStreamSpecification\":\"off\"}");
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":\"off\"}");
         ProvisionContext ctx = updateCtx(DECLARED);
 
         assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));
@@ -232,7 +238,8 @@ class DynamoDbKinesisStreamSpecificationCfnProvisionerTest {
     void createWithAStreamNameInsteadOfItsArnFailsAsNotStabilizedAndDeletesTheTable() throws Exception {
         newTable();
         StackResource r = resource();
-        JsonNode props = props("{\"TableName\":\"orders\",\"KinesisStreamSpecification\":"
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":"
                 + "{\"StreamArn\":\"orders-events-stream-name-long-enough-1\"}}");
         ProvisionContext ctx = ctx();
 
@@ -253,7 +260,8 @@ class DynamoDbKinesisStreamSpecificationCfnProvisionerTest {
             throws Exception {
         newTable();
         StackResource r = resource();
-        JsonNode props = props("{\"TableName\":\"orders\",\"KinesisStreamSpecification\":"
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":"
                 + "{\"StreamArn\":\"" + streamArn + "\"}}");
         ProvisionContext ctx = ctx();
 
@@ -280,7 +288,8 @@ class DynamoDbKinesisStreamSpecificationCfnProvisionerTest {
     void updateDeclaringAStreamArnTheTableAlreadyForwardsToStillChecksIt() throws Exception {
         existingTable(table(active("events", MILLISECOND)));
         StackResource r = existingResource();
-        JsonNode props = props("{\"TableName\":\"orders\",\"KinesisStreamSpecification\":{\"StreamArn\":\"events\"}}");
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"KinesisStreamSpecification\":{\"StreamArn\":\"events\"}}");
         ProvisionContext ctx = updateCtx(UNDECLARED);
 
         AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));

@@ -6,12 +6,15 @@ import io.floci.aws.core.common.AwsQueryLists;
 import io.floci.aws.core.common.AwsQueryResponse;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
+import io.floci.aws.core.common.QueryConstraintCheck;
 import io.floci.aws.core.common.XmlBuilder;
 import io.floci.aws.services.cloudwatch.dashboards.CloudWatchDashboardsService;
 import io.floci.aws.services.cloudwatch.dashboards.model.Dashboard;
 import io.floci.aws.services.cloudwatch.metrics.model.Alarm;
+import io.floci.aws.services.cloudwatch.metrics.model.AlarmContributor;
 import io.floci.aws.services.cloudwatch.metrics.model.AlarmHistoryItem;
 import io.floci.aws.services.cloudwatch.metrics.model.AlarmMetricDataQuery;
+import io.floci.aws.services.cloudwatch.metrics.model.AlarmPromQlCriteria;
 import io.floci.aws.services.cloudwatch.metrics.model.CompositeAlarm;
 import io.floci.aws.services.cloudwatch.metrics.model.Dimension;
 import io.floci.aws.services.cloudwatch.metrics.model.MetricAlarm;
@@ -26,6 +29,7 @@ import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
 
+import java.math.BigInteger;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -78,6 +82,7 @@ public class CloudWatchMetricsQueryHandler {
             case "EnableAlarmActions" -> handleAlarmActions(params, region, true);
             case "SetAlarmState" -> handleSetAlarmState(params, region);
             case "DescribeAlarmHistory" -> handleDescribeAlarmHistory(params, region);
+            case "DescribeAlarmContributors" -> handleDescribeAlarmContributors(params, region);
             case "ListTagsForResource" -> handleListTagsForResource(params, region);
             case "TagResource" -> handleTagResource(params, region);
             case "UntagResource" -> handleUntagResource(params, region);
@@ -260,7 +265,20 @@ public class CloudWatchMetricsQueryHandler {
 
     private Response handlePutMetricAlarm(MultivaluedMap<String, String> params, String region) {
         MetricAlarm alarm = parseAlarm(params);
-        metricsService.putMetricAlarm(alarm, region);
+        String criteria = "EvaluationCriteria.PromQLCriteria.";
+        CloudWatchMetricsService.PromQlCriteria promQl = params.keySet().stream().anyMatch(k -> k.startsWith(criteria))
+                ? new CloudWatchMetricsService.PromQlCriteria(params.getFirst(criteria + "Query"),
+                        parseInteger(params, criteria + "PendingPeriod", "PendingPeriod", 0, 86400),
+                        parseInteger(params, criteria + "RecoveryPeriod", "RecoveryPeriod", 0, 86400))
+                : null;
+        Set<String> members = new HashSet<>();
+        for (String member : CloudWatchMetricsService.PROMQL_EXCLUDED_MEMBERS) {
+            if (params.containsKey(member) || params.keySet().stream().anyMatch(k -> k.startsWith(member + "."))) {
+                members.add(member);
+            }
+        }
+        metricsService.putMetricAlarm(alarm, region, new CloudWatchMetricsService.AlarmEvaluation(
+                parseInteger(params, "EvaluationInterval", "EvaluationInterval", 10, 3600), promQl, members));
         return Response.ok(AwsQueryResponse.envelopeNoResult("PutMetricAlarm", null)).build();
     }
 
@@ -368,7 +386,8 @@ public class CloudWatchMetricsQueryHandler {
 
     private Response handleDescribeAlarmHistory(MultivaluedMap<String, String> params, String region) {
         PaginatedResult<AlarmHistoryItem> page = metricsService.describeAlarmHistory(params.getFirst("AlarmName"),
-                alarmMembers(params, "AlarmTypes"), params.getFirst("HistoryItemType"),
+                params.getFirst("AlarmContributorId"), alarmMembers(params, "AlarmTypes"),
+                params.getFirst("HistoryItemType"),
                 parseInstant(params.getFirst("StartDate")), parseInstant(params.getFirst("EndDate")),
                 Pagination.parseMaxResults(params.getFirst("MaxRecords"), "MalformedInput"),
                 params.getFirst("NextToken"), params.getFirst("ScanBy"), region);
@@ -376,18 +395,50 @@ public class CloudWatchMetricsQueryHandler {
         for (AlarmHistoryItem item : page.items()) {
             xml.start("member")
                     .elem("AlarmName", item.alarmName())
+                    .elem("AlarmContributorId", item.alarmContributorId())
                     .elem("AlarmType", item.alarmType())
                     .elem("HistoryData", item.historyData())
                     .elem("HistoryItemType", item.historyItemType())
                     .elem("HistorySummary", item.historySummary())
-                    .elem("Timestamp", Instant.ofEpochMilli(item.timestamp()).toString())
-                    .end("member");
+                    .elem("Timestamp", Instant.ofEpochMilli(item.timestamp()).toString());
+            if (item.alarmContributorAttributes() != null) {
+                attributesXml(xml, "AlarmContributorAttributes", item.alarmContributorAttributes());
+            }
+            xml.end("member");
         }
         xml.end("AlarmHistoryItems");
         if (page.nextToken() != null) {
             xml.elem("NextToken", page.nextToken());
         }
         return Response.ok(AwsQueryResponse.envelope("DescribeAlarmHistory", AwsNamespaces.CW, xml.build())).build();
+    }
+
+    private Response handleDescribeAlarmContributors(MultivaluedMap<String, String> params, String region) {
+        List<AlarmContributor> contributors = metricsService.describeAlarmContributors(params.getFirst("AlarmName"),
+                params.getFirst("NextToken"), region);
+        XmlBuilder xml = new XmlBuilder().start("AlarmContributors");
+        for (AlarmContributor contributor : contributors) {
+            xml.start("member").elem("ContributorId", contributor.id());
+            attributesXml(xml, "ContributorAttributes", contributor.attributes());
+            // Required, and PromQL alarms give their contributors no reason, as their notifications carry none.
+            xml.elem("StateReason", "")
+                    .elem("StateTransitionedTimestamp", Instant.ofEpochMilli(contributor.transitionedAt()).toString())
+                    .end("member");
+        }
+        xml.end("AlarmContributors");
+        return Response.ok(AwsQueryResponse.envelope("DescribeAlarmContributors", AwsNamespaces.CW, xml.build()))
+                .build();
+    }
+
+    /**
+     * A contributor's attributes, a map, as the Query protocol writes one: an entry of a key and a value each. They are
+     * the labels of the series an alarm's query returned, which may carry what XML cannot, so they are cleaned.
+     */
+    private static void attributesXml(XmlBuilder xml, String element, Map<String, String> attributes) {
+        xml.start(element);
+        attributes.forEach((key, value) -> xml.start("entry").elem("key", XmlBuilder.cleaned(key))
+                .elem("value", XmlBuilder.cleaned(value)).end("entry"));
+        xml.end(element);
     }
 
     private Response handleListTagsForResource(MultivaluedMap<String, String> params, String region) {
@@ -708,6 +759,7 @@ public class CloudWatchMetricsQueryHandler {
 
     private List<MetricDatum> parseMetricData(MultivaluedMap<String, String> params) {
         Map<String, SortedSet<Integer>> memberIndexes = new HashMap<>();
+        Map<String, Map<String, List<String>>> fieldsByDatum = new HashMap<>();
         Set<String> statisticPrefixes = new HashSet<>();
         // An empty EntityMetricData entry serializes to no keys, so its index is absent
         // while later entries keep theirs: iterate the indexes present, not 1..first gap.
@@ -718,6 +770,7 @@ public class CloudWatchMetricsQueryHandler {
                 String prefix = member.group();
                 memberIndexes.computeIfAbsent(member.group(1), ignored -> new TreeSet<>())
                         .add(parseMetricMemberIndex(member.group(2), prefix));
+                fieldsByDatum.computeIfAbsent(prefix, ignored -> new HashMap<>()).put(key, params.get(key));
                 if (key.startsWith(prefix + "StatisticValues.")) {
                     statisticPrefixes.add(prefix);
                 }
@@ -728,11 +781,13 @@ public class CloudWatchMetricsQueryHandler {
             }
         }
         List<MetricDatum> datums = parseMetricData(params, "MetricData",
-                memberIndexes.getOrDefault("MetricData", Collections.emptySortedSet()), statisticPrefixes);
+                memberIndexes.getOrDefault("MetricData", Collections.emptySortedSet()),
+                fieldsByDatum, statisticPrefixes);
         for (int index : entityIndexes) {
             String listPrefix = "EntityMetricData.member." + index + ".MetricData";
             datums.addAll(parseMetricData(params, listPrefix,
-                    memberIndexes.getOrDefault(listPrefix, Collections.emptySortedSet()), statisticPrefixes));
+                    memberIndexes.getOrDefault(listPrefix, Collections.emptySortedSet()),
+                    fieldsByDatum, statisticPrefixes));
         }
         LOG.debugv("Query PutMetricData parsed {0} datums", datums.size());
         return datums;
@@ -747,7 +802,9 @@ public class CloudWatchMetricsQueryHandler {
     }
 
     private List<MetricDatum> parseMetricData(MultivaluedMap<String, String> params, String listPrefix,
-                                             SortedSet<Integer> memberIndexes, Set<String> statisticPrefixes) {
+                                             SortedSet<Integer> memberIndexes,
+                                             Map<String, Map<String, List<String>>> fieldsByDatum,
+                                             Set<String> statisticPrefixes) {
         List<MetricDatum> datums = new ArrayList<>();
         for (int i : memberIndexes) {
             String memberPrefix = listPrefix + ".member." + i + ".";
@@ -795,7 +852,7 @@ public class CloudWatchMetricsQueryHandler {
             }
             datum.setDimensions(dims);
 
-            datums.add(datum);
+            datums.addAll(MetricValues.fromQuery(fieldsByDatum.get(memberPrefix), memberPrefix, datum));
         }
         return datums;
     }
@@ -819,6 +876,7 @@ public class CloudWatchMetricsQueryHandler {
         a.setMetricName(params.getFirst("MetricName"));
         a.setNamespace(params.getFirst("Namespace"));
         a.setStatistic(params.getFirst("Statistic"));
+        a.setExtendedStatistic(params.getFirst("ExtendedStatistic"));
         a.setMetrics(parseAlarmMetricQueries(params));
         a.setPeriod(a.getMetrics().isEmpty() ? parseIntParam(params, "Period", 60) : null);
         a.setUnit(params.getFirst("Unit"));
@@ -905,6 +963,23 @@ public class CloudWatchMetricsQueryHandler {
     private void toAlarmXml(XmlBuilder xml, MetricAlarm a) {
         xml.start("member");
         describeAlarmFields(xml, a);
+        AlarmPromQlCriteria promQl = a.promQlCriteria();
+        if (promQl != null) {
+            // A PromQL alarm as AWS echoes it: its criteria and interval, without the members of an alarm on a metric.
+            xml.start("EvaluationCriteria").start("PromQLCriteria").elem("Query", XmlBuilder.cleaned(promQl.query()));
+            if (promQl.pendingPeriod() != null) {
+                xml.elem("PendingPeriod", promQl.pendingPeriod());
+            }
+            if (promQl.recoveryPeriod() != null) {
+                xml.elem("RecoveryPeriod", promQl.recoveryPeriod());
+            }
+            xml.end("PromQLCriteria").end("EvaluationCriteria")
+                    .elem("EvaluationInterval", a.getEvaluationInterval())
+                    .elem("TreatMissingData", a.getTreatMissingData())
+                    .elem("EvaluationState", a.getEvaluationState())
+                    .end("member");
+            return;
+        }
         if (!a.getMetrics().isEmpty()) {
             toAlarmMetricsXml(xml, a.getMetrics());
         } else {
@@ -916,6 +991,7 @@ public class CloudWatchMetricsQueryHandler {
                     .elem("MetricName", a.getMetricName())
                     .elem("Namespace", a.getNamespace())
                     .elem("Statistic", a.getStatistic())
+                    .elem("ExtendedStatistic", a.getExtendedStatistic())
                     .elem("Period", a.getPeriod() == null ? null : a.getPeriod().toString())
                     .elem("Unit", a.getUnit());
         }
@@ -1011,6 +1087,23 @@ public class CloudWatchMetricsQueryHandler {
         } catch (NumberFormatException e) {
             return defaultValue;
         }
+    }
+
+    /**
+     * The integer {@code key} holds, of any size, or none if absent or empty; a value that is no integer is an
+     * InvalidParameterValue, as in PutMetricData, naming the member and its range.
+     */
+    private static BigInteger parseInteger(MultivaluedMap<String, String> params, String key, String member,
+                                           int min, int max) {
+        String value = params.getFirst(key);
+        if (value == null || value.isEmpty()) {
+            return null;
+        }
+        if (!QueryConstraintCheck.isInteger(value)) {
+            throw CloudWatchMetricsException.invalidParameterValue(
+                    member + " must be an integer between " + min + " and " + max + ".");
+        }
+        return new BigInteger(value.trim());
     }
 
     private double parseDouble(String value, double defaultValue) {

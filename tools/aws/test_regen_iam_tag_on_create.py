@@ -329,6 +329,12 @@ def test_several_tagging_actions_must_be_checked_by_hand(corrections):
         "tagging": ["svc:TagResource", "svc:TagThing"], "byHand": "either action"}
 
 
+def test_several_tagging_actions_need_no_hand_entry_when_the_request_cannot_be_read(corrections):
+    models = {"svc": model({"CreateOther": "In"}, {"In": structure(Tags="TagList"), **TAG_SHAPES})}
+    assert r.entry_for("svc:CreateThing", upstream("svc:TagResource", "svc:TagThing"), models) == {
+        "tagging": ["svc:TagResource", "svc:TagThing"], "notRead": r.NOT_IN_BOTOCORE}
+
+
 def test_an_operation_absent_from_botocore_is_read_after_a_model_bump(corrections):
     before = {"svc": model({"CreateOther": "In"}, {"In": structure(Name="String")})}
     assert r.entry_for("svc:CreateThing", upstream("svc:TagResource"), before) == {
@@ -502,6 +508,7 @@ def test_verify_fails_when_aws_lists_an_operation_for_a_client_the_file_does_not
 def test_the_vendored_file_is_well_formed():
     document = json.loads(r.OUTPUT.read_text(encoding="utf-8"))
     assert r.validate(document) == []
+    assert r.stale_namespaces(document) == []
     operations = document["operations"]
     assert operations["sqs:CreateQueue"] == {"tagging": ["sqs:TagQueue"], "requestTags": True,
                                              "tags": [{"member": "tags{}", "query": "Tag{}"}]}
@@ -516,7 +523,7 @@ def test_the_vendored_file_is_well_formed():
         {"member": "tags[]", "key": "key", "value": "value"}]
     assert operations["rds:CreateDBCapacityReservation"]["tags"] == [
         {"member": "Tags[Tag]", "key": "Key", "value": "Value"}]
-    assert operations["network-firewall:CreateFirewallPolicyV2"]["notRead"] == r.NOT_IN_BOTOCORE
+    assert operations["network-firewall:CreateFirewallPolicyV2"]["tags"] == [{"member": "Tags[]", "key": "Key", "value": "Value"}]
     assert operations["ec2:RequestSpotFleet"]["notRead"] == r.NOT_READ["ec2:RequestSpotFleet"]
     # The opensearch client's CreateDomain, which the reference does not list, as es's CreateElasticsearchDomain.
     assert document["namespaces"]["es"] == ["es", "opensearch"]

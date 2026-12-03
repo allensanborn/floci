@@ -1,8 +1,8 @@
 package io.floci.aws.services.budgets.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -12,7 +12,7 @@ import java.util.List;
 public class BudgetRecord {
     private String accountId;
     private JsonNode budget;
-    private JsonNode resourceTags;
+    private volatile JsonNode resourceTags;
     private List<BudgetNotification> notifications = new ArrayList<>();
 
     public BudgetRecord() {}

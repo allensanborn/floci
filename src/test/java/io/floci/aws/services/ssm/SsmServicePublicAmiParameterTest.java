@@ -1,8 +1,8 @@
 package io.floci.aws.services.ssm;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.ec2.Ec2ImageCatalog;
@@ -10,9 +10,16 @@ import io.floci.aws.services.ssm.model.Parameter;
 import io.floci.aws.services.ssm.model.ParameterStringFilter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
+import tools.jackson.databind.JsonNode;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -88,16 +95,16 @@ class SsmServicePublicAmiParameterTest {
     void resolvesEcsOptimizedAl2023ImageIdAndRecommendedMetadata() throws Exception {
         Parameter imageId = ssmService.getParameter(ECS_AL2023_RECOMMENDED + "/image_id", REGION);
         Parameter metadata = ssmService.getParameter(ECS_AL2023_RECOMMENDED, REGION);
-        JsonNode value = new ObjectMapper().readTree(metadata.getValue());
+        JsonNode value = JacksonConfig.jsonMapper().readTree(metadata.getValue());
 
         assertEquals("ami-0abcdef1234567891", imageId.getValue());
         assertEquals("String", metadata.getType());
         assertEquals(1, value.path("schema_version").asInt());
-        assertEquals(imageId.getValue(), value.path("image_id").asText());
-        assertEquals("Amazon Linux 2023", value.path("os").asText());
-        assertEquals("al2023-ami-2023.0.20230315.0-kernel-6.1-x86_64", value.path("image_name").asText());
-        assertEquals("unknown", value.path("ecs_agent_version").asText());
-        assertEquals("unknown", value.path("ecs_runtime_version").asText());
+        assertEquals(imageId.getValue(), value.path("image_id").asString());
+        assertEquals("Amazon Linux 2023", value.path("os").asString());
+        assertEquals("al2023-ami-2023.0.20230315.0-kernel-6.1-x86_64", value.path("image_name").asString());
+        assertEquals("unknown", value.path("ecs_agent_version").asString());
+        assertEquals("unknown", value.path("ecs_runtime_version").asString());
         assertEquals("arn:aws:ssm:eu-west-1::parameter" + ECS_AL2023_RECOMMENDED, metadata.getArn());
         List<String> names = ssmService.getParametersByPath(
                 "/aws/service/ecs/optimized-ami/amazon-linux-2023", true, REGION)
@@ -114,11 +121,11 @@ class SsmServicePublicAmiParameterTest {
         String arm64Recommended =
                 "/aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended";
         for (String recommended : List.of(ECS_AL2023_RECOMMENDED, arm64Recommended)) {
-            JsonNode metadata = new ObjectMapper().readTree(ssmService.getParameter(recommended, REGION).getValue());
+            JsonNode metadata = JacksonConfig.jsonMapper().readTree(ssmService.getParameter(recommended, REGION).getValue());
             for (String field : List.of("schema_version", "image_name", "image_id", "os",
                     "ecs_agent_version", "ecs_runtime_version")) {
                 Parameter subparameter = ssmService.getParameter(recommended + "/" + field, REGION);
-                assertEquals(metadata.path(field).asText(), subparameter.getValue(), subparameter.getName());
+                assertEquals(metadata.path(field).asString(), subparameter.getValue(), subparameter.getName());
             }
             assertEquals(6, ssmService.getParametersByPath(recommended, false, REGION).size());
         }
@@ -131,6 +138,12 @@ class SsmServicePublicAmiParameterTest {
             assertEquals("ami-ubuntu2404-amd64", ssmService.getParameter(
                     base + release + "/stable/current/amd64/hvm/ebs-gp3/ami-id", REGION).getValue(), release);
             assertEquals("ami-ubuntu2404-arm64", ssmService.getParameter(
+                    base + release + "/stable/current/arm64/hvm/ebs-gp3/ami-id", REGION).getValue(), release);
+        }
+        for (String release : List.of("26.04", "resolute")) {
+            assertEquals("ami-ubuntu2604-amd64", ssmService.getParameter(
+                    base + release + "/stable/current/amd64/hvm/ebs-gp3/ami-id", REGION).getValue(), release);
+            assertEquals("ami-ubuntu2604-arm64", ssmService.getParameter(
                     base + release + "/stable/current/arm64/hvm/ebs-gp3/ami-id", REGION).getValue(), release);
         }
         for (String release : List.of("22.04", "jammy")) {
@@ -175,12 +188,12 @@ class SsmServicePublicAmiParameterTest {
         assertTrue(names.contains(AMZN2_DEFAULT), names.toString());
         assertEquals(9, names.size());
         assertTrue(ssmService.getParametersByPath("/aws/service", false, REGION).isEmpty());
-        assertEquals(54, ssmService.getParametersByPath("/aws/service", true, REGION).size());
+        assertEquals(81, ssmService.getParametersByPath("/aws/service", true, REGION).size());
     }
 
     @Test
     void appliesPathTypeFiltersToPublicParameters() {
-        assertEquals(54, ssmService.getParametersByPath("/aws/service", true,
+        assertEquals(81, ssmService.getParametersByPath("/aws/service", true,
                 List.of(new ParameterStringFilter("Type", null, List.of("String"))), REGION).size());
         assertTrue(ssmService.getParametersByPath("/aws/service", true,
                 List.of(new ParameterStringFilter("Type", null, List.of("StringList"))), REGION).isEmpty());
@@ -227,6 +240,34 @@ class SsmServicePublicAmiParameterTest {
         assertEquals("String", al2023.getType());
         assertEquals(1, al2023.getVersion());
         assertEquals("arn:aws:ssm:eu-west-1::parameter" + al2023Param136, al2023.getArn());
+    }
+
+    @Test
+    void aCustomCatalogReleaseVersionForAKubernetesVersionFlociDoesNotRunIsNotFound(@TempDir Path dir)
+            throws IOException {
+        String unsupported = "/aws/service/eks/optimized-ami/1.27/amazon-linux-2023/x86_64/standard/recommended/release_version";
+        Path catalog = Files.writeString(dir.resolve("catalog.yaml"), """
+                defaultDockerImage: example/base:1
+                images:
+                  - imageId: ami-custom
+                    publicParameterNames:
+                      - %s
+                    dockerImage: example/base:1
+                    name: custom
+                    description: Custom image
+                    architecture: x86_64
+                    creationDate: '2026-01-01T00:00:00.000Z'
+                """.formatted(unsupported));
+        EmulatorConfig config = Mockito.mock(EmulatorConfig.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(config.services().ec2().imageCatalogPath()).thenReturn(Optional.of(catalog.toString()));
+        SsmService service = new SsmService(
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>(),
+                5, new RegionResolver(REGION, "000000000000"), new Ec2ImageCatalog(config), null);
+
+        AwsException ex = assertThrows(AwsException.class, () -> service.getParameter(unsupported, REGION));
+        assertEquals("ParameterNotFound", ex.getErrorCode());
+        assertEquals(List.of(), service.getParametersByPath("/aws/service", true, REGION));
     }
 
     @Test

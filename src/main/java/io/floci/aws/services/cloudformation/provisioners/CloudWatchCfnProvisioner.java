@@ -1,15 +1,16 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.cloudwatch.metrics.CloudWatchMetricsService;
 import io.floci.aws.services.cloudwatch.metrics.model.Dimension;
 import io.floci.aws.services.cloudwatch.metrics.model.MetricAlarm;
 import jakarta.enterprise.context.ApplicationScoped;
+import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /** Provisions {@code AWS::CloudWatch::Alarm}. */
 @ApplicationScoped
@@ -77,7 +78,18 @@ public class CloudWatchCfnProvisioner implements CfnResourceProvisioner {
         addAlarmActions(props, "OKActions", ctx, alarm.getOkActions());
         addAlarmActions(props, "InsufficientDataActions", ctx, alarm.getInsufficientDataActions());
 
-        cloudWatchMetricsService.putMetricAlarm(alarm, ctx.region());
+        JsonNode criteria = props == null ? null : props.path("EvaluationCriteria").path("PromQLCriteria");
+        CloudWatchMetricsService.PromQlCriteria promQl = criteria != null && criteria.isObject()
+                ? new CloudWatchMetricsService.PromQlCriteria(ctx.resolveOptional(criteria, "Query"),
+                        ctx.resolveOptionalBigInteger(criteria, "PendingPeriod"),
+                        ctx.resolveOptionalBigInteger(criteria, "RecoveryPeriod"))
+                : null;
+        // The template's own members, which the defaults above do not count as: the engine has dropped
+        // AWS::NoValue by now.
+        Set<String> members = CloudWatchMetricsService.PROMQL_EXCLUDED_MEMBERS.stream()
+                .filter(member -> props != null && props.hasNonNull(member)).collect(Collectors.toSet());
+        cloudWatchMetricsService.putMetricAlarm(alarm, ctx.region(), new CloudWatchMetricsService.AlarmEvaluation(
+                ctx.resolveOptionalBigInteger(props, "EvaluationInterval"), promQl, members));
         // Ref returns the alarm name; Fn::GetAtt Arn returns the alarm ARN.
         r.setPhysicalId(name);
         r.getAttributes().put("Arn", alarm.getAlarmArn());

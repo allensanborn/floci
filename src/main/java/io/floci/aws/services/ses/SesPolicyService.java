@@ -1,20 +1,21 @@
 package io.floci.aws.services.ses;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.SmithyValidationErrors;
+import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 /**
  * Identity sending-authorization policies (the {@code policyStore}), extracted from
@@ -33,7 +34,6 @@ public class SesPolicyService {
     private static final Logger LOG = Logger.getLogger(SesPolicyService.class);
 
     static final int MAX_POLICIES_PER_IDENTITY = 20;
-    private static final Pattern POLICY_NAME_CHARS = Pattern.compile("[A-Za-z0-9_-]+");
 
     private final StorageBackend<String, String> policyStore;
     // Serializes the per-identity policy count check-then-put so concurrent creates can't both pass.
@@ -178,7 +178,7 @@ public class SesPolicyService {
                     "Value at 'policyName' failed to satisfy constraint: "
                             + "Member must have length less than or equal to 64");
         }
-        if (!POLICY_NAME_CHARS.matcher(policyName).matches()) {
+        if (!SesNames.hasOnlyAllowedCharacters(policyName)) {
             throw new AwsException("InvalidParameterValue",
                     "PolicyName is invalid. Policy names must only include alpha-numeric characters, "
                             + "dashes, and underscores.", 400);
@@ -192,7 +192,7 @@ public class SesPolicyService {
         try {
             // AWS returns the policy with insignificant whitespace stripped; compact it to match.
             return objectMapper.readTree(policy).toString();
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             // Floci does not validate policy semantics; keep an unparseable document verbatim.
             LOG.debugv("Identity policy is not valid JSON, storing as-is: {0}", e.getMessage());
             return policy;
@@ -201,6 +201,24 @@ public class SesPolicyService {
 
     private static AwsException policyNotFound(String policyName) {
         return new AwsException("NotFoundException", "Policy <" + policyName + "> does not exist", 404);
+    }
+
+    /**
+     * The sending authorization policies SES holds on the identity {@code arn} names, read in the account and Region
+     * the ARN names, whichever account asks: those that let another account send as the identity; empty for another
+     * ARN or an identity with none.
+     */
+    public List<String> storedIdentityPolicies(String arn) {
+        return AwsArnUtils.resourceIfArnFor(arn, "ses")
+                .filter(resource -> resource.startsWith("identity/") && resource.length() > "identity/".length())
+                .map(resource -> {
+                    AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
+                    String prefix = policyPrefix(parsed.region(), resource.substring("identity/".length()));
+                    return policyStore instanceof AccountAwareStorageBackend<String> aware
+                            ? aware.scanForAccount(parsed.accountId(), key -> key.startsWith(prefix))
+                            : policyStore.scan(key -> key.startsWith(prefix));
+                })
+                .orElse(List.of());
     }
 
     private static String policyKey(String region, String identity, String policyName) {

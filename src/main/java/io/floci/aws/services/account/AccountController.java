@@ -1,11 +1,9 @@
 package io.floci.aws.services.account;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.JsonErrorResponseUtils;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.RequestContext;
+import io.floci.aws.services.account.model.AccountInformation;
 import io.floci.aws.services.account.model.AlternateContact;
 import io.floci.aws.services.account.model.ContactInformation;
 import jakarta.inject.Inject;
@@ -16,9 +14,15 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
+
+import java.time.temporal.ChronoUnit;
 
 @Path("/")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 @Consumes(MediaType.APPLICATION_JSON)
 public class AccountController {
     // Floci has no phone verification flow, so every account reports this status.
@@ -74,6 +78,31 @@ public class AccountController {
         response.set("ContactInformation", objectMapper.valueToTree(information));
         response.put("VerificationStatus", VERIFICATION_STATUS_NOT_SUPPORTED);
         return Response.ok(response).build();
+    }
+
+    @POST
+    @Path("/getAccountInformation")
+    public Response getAccountInformation(String body) {
+        AccountInformation information = accountService.getAccountInformation(
+                requestContext.getAccountId(), readTree(body));
+        ObjectNode response = objectMapper.createObjectNode();
+        response.put("AccountId", information.accountId());
+        if (information.accountName() != null) {
+            response.put("AccountName", information.accountName());
+        }
+        if (information.accountCreatedDate() != null) {
+            response.put("AccountCreatedDate",
+                    information.accountCreatedDate().truncatedTo(ChronoUnit.SECONDS).toString());
+        }
+        response.put("AccountState", information.accountState());
+        return Response.ok(response).build();
+    }
+
+    @POST
+    @Path("/putAccountName")
+    public Response putAccountName(String body) {
+        accountService.putAccountName(requestContext.getAccountId(), readTree(body));
+        return Response.ok().build();
     }
 
     private JsonNode readTree(String body) {

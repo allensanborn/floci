@@ -1,7 +1,8 @@
 package io.floci.aws.services.athena;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.IamEnforcementFilter;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.storage.StorageFactory;
@@ -29,8 +30,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
@@ -40,8 +42,10 @@ import java.util.TreeMap;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.mock;
 
 /**
  * Athena's Iceberg statements run end to end through the real floci-duck sidecar: {@code CREATE TABLE} makes a Glue
@@ -101,7 +105,7 @@ class AthenaIcebergSidecarIntegrationTest {
     @BeforeEach
     void createDatabase() {
         athena = new AthenaService(storageFactory, duck, glue, s3, AthenaTestConfigs.realQueries(), vertx, ddlBuilder, regionResolver,
-                icebergStatements);
+                icebergStatements, mock(IamEnforcementFilter.class));
         long suffix = System.nanoTime();
         bucket = "athena-iceberg-" + suffix;
         database = "lake_" + suffix;
@@ -140,7 +144,36 @@ class AthenaIcebergSidecarIntegrationTest {
 
         assertEquals(List.of(row("id", "2", "name", "b2", "category", "y"), row("id", "3", "name", "c", "category", "x")),
                 rows("SELECT id, name, category FROM events ORDER BY id"));
-        assertEquals("2", loadTable("events").path("metadata").path("properties").path("format-version").asText());
+        assertEquals("2", loadTable("events").path("metadata").path("properties").path("format-version").asString());
+    }
+
+    /**
+     * A query holding two writes is rejected before either runs, as on Athena (engine v3). Run, only the first would
+     * have reached the Iceberg catalog, and it would have committed before the second failed.
+     */
+    @Test
+    void aQueryHoldingASecondWriteIsRejectedAndWritesNothing() {
+        run("CREATE TABLE events (id bigint) LOCATION 's3://" + bucket + "/lake/events/' "
+                + "TBLPROPERTIES ('table_type'='ICEBERG');");
+        run("INSERT INTO events VALUES (1);");
+
+        AwsException rejected = assertThrows(AwsException.class,
+                () -> execute(null, database, "INSERT INTO events VALUES (3); INSERT INTO events VALUES (4)"));
+
+        assertEquals("InvalidRequestException", rejected.getErrorCode());
+        assertEquals(List.of(row("id", "1")), rows("SELECT id FROM events ORDER BY id"));
+    }
+
+    @Test
+    void anIcebergInsertWritesItsBoundParameters() {
+        run("CREATE TABLE events (id bigint, name string) LOCATION 's3://" + bucket + "/lake/events/' "
+                + "TBLPROPERTIES ('table_type'='ICEBERG')");
+
+        QueryExecution insert = execute(null, database, "INSERT INTO events VALUES (?, ?)", List.of("5", "'e'"));
+
+        assertEquals(QueryExecutionState.SUCCEEDED, insert.getStatus().getState(),
+                insert.getStatus().getStateChangeReason());
+        assertEquals(List.of(row("id", "5", "name", "e")), rows("SELECT id, name FROM events ORDER BY id"));
     }
 
     /** Runs a write and checks its commit landed on the Glue table, moving its {@code metadata_location}. */
@@ -155,8 +188,8 @@ class AthenaIcebergSidecarIntegrationTest {
         run("CREATE TABLE events (id bigint, category string) PARTITIONED BY (category, bucket(4, id)) LOCATION 's3://"
                 + bucket + "/lake/events/' TBLPROPERTIES ('table_type'='ICEBERG')");
         JsonNode spec = loadTable("events").path("metadata").path("partition-specs").get(0).path("fields");
-        assertEquals("category", spec.get(0).path("name").asText());
-        assertEquals("bucket[4]", spec.get(1).path("transform").asText());
+        assertEquals("category", spec.get(0).path("name").asString());
+        assertEquals("bucket[4]", spec.get(1).path("transform").asString());
 
         run("INSERT INTO events VALUES (1, 'x'), (2, 'y'), (3, 'x')");
 
@@ -194,10 +227,10 @@ class AthenaIcebergSidecarIntegrationTest {
         TableBucket created = RequestScopes.callAs(ACCOUNT, REGION, () -> {
             TableBucket made = s3Tables.createTableBucket(tableBucket, null, null, Map.of(), REGION);
             try {
-                catalogs.createCatalog("s3tablescatalog", new ObjectMapper().readTree(
+                catalogs.createCatalog("s3tablescatalog", JacksonConfig.jsonMapper().readTree(
                         "{\"FederatedCatalog\":{\"Identifier\":\"" + made.getArn()
                                 + "\",\"ConnectionName\":\"aws:s3tables\"}}"), Map.of(), REGION);
-            } catch (IOException e) {
+            } catch (JacksonException e) {
                 throw new IllegalStateException(e);
             }
             return made;
@@ -253,13 +286,17 @@ class AthenaIcebergSidecarIntegrationTest {
     }
 
     private QueryExecution execute(String catalogName, String contextDatabase, String sql) {
+        return execute(catalogName, contextDatabase, sql, List.of());
+    }
+
+    private QueryExecution execute(String catalogName, String contextDatabase, String sql, List<String> parameters) {
         QueryExecutionContext context = new QueryExecutionContext();
         context.setCatalog(catalogName);
         context.setDatabase(contextDatabase);
         String id = RequestScopes.callAs(ACCOUNT, REGION, () -> athena.startQueryExecution(sql, "primary", context,
-                new ResultConfiguration("s3://" + bucket + "/results/")));
+                new ResultConfiguration("s3://" + bucket + "/results/"), parameters));
         return await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(100))
-                .until(() -> RequestScopes.callAs(ACCOUNT, REGION, () -> athena.getQueryExecution(id)),
+                .until(() -> RequestScopes.callAs(ACCOUNT, REGION, () -> athena.getQueryExecution(REGION, id)),
                         found -> found.getStatus().getState() != QueryExecutionState.RUNNING
                                 && found.getStatus().getState() != QueryExecutionState.QUEUED);
     }

@@ -1,15 +1,16 @@
 package io.floci.aws.services.s3;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsArnUtils;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.iam.IamPolicyEvaluator;
+import io.floci.aws.services.iam.PolicyDocument;
 import io.floci.aws.services.iam.PublicAccessConditions;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.Iterator;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -41,6 +42,7 @@ final class S3PublicAccessEvaluator {
     /** Recognised like the keys above, but the value additionally has to be a narrow range. */
     private static final String SOURCE_IP_CONDITION_KEY = "aws:sourceip";
     private static final String DATA_ACCESS_POINT_ARN_CONDITION_KEY = "s3:dataaccesspointarn";
+    private static final String PRINCIPAL_ARN_CONDITION_KEY = "aws:principalarn";
     private static final Pattern BUCKET_POLICY_ACCESS_POINT_ARN = Pattern.compile(
             "arn:[a-z0-9-]+:s3:[a-z0-9-]+:[0-9]{12}:accesspoint/[a-zA-Z0-9*?._-]+");
 
@@ -60,7 +62,7 @@ final class S3PublicAccessEvaluator {
      * element, so a signed request and an unsigned one answer one bucket policy alike.
      */
     private static String effectOf(JsonNode statement) {
-        String effect = statement.path("Effect").asText("");
+        String effect = JsonNodes.asText(statement.path("Effect"), "");
         return "Allow".equals(effect) || "Deny".equals(effect) ? effect : "";
     }
 
@@ -80,7 +82,7 @@ final class S3PublicAccessEvaluator {
             return false;
         }
         if (principal.isObject()) {
-            Iterator<Map.Entry<String, JsonNode>> fields = principal.fields();
+            Iterator<Map.Entry<String, JsonNode>> fields = principal.properties().iterator();
             while (fields.hasNext()) {
                 if (namesPrincipalValue(fields.next().getValue())) {
                     return true;
@@ -96,12 +98,12 @@ final class S3PublicAccessEvaluator {
         if (value == null) {
             return false;
         }
-        if (value.isTextual()) {
+        if (value.isString()) {
             return true;
         }
         if (value.isArray()) {
             for (JsonNode item : value) {
-                if (item.isTextual()) {
+                if (item.isString()) {
                     return true;
                 }
             }
@@ -118,10 +120,8 @@ final class S3PublicAccessEvaluator {
             return PublicAccessDecision.NEUTRAL;
         }
         try {
-            JsonNode statements = objectMapper.readTree(policy).path("Statement");
             boolean allowed = false;
-            Iterable<JsonNode> iterable = statements.isArray() ? statements : List.of(statements);
-            for (JsonNode statement : iterable) {
+            for (JsonNode statement : PolicyDocument.statementsOf(objectMapper.readTree(policy))) {
                 String effect = effectOf(statement);
                 if (effect.isEmpty()) {
                     continue;
@@ -138,7 +138,7 @@ final class S3PublicAccessEvaluator {
                 allowed = true;
             }
             return allowed ? PublicAccessDecision.ALLOW : PublicAccessDecision.NEUTRAL;
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             LOG.debugv("Failed to evaluate S3 bucket policy for public access: {0}", e.getMessage());
             return PublicAccessDecision.NEUTRAL;
         }
@@ -156,10 +156,8 @@ final class S3PublicAccessEvaluator {
             return PublicAccessDecision.NEUTRAL;
         }
         try {
-            JsonNode statements = objectMapper.readTree(policy).path("Statement");
             boolean allowed = false;
-            Iterable<JsonNode> iterable = statements.isArray() ? statements : List.of(statements);
-            for (JsonNode statement : iterable) {
+            for (JsonNode statement : PolicyDocument.statementsOf(objectMapper.readTree(policy))) {
                 String effect = effectOf(statement);
                 if (effect.isEmpty()) {
                     continue;
@@ -178,7 +176,7 @@ final class S3PublicAccessEvaluator {
                 allowed = true;
             }
             return allowed ? PublicAccessDecision.ALLOW : PublicAccessDecision.NEUTRAL;
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             LOG.debugv("Failed to evaluate S3 bucket policy for principal access: {0}", e.getMessage());
             return PublicAccessDecision.NEUTRAL;
         }
@@ -191,7 +189,8 @@ final class S3PublicAccessEvaluator {
      * containing neither a wildcard nor an IAM policy variable. A single public statement makes
      * the whole policy public, which is what {@code RestrictPublicBuckets} keys off.
      *
-     * <p>Bucket policies can use a wildcard in the access point name when the account is fixed.
+     * <p>Bucket policies can use a wildcard in the resource part of {@code aws:PrincipalArn} or
+     * the access point name of {@code s3:DataAccessPointArn} when the 12-digit account is fixed.
      * Floci does not model access points, so the different access-point-policy rule does not apply.
      */
     static boolean policyIsPublic(ObjectMapper objectMapper, String policy) {
@@ -199,15 +198,13 @@ final class S3PublicAccessEvaluator {
             return false;
         }
         try {
-            JsonNode statements = objectMapper.readTree(policy).path("Statement");
-            Iterable<JsonNode> iterable = statements.isArray() ? statements : List.of(statements);
-            for (JsonNode statement : iterable) {
+            for (JsonNode statement : PolicyDocument.statementsOf(objectMapper.readTree(policy))) {
                 if (statementIsPublic(statement)) {
                     return true;
                 }
             }
             return false;
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             LOG.debugv("Failed to evaluate S3 bucket policy status: {0}", e.getMessage());
             return false;
         }
@@ -220,32 +217,17 @@ final class S3PublicAccessEvaluator {
         if (!"Allow".equals(effectOf(statement))) {
             return false;
         }
-        if (!grantsToEveryone(statement)) {
+        if (!PolicyDocument.grantsToEveryone(statement)) {
             return false;
         }
         return !conditionPinsToFixedValues(statement.path("Condition"));
-    }
-
-    private static boolean grantsToEveryone(JsonNode statement) {
-        if (statement.hasNonNull("Principal")) {
-            return hasPublicPrincipal(statement.path("Principal"));
-        }
-        // An Allow on NotPrincipal grants to everyone the statement does not name. Block Public
-        // Access asks a different question from the readers that decide a request: S3 "begins by
-        // assuming that the policy is public" and calls it non-public only when it grants "only to
-        // fixed values" of a principal or of one of the recognised condition keys (S3 User Guide,
-        // "The meaning of public"). A NotPrincipal pins no principal to a fixed value whether it
-        // names anybody or not, so the status stays public here even where the grant readers below
-        // decide the statement covers nobody.
-        return statement.hasNonNull("NotPrincipal")
-                && !hasPublicPrincipal(statement.path("NotPrincipal"));
     }
 
     private static boolean conditionPinsToFixedValues(JsonNode conditions) {
         if (conditions == null || !conditions.isObject()) {
             return false;
         }
-        Iterator<Map.Entry<String, JsonNode>> operators = conditions.fields();
+        Iterator<Map.Entry<String, JsonNode>> operators = conditions.properties().iterator();
         while (operators.hasNext()) {
             Map.Entry<String, JsonNode> operator = operators.next();
             String operatorName = operator.getKey();
@@ -255,7 +237,7 @@ final class S3PublicAccessEvaluator {
             if (!operator.getValue().isObject() || !operatorNarrowsAccess(operatorName)) {
                 continue;
             }
-            Iterator<Map.Entry<String, JsonNode>> entries = operator.getValue().fields();
+            Iterator<Map.Entry<String, JsonNode>> entries = operator.getValue().properties().iterator();
             while (entries.hasNext()) {
                 Map.Entry<String, JsonNode> entry = entries.next();
                 String key = entry.getKey().toLowerCase(Locale.ROOT);
@@ -265,7 +247,9 @@ final class S3PublicAccessEvaluator {
                 }
                 if (NON_PUBLIC_CONDITION_KEYS.contains(key)
                         && !operatorName.equalsIgnoreCase("IpAddress")
-                        && allValuesFixed(entry.getValue(), PublicAccessConditions::isFixedValue)) {
+                        && allValuesFixed(entry.getValue(), PRINCIPAL_ARN_CONDITION_KEY.equals(key)
+                                ? PublicAccessConditions::isFixedAccountArn
+                                : PublicAccessConditions::isFixedValue)) {
                     return true;
                 }
                 if (SOURCE_IP_CONDITION_KEY.equals(key)
@@ -289,12 +273,12 @@ final class S3PublicAccessEvaluator {
         if (value == null || value.isNull()) {
             return false;
         }
-        if (value.isTextual()) {
-            return isFixed.test(value.asText());
+        if (value.isString()) {
+            return isFixed.test(JsonNodes.asText(value));
         }
         if (value.isArray() && !value.isEmpty()) {
             for (JsonNode item : value) {
-                if (!item.isTextual() || !isFixed.test(item.asText())) {
+                if (!item.isString() || !isFixed.test(JsonNodes.asText(item))) {
                     return false;
                 }
             }
@@ -311,12 +295,12 @@ final class S3PublicAccessEvaluator {
         if (value == null || value.isNull()) {
             return false;
         }
-        if (value.isTextual()) {
-            return PublicAccessConditions.isNarrowSourceIp(value.asText());
+        if (value.isString()) {
+            return PublicAccessConditions.isNarrowSourceIp(JsonNodes.asText(value));
         }
         if (value.isArray() && !value.isEmpty()) {
             for (JsonNode item : value) {
-                if (!item.isTextual() || !PublicAccessConditions.isNarrowSourceIp(item.asText())) {
+                if (!item.isString() || !PublicAccessConditions.isNarrowSourceIp(JsonNodes.asText(item))) {
                     return false;
                 }
             }
@@ -333,10 +317,10 @@ final class S3PublicAccessEvaluator {
 
     private static boolean principalMatchesPublic(JsonNode statement) {
         if (statement.hasNonNull("Principal")) {
-            return hasPublicPrincipal(statement.path("Principal"));
+            return PolicyDocument.namesEveryone(statement.path("Principal"));
         }
         if (namesAnyPrincipal(statement.path("NotPrincipal"))) {
-            return !hasPublicPrincipal(statement.path("NotPrincipal"));
+            return !PolicyDocument.namesEveryone(statement.path("NotPrincipal"));
         }
         return false;
     }
@@ -358,13 +342,13 @@ final class S3PublicAccessEvaluator {
         if (principal == null || principal.isMissingNode() || principal.isNull()) {
             return false;
         }
-        if (principal.isTextual() || principal.isArray()) {
+        if (principal.isString() || principal.isArray()) {
             return principalValueMatches(principal, principalValue);
         }
         if (!principal.isObject()) {
             return false;
         }
-        Iterator<Map.Entry<String, JsonNode>> fields = principal.fields();
+        Iterator<Map.Entry<String, JsonNode>> fields = principal.properties().iterator();
         while (fields.hasNext()) {
             Map.Entry<String, JsonNode> field = fields.next();
             if (field.getKey().equalsIgnoreCase(principalType)
@@ -379,8 +363,8 @@ final class S3PublicAccessEvaluator {
         if (candidate == null || candidate.isNull()) {
             return false;
         }
-        if (candidate.isTextual()) {
-            String value = candidate.asText();
+        if (candidate.isString()) {
+            String value = JsonNodes.asText(candidate);
             return "*".equals(value) || value.equals(principalValue);
         }
         if (candidate.isArray()) {
@@ -400,7 +384,7 @@ final class S3PublicAccessEvaluator {
         if (!conditions.isObject()) {
             return false;
         }
-        Iterator<Map.Entry<String, JsonNode>> operators = conditions.fields();
+        Iterator<Map.Entry<String, JsonNode>> operators = conditions.properties().iterator();
         while (operators.hasNext()) {
             Map.Entry<String, JsonNode> operator = operators.next();
             boolean glob = "StringLike".equalsIgnoreCase(operator.getKey())
@@ -411,7 +395,7 @@ final class S3PublicAccessEvaluator {
             if ((!glob && !exact && !bool) || !operator.getValue().isObject()) {
                 return false;
             }
-            Iterator<Map.Entry<String, JsonNode>> entries = operator.getValue().fields();
+            Iterator<Map.Entry<String, JsonNode>> entries = operator.getValue().properties().iterator();
             while (entries.hasNext()) {
                 Map.Entry<String, JsonNode> entry = entries.next();
                 String actual = contextValue(context, entry.getKey());
@@ -441,8 +425,8 @@ final class S3PublicAccessEvaluator {
         if (!"true".equalsIgnoreCase(actual) && !"false".equalsIgnoreCase(actual)) {
             return false;
         }
-        if (expected.isBoolean() || expected.isTextual()) {
-            String value = expected.asText();
+        if (expected.isBoolean() || expected.isString()) {
+            String value = JsonNodes.asText(expected);
             return ("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value))
                     && value.equalsIgnoreCase(actual);
         }
@@ -460,10 +444,10 @@ final class S3PublicAccessEvaluator {
         if (expected == null || expected.isNull()) {
             return false;
         }
-        if (expected.isTextual()) {
+        if (expected.isString()) {
             return glob
-                    ? IamPolicyEvaluator.globMatches(expected.asText(), actual)
-                    : expected.asText().equals(actual);
+                    ? IamPolicyEvaluator.globMatches(JsonNodes.asText(expected), actual)
+                    : JsonNodes.asText(expected).equals(actual);
         }
         if (expected.isArray()) {
             for (JsonNode item : expected) {
@@ -497,59 +481,16 @@ final class S3PublicAccessEvaluator {
         return false;
     }
 
-    private static boolean hasPublicPrincipal(JsonNode principal) {
-        if (principal == null || principal.isMissingNode() || principal.isNull()) {
-            return false;
-        }
-        if (principal.isTextual()) {
-            return "*".equals(principal.asText());
-        }
-        if (principal.isArray()) {
-            for (JsonNode item : principal) {
-                if ("*".equals(item.asText())) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (principal.isObject()) {
-            Iterator<JsonNode> values = principal.elements();
-            while (values.hasNext()) {
-                if (nodeContainsPublicPrincipal(values.next())) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private static boolean nodeContainsPublicPrincipal(JsonNode node) {
-        if (node == null || node.isNull()) {
-            return false;
-        }
-        if (node.isTextual()) {
-            return "*".equals(node.asText());
-        }
-        if (node.isArray()) {
-            for (JsonNode item : node) {
-                if ("*".equals(item.asText())) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     private static boolean nodeCanMatch(JsonNode node) {
         if (node == null || node.isNull()) {
             return false;
         }
-        if (node.isTextual()) {
+        if (node.isString()) {
             return true;
         }
         if (node.isArray()) {
             for (JsonNode item : node) {
-                if (item.isTextual()) {
+                if (item.isString()) {
                     return true;
                 }
             }
@@ -561,12 +502,12 @@ final class S3PublicAccessEvaluator {
         if (node == null || node.isNull()) {
             return false;
         }
-        if (node.isTextual()) {
-            return IamPolicyEvaluator.globMatches(node.asText(), value);
+        if (node.isString()) {
+            return IamPolicyEvaluator.globMatches(JsonNodes.asText(node), value);
         }
         if (node.isArray()) {
             for (JsonNode item : node) {
-                if (item.isTextual() && IamPolicyEvaluator.globMatches(item.asText(), value)) {
+                if (item.isString() && IamPolicyEvaluator.globMatches(JsonNodes.asText(item), value)) {
                     return true;
                 }
             }

@@ -1,7 +1,7 @@
 package io.floci.aws.services.signer.model;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -81,7 +81,7 @@ public class SigningProfile {
     private Integer signatureValidityPeriodValue;
     private JsonNode overrides;
     private Map<String, String> signingParameters = new LinkedHashMap<>();
-    private Map<String, String> tags = new LinkedHashMap<>();
+    private volatile Map<String, String> tags = new LinkedHashMap<>();
     private String status;
     private String statusReason;
     private Long revocationEffectiveFrom;

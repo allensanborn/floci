@@ -1,12 +1,15 @@
 package io.floci.aws.services.apigatewayv2.proxy;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jayway.jsonpath.Configuration;
 import com.jayway.jsonpath.JsonPath;
 import com.jayway.jsonpath.JsonPathException;
-import com.jayway.jsonpath.spi.json.JacksonJsonNodeJsonProvider;
-import com.jayway.jsonpath.spi.mapper.JacksonMappingProvider;
+import com.jayway.jsonpath.spi.json.Jackson3JsonNodeJsonProvider;
+import com.jayway.jsonpath.spi.mapper.Jackson3MappingProvider;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -26,6 +29,7 @@ import java.util.Map;
  *   <li>{@code $context.<name>}: any other context variable the request carries</li>
  *   <li>{@code $request.header.<name>}: case-insensitive header lookup</li>
  *   <li>{@code $request.querystring.<name>}: query parameter</li>
+ *   <li>{@code $request.path}: the request path without the stage name</li>
  *   <li>{@code $request.path.<name>}: captured path parameter</li>
  *   <li>{@code $request.body}: the request body as text, null when it is empty</li>
  *   <li>{@code $request.body.<JSONPath>}: a value selected from a JSON request body</li>
@@ -43,14 +47,14 @@ public class ContextValueResolver {
     private final Configuration jsonPathConfiguration;
 
     public ContextValueResolver() {
-        this(new ObjectMapper());
+        this(JacksonConfig.jsonMapper());
     }
 
     public ContextValueResolver(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
         this.jsonPathConfiguration = Configuration.builder()
-                .jsonProvider(new JacksonJsonNodeJsonProvider(objectMapper))
-                .mappingProvider(new JacksonMappingProvider(objectMapper))
+                .jsonProvider(new Jackson3JsonNodeJsonProvider(objectMapper))
+                .mappingProvider(new Jackson3MappingProvider(objectMapper))
                 .build();
     }
 
@@ -92,6 +96,9 @@ public class ContextValueResolver {
             String name = expression.substring("$request.querystring.".length());
             return ctx.queryParams() == null ? null : ctx.queryParams().get(name);
         }
+        if (expression.equals("$request.path")) {
+            return ctx.path();
+        }
         if (expression.startsWith("$request.path.")) {
             String name = expression.substring("$request.path.".length());
             return ctx.pathParams() == null ? null : ctx.pathParams().get(name);
@@ -104,7 +111,15 @@ public class ContextValueResolver {
     }
 
     private String bodyPath(RequestContext ctx, String path) {
-        String body = bodyText(ctx);
+        return jsonPath(bodyText(ctx), path);
+    }
+
+    /**
+     * The value a JSONPath selects from a JSON document, relative to its root: a scalar as its text
+     * and an object or array as its JSON. Null when the document is empty, is not JSON, or has
+     * nothing at the path.
+     */
+    public String jsonPath(String body, String path) {
         if (body == null || body.isBlank()) {
             return null;
         }
@@ -112,13 +127,13 @@ public class ContextValueResolver {
         try {
             Object read = JsonPath.using(jsonPathConfiguration).parse(body).read("$." + path);
             value = read instanceof JsonNode node ? node : objectMapper.valueToTree(read);
-        } catch (JsonPathException | IllegalArgumentException | ClassCastException e) {
+        } catch (JsonPathException | IllegalArgumentException | ClassCastException | JacksonException e) {
             return null;
         }
         if (value == null || value.isNull() || value.isMissingNode()) {
             return null;
         }
-        return value.isValueNode() ? value.asText() : value.toString();
+        return value.isValueNode() ? JsonNodes.asText(value) : value.toString();
     }
 
     private static String getCaseInsensitive(Map<String, String> headers, String name) {

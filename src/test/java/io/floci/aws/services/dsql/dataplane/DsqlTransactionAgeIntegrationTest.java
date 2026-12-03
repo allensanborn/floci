@@ -1,10 +1,11 @@
 package io.floci.aws.services.dsql.dataplane;
 
 import com.github.dockerjava.api.DockerClient;
+import io.floci.aws.core.common.jdbc.JdbcConnections;
 import io.floci.aws.services.dsql.DsqlClusterFixture;
-import io.floci.aws.services.dsql.DsqlDatabasesProfile;
 import io.floci.aws.services.dsql.DsqlWireClient;
 import io.floci.aws.testing.MutableClock;
+import io.floci.aws.testing.SidecarContainersProfile;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import jakarta.inject.Inject;
@@ -19,7 +20,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.util.PSQLException;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -52,7 +52,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * another connection holds.
  */
 @QuarkusTest
-@TestProfile(DsqlDatabasesProfile.class)
+@TestProfile(SidecarContainersProfile.class)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @Tag("docker")
 class DsqlTransactionAgeIntegrationTest {
@@ -347,6 +347,6 @@ class DsqlTransactionAgeIntegrationTest {
         Properties properties = cluster.properties("admin", cluster.adminToken());
         properties.setProperty("preferQueryMode", queryMode);
         properties.setProperty("prepareThreshold", "1");
-        return DriverManager.getConnection(cluster.url(), properties);
+        return JdbcConnections.open(cluster.url(), properties);
     }
 }

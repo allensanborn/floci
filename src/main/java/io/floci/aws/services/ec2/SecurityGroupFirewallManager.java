@@ -3,28 +3,31 @@ package io.floci.aws.services.ec2;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.InspectContainerResponse;
+import com.github.dockerjava.api.exception.DockerClientException;
 import com.github.dockerjava.api.exception.NotFoundException;
+import com.github.dockerjava.api.model.Capability;
 import com.github.dockerjava.api.model.Container;
 import com.github.dockerjava.api.model.ContainerNetwork;
 import com.github.dockerjava.api.model.Frame;
+import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.Info;
+import com.github.dockerjava.core.command.WaitContainerResultCallback;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.core.common.docker.ContainerBuilder;
+import io.floci.aws.core.common.docker.ContainerExec;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
 import io.floci.aws.core.common.docker.LocallyBuiltHelperImage;
+import io.floci.aws.core.common.docker.RetryingTarCopier;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
-import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.jboss.logging.Logger;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -34,13 +37,20 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
-/** Owns the protected namespace and the Floci-only nftables table for each managed ENI. */
+/**
+ * Owns the network-namespace helpers that EC2 instances and ECS tasks run in: the protected namespace and the
+ * Floci-only nftables table for each managed ENI, and the shared namespace of an ECS task that only needs its
+ * containers on one {@code localhost}.
+ */
 @ApplicationScoped
 public class SecurityGroupFirewallManager {
 
     private static final Logger LOG = Logger.getLogger(SecurityGroupFirewallManager.class);
+    private static final String PROTECTED_HELPER_PREFIX = "sg";
+    private static final String SHARED_HELPER_PREFIX = "netns";
     private final DockerClient dockerClient;
     private final ContainerBuilder containerBuilder;
     private final ContainerLifecycleManager lifecycleManager;
@@ -110,6 +120,18 @@ public class SecurityGroupFirewallManager {
     public Namespace createNamespace(String service, String resourceId, String accountId, String region,
                                      Optional<String> dockerNetwork, Map<Integer, Integer> portBindings,
                                      Map<String, String> extraLabels, String hostIp) {
+        return createNamespace(service, resourceId, accountId, region, dockerNetwork, portBindings, extraLabels,
+                hostIp, List.of());
+    }
+
+    /**
+     * {@link #createNamespace} with {@code linkLocalIps} on the helper's Docker network endpoint. Every workload
+     * shares the helper's namespace, so one address gives all of them a connected route into 169.254.0.0/16, which
+     * is what an ECS task needs to reach its credential endpoint at 169.254.170.2.
+     */
+    public Namespace createNamespace(String service, String resourceId, String accountId, String region,
+                                     Optional<String> dockerNetwork, Map<Integer, Integer> portBindings,
+                                     Map<String, String> extraLabels, String hostIp, List<String> linkLocalIps) {
         if (!enabled()) {
             throw new IllegalStateException("Security-group enforcement is disabled");
         }
@@ -121,21 +143,94 @@ public class SecurityGroupFirewallManager {
                 .anyMatch(option -> option.toLowerCase(Locale.ROOT).contains("rootless"))) {
             throw new IllegalStateException("Security-group enforcement requires rootful Docker");
         }
-        ensureHelperImage();
-        String name = ContainerStorageHelper.resourceName(config, "sg", null,
+        ContainerBuilder.Builder builder = helperBuilder(PROTECTED_HELPER_PREFIX, service, resourceId, accountId,
+                region, dockerNetwork, portBindings, hostIp)
+                .withLabels(Map.of(ContainerStorageHelper.SECURITY_GROUP_HELPER_LABEL, "true",
+                        ContainerStorageHelper.OWNER_LABEL, ContainerStorageHelper.ownerIdentity(config)))
+                .withLabels(extraLabels);
+        linkLocalIps.forEach(builder::withLinkLocalIp);
+        return startHelper(builder, resourceId, "protected",
+                helperId -> apply(helperId, SecurityGroupNftCompiler.initialRuleset()));
+    }
+
+    /**
+     * Starts again the protected helper {@code helperId}, stopped by a Docker or host restart, with its default-deny
+     * table, before any workload of its namespace runs: a restarted container gets a new network namespace, without
+     * the table {@link #createNamespace} applied. {@link #register} then loads its policy, as at launch.
+     *
+     * @return the helper's addresses
+     */
+    public Namespace restartNamespace(String helperId) {
+        if (!enabled()) {
+            throw new IllegalStateException("Security-group enforcement is disabled");
+        }
+        dockerClient.startContainerCmd(helperId).exec();
+        Map<String, ContainerNetwork> networks = dockerClient.inspectContainerCmd(helperId).exec()
+                .getNetworkSettings().getNetworks();
+        String ip = firstAddress(networks, ContainerNetwork::getIpAddress)
+                .orElseThrow(() -> new IllegalStateException("Namespace helper has no Docker IP"));
+        apply(helperId, SecurityGroupNftCompiler.initialRuleset());
+        return new Namespace(helperId, ip, firstAddress(networks, ContainerNetwork::getGlobalIPv6Address).orElse(null));
+    }
+
+    /**
+     * Starts a namespace helper that filters nothing, for containers that only need to share one network
+     * namespace, as the containers of an {@code awsvpc} task do on Fargate. It needs neither security-group
+     * enforcement nor rootful Docker: the helper holds the namespace, its published ports and
+     * {@code linkLocalIps}, and no nftables table.
+     */
+    public Namespace createSharedNamespace(String service, String resourceId, String accountId, String region,
+                                           Optional<String> dockerNetwork, Map<Integer, Integer> portBindings,
+                                           Map<String, String> extraLabels, String hostIp, List<String> linkLocalIps) {
+        ContainerBuilder.Builder builder = helperBuilder(SHARED_HELPER_PREFIX, service, resourceId, accountId,
+                region, dockerNetwork, portBindings, hostIp)
+                .withLabels(Map.of(ContainerStorageHelper.OWNER_LABEL, ContainerStorageHelper.ownerIdentity(config)))
+                .withLabels(extraLabels);
+        linkLocalIps.forEach(builder::withLinkLocalIp);
+        return startHelper(builder, resourceId, "shared", helperId -> { });
+    }
+
+    /**
+     * Removes the helper {@link #createNamespace} started for {@code resourceId}, if there is one, and throws when
+     * Docker keeps it, since it may still hold host ports and a link-local address. Found by its name, so this also
+     * removes a helper whose ENI was never registered, or was already forgotten, which {@link #removeNamespaceStrict}
+     * cannot find.
+     */
+    public void removeProtectedNamespaceStrict(String resourceId) {
+        lifecycleManager.removeIfExistsStrict(helperName(PROTECTED_HELPER_PREFIX, resourceId));
+    }
+
+    /**
+     * Removes the helper {@link #createSharedNamespace} started for {@code resourceId}, if there is one, and
+     * throws when Docker keeps it, since it may still hold host ports and a link-local address.
+     */
+    public void removeSharedNamespaceStrict(String resourceId) {
+        lifecycleManager.removeIfExistsStrict(sharedNamespaceName(resourceId));
+    }
+
+    /** The container name of the helper {@link #createSharedNamespace} starts for {@code resourceId}. */
+    public String sharedNamespaceName(String resourceId) {
+        return helperName(SHARED_HELPER_PREFIX, resourceId);
+    }
+
+    private String helperName(String prefix, String resourceId) {
+        return ContainerStorageHelper.resourceName(config, prefix, null,
                 resourceId.replaceAll("[^a-zA-Z0-9_.-]", "-"));
+    }
+
+    private ContainerBuilder.Builder helperBuilder(String prefix, String service, String resourceId, String accountId,
+                                                   String region, Optional<String> dockerNetwork,
+                                                   Map<Integer, Integer> portBindings, String hostIp) {
+        ensureHelperImage();
         ContainerBuilder.Builder builder = containerBuilder.newContainer(config.network().securityGroupEnforcement().helperImage())
-                .withName(name)
+                .withName(helperName(prefix, resourceId))
                 .withDockerNetwork(dockerNetwork)
                 // Workloads join this network namespace and use its resolver and hosts file.
                 .withEmbeddedDns()
                 .withHostDockerInternalOnLinux()
                 .withEntrypoint(List.of("sh", "-c"))
                 .withCmd(List.of("exec sleep 2147483647"))
-                .withLabels(ContainerStorageHelper.resourceIdentityLabels(service, resourceId, accountId, region))
-                .withLabels(Map.of(ContainerStorageHelper.SECURITY_GROUP_HELPER_LABEL, "true",
-                        ContainerStorageHelper.OWNER_LABEL, ContainerStorageHelper.ownerIdentity(config)))
-                .withLabels(extraLabels);
+                .withLabels(ContainerStorageHelper.resourceIdentityLabels(service, resourceId, accountId, region));
         if (portBindings != null) {
             portBindings.forEach((containerPort, hostPort) -> {
                 if (hostIp == null) {
@@ -145,6 +240,12 @@ public class SecurityGroupFirewallManager {
                 }
             });
         }
+        return builder;
+    }
+
+    /** Starts the helper, then {@code prepare}s it; a helper that fails either step is removed. */
+    private Namespace startHelper(ContainerBuilder.Builder builder, String resourceId, String kind,
+                                  Consumer<String> prepare) {
         ContainerSpec spec = builder.build();
         String helperId = null;
         try {
@@ -152,16 +253,94 @@ public class SecurityGroupFirewallManager {
             Map<String, ContainerNetwork> networks = dockerClient.inspectContainerCmd(helperId).exec()
                     .getNetworkSettings().getNetworks();
             String ip = firstAddress(networks, ContainerNetwork::getIpAddress)
-                    .orElseThrow(() -> new IllegalStateException("Firewall helper has no Docker IP"));
-            apply(helperId, SecurityGroupNftCompiler.initialRuleset());
+                    .orElseThrow(() -> new IllegalStateException("Namespace helper has no Docker IP"));
+            prepare.accept(helperId);
             return new Namespace(helperId, ip, firstAddress(networks, ContainerNetwork::getGlobalIPv6Address)
                     .orElse(null));
         } catch (Exception e) {
             if (helperId != null) {
                 lifecycleManager.removeIfExists(helperId);
             }
-            throw new IllegalStateException("Cannot prepare protected network namespace for " + resourceId, e);
+            throw new IllegalStateException("Cannot prepare " + kind + " network namespace for " + resourceId, e);
         }
+    }
+
+    /**
+     * Runs {@code script} ({@code sh -c}) in the network namespace of {@code containerId}, from a container of the
+     * helper image that joins that namespace with {@code CAP_NET_ADMIN} and is removed afterwards. It needs nothing
+     * from the container's own image, and works whether security groups are enforced or not: {@code containerId} is
+     * then a firewall helper or the workload itself.
+     *
+     * @return the script's exit code and output; a script that didn't finish within {@code timeoutSeconds} is
+     *     reported as timed out, and its container removed
+     */
+    public ContainerExec.Result runInNamespace(String containerId, String script, int timeoutSeconds) {
+        ensureHelperImage();
+        HostConfig hostConfig = HostConfig.newHostConfig()
+                .withNetworkMode("container:" + containerId)
+                .withCapAdd(Capability.NET_ADMIN);
+        String runnerId = dockerClient.createContainerCmd(config.network().securityGroupEnforcement().helperImage())
+                .withHostConfig(hostConfig)
+                .withLabels(runnerLabels())
+                .withEntrypoint("sh", "-c")
+                .withCmd(script)
+                .exec().getId();
+        try {
+            dockerClient.startContainerCmd(runnerId).exec();
+            Integer status;
+            WaitContainerResultCallback wait = dockerClient.waitContainerCmd(runnerId)
+                    .exec(new WaitContainerResultCallback());
+            try {
+                status = wait.awaitStatusCode(timeoutSeconds, TimeUnit.SECONDS);
+            } catch (DockerClientException e) {
+                return new ContainerExec.Result(-1, output(runnerId), "", true);
+            } finally {
+                try {
+                    wait.close();
+                } catch (IOException e) {
+                    LOG.debugv("Could not close the wait for runner {0}: {1}", runnerId, e.getMessage());
+                }
+            }
+            return new ContainerExec.Result(status == null ? -1 : status, output(runnerId), "", false);
+        } finally {
+            removeRunner(runnerId);
+        }
+    }
+
+    /** Removes a {@link #runInNamespace} container, which is routine, unlike the stale ones lifecycle cleanup reports. */
+    private void removeRunner(String runnerId) {
+        try {
+            dockerClient.removeContainerCmd(runnerId).withForce(true).exec();
+        } catch (NotFoundException ignored) {
+            // Already gone.
+        } catch (Exception e) {
+            LOG.warnv("Could not remove network namespace runner {0}: {1}", runnerId, e.getMessage());
+        }
+    }
+
+    /** A runner's labels: this deployment's, so one left by a Floci that died mid-run can be told from another's. */
+    private Map<String, String> runnerLabels() {
+        Map<String, String> labels = new HashMap<>(ContainerStorageHelper.defaultLabels(config));
+        labels.put(ContainerStorageHelper.OWNER_LABEL, ContainerStorageHelper.ownerIdentity(config));
+        return labels;
+    }
+
+    /** Both streams of the container {@code containerId}, as it wrote them. */
+    private String output(String containerId) {
+        StringBuilder output = new StringBuilder();
+        try (ResultCallback.Adapter<Frame> callback = new ResultCallback.Adapter<Frame>() {
+            @Override public void onNext(Frame frame) {
+                output.append(new String(frame.getPayload(), StandardCharsets.UTF_8));
+            }
+        }) {
+            dockerClient.logContainerCmd(containerId).withStdOut(true).withStdErr(true).exec(callback)
+                    .awaitCompletion(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            output.append("(output unavailable: ").append(e.getMessage()).append(')');
+        }
+        return output.toString();
     }
 
     private void ensureHelperImage() {
@@ -346,19 +525,8 @@ public class SecurityGroupFirewallManager {
     private void apply(String helperId, String script) {
         for (int attempt = 0; attempt < 120; attempt++) {
             try {
-                byte[] content = script.getBytes(StandardCharsets.UTF_8);
-                ByteArrayOutputStream archive = new ByteArrayOutputStream(content.length + 1024);
-                try (TarArchiveOutputStream tar = new TarArchiveOutputStream(archive)) {
-                    TarArchiveEntry entry = new TarArchiveEntry("floci-sg.nft");
-                    entry.setSize(content.length);
-                    tar.putArchiveEntry(entry);
-                    tar.write(content);
-                    tar.closeArchiveEntry();
-                }
-                dockerClient.copyArchiveToContainerCmd(helperId)
-                        .withRemotePath("/tmp")
-                        .withTarInputStream(new ByteArrayInputStream(archive.toByteArray()))
-                        .exec();
+                RetryingTarCopier.copyBytes(dockerClient, helperId, "/tmp", "floci-sg.nft",
+                        script.getBytes(StandardCharsets.UTF_8), 0644);
                 String execId = dockerClient.execCreateCmd(helperId)
                         .withAttachStdout(true).withAttachStderr(true)
                         .withCmd("nft", "-f", "/tmp/floci-sg.nft").exec().getId();

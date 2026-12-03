@@ -1,17 +1,20 @@
 package io.floci.aws.services.cloudformation;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3Object;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -47,7 +50,7 @@ class AwsIncludeProcessorTest {
             + "  $map($states.result.Items, function($i) { $merge($map($keys($i), function($k) { {$k: $c($lookup($i, $k))} })) })\n"
             + ") %}";
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private final S3Service s3Service = mock(S3Service.class);
     private final AwsIncludeProcessor processor = new AwsIncludeProcessor(mapper, s3Service);
 
@@ -87,8 +90,16 @@ class AwsIncludeProcessorTest {
     }
 
     private JsonNode mergedSubstitutions(String templateYaml) throws Exception {
+        return mergedSubstitutions(templateYaml, Map.of(), "us-east-1", "000000000000", "", "", name -> null);
+    }
+
+    private JsonNode mergedSubstitutions(String templateYaml, Map<String, String> parameters,
+                                         String region, String accountId, String stackName, String stackId,
+                                         Function<String, String> importValueResolver) throws Exception {
         JsonNode template = new CloudFormationYamlParser(mapper).parse(templateYaml);
-        JsonNode merged = processor.mergeIncludes(template);
+        JsonNode merged = processor.mergeIncludes(template,
+                CloudFormationService.resolveDefaultParameters(template, parameters),
+                region, accountId, stackName, stackId, importValueResolver);
         return merged.at("/Resources/OrdersStateMachine/Properties/DefinitionSubstitutions");
     }
 
@@ -98,9 +109,9 @@ class AwsIncludeProcessorTest {
 
         JsonNode substitutions = mergedSubstitutions(blockForm());
 
-        assertEquals(EXPAND_ITEMS, substitutions.path("expandItems").asText(),
+        assertEquals(EXPAND_ITEMS, substitutions.path("expandItems").asString(),
                 "AWS::Include did not merge the snippet's scalar verbatim; substitutions are " + substitutions);
-        assertEquals("orders", substitutions.get("orderTableName").asText());
+        assertEquals("orders", substitutions.get("orderTableName").asString());
         assertFalse(substitutions.has("Fn::Transform"),
                 "the Fn::Transform node survived the merge");
     }
@@ -111,9 +122,9 @@ class AwsIncludeProcessorTest {
 
         JsonNode substitutions = mergedSubstitutions(flowForm());
 
-        assertEquals(EXPAND_ITEMS, substitutions.path("expandItems").asText(),
+        assertEquals(EXPAND_ITEMS, substitutions.path("expandItems").asString(),
                 "AWS::Include did not merge the snippet's scalar verbatim; substitutions are " + substitutions);
-        assertEquals("orders", substitutions.get("orderTableName").asText());
+        assertEquals("orders", substitutions.get("orderTableName").asString());
         assertFalse(substitutions.has("Fn::Transform"),
                 "the Fn::Transform node survived the merge");
     }
@@ -165,16 +176,16 @@ class AwsIncludeProcessorTest {
 
         JsonNode substitutions = mergedSubstitutions(template);
 
-        assertEquals("alreadyWrittenValue", substitutions.get("alreadyWrittenKey").asText(),
+        assertEquals("alreadyWrittenValue", substitutions.get("alreadyWrittenKey").asString(),
                 "a key already written beside Fn::Transform did not survive the merge");
-        assertEquals(EXPAND_ITEMS, substitutions.path("expandItems").asText());
-        assertEquals("orders", substitutions.get("orderTableName").asText());
+        assertEquals(EXPAND_ITEMS, substitutions.path("expandItems").asString());
+        assertEquals("orders", substitutions.get("orderTableName").asString());
 
         // Matches the shape read back from a deployed stack's processed template:
         // the sibling keys already written beside Fn::Transform keep their original order, and the
         // snippet's own keys are appended after them, not interleaved or reordered.
         List<String> fieldOrder = new ArrayList<>();
-        substitutions.fieldNames().forEachRemaining(fieldOrder::add);
+        substitutions.propertyNames().iterator().forEachRemaining(fieldOrder::add);
         assertEquals(List.of("alreadyWrittenKey", "expandItems", "orderTableName"), fieldOrder,
                 "sibling keys must precede the snippet's keys, both in their original order: " + fieldOrder);
     }
@@ -215,9 +226,135 @@ class AwsIncludeProcessorTest {
     }
 
     @Test
+    void fnSubLocationResolvesPseudoParametersAndTemplateParameters() throws Exception {
+        stubSnippet("snippets-eu-west-1", "prod/names.yaml", "orderTableName: orders-eu\n");
+        String template = """
+            Parameters:
+              Env:
+                Type: String
+                Default: dev
+            Resources:
+              OrdersStateMachine:
+                Type: AWS::StepFunctions::StateMachine
+                Properties:
+                  DefinitionSubstitutions:
+                    Fn::Transform:
+                      Name: AWS::Include
+                      Parameters:
+                        Location: !Sub s3://snippets-${AWS::Region}/${Env}/names.yaml
+            """;
+
+        JsonNode substitutions = mergedSubstitutions(template, Map.of("Env", "prod"),
+                "eu-west-1", "123456789012", "orders-stack",
+                "arn:aws:cloudformation:eu-west-1:123456789012:stack/orders-stack/1", name -> null);
+
+        assertEquals("orders-eu", substitutions.get("orderTableName").asString());
+        assertFalse(substitutions.has("Fn::Transform"));
+    }
+
+    @Test
+    void fnSubArrayLocationResolvesVariableMapAndDefaultParameters() throws Exception {
+        stubSnippet("snippets-us-east-1", "custom/names.yaml", "orderTableName: orders-custom\n");
+        String template = """
+            Parameters:
+              BucketPrefix:
+                Type: String
+                Default: snippets
+            Resources:
+              OrdersStateMachine:
+                Type: AWS::StepFunctions::StateMachine
+                Properties:
+                  DefinitionSubstitutions:
+                    Fn::Transform:
+                      Name: AWS::Include
+                      Parameters:
+                        Location:
+                          Fn::Sub:
+                            - s3://${BucketPrefix}-${AWS::Region}/${Folder}/names.yaml
+                            - Folder: custom
+            """;
+
+        JsonNode substitutions = mergedSubstitutions(template);
+
+        assertEquals("orders-custom", substitutions.get("orderTableName").asString());
+        assertFalse(substitutions.has("Fn::Transform"));
+    }
+
+    @Test
+    void fnSubLocationWithUnresolvedVariableIsRejected() {
+        String template = """
+            Resources:
+              OrdersStateMachine:
+                Type: AWS::StepFunctions::StateMachine
+                Properties:
+                  DefinitionSubstitutions:
+                    Fn::Transform:
+                      Name: AWS::Include
+                      Parameters:
+                        Location: !Sub s3://snippets-${Missing}/names.yaml
+            """;
+
+        AwsException e = assertThrows(AwsException.class, () -> mergedSubstitutions(template));
+        assertTrue(e.getMessage().contains("\"Fn::Sub\":\"s3://snippets-${Missing}/names.yaml\""),
+                "unresolved Fn::Sub variable must reject the Location node rather than substituting the variable name: "
+                        + e.getMessage());
+    }
+
+    @Test
+    void fnSubLocationWithImportValueResolvesExport() throws Exception {
+        stubSnippet("exported-snippets", "names.yaml", "orderTableName: orders-exported\n");
+        String template = """
+            Resources:
+              OrdersStateMachine:
+                Type: AWS::StepFunctions::StateMachine
+                Properties:
+                  DefinitionSubstitutions:
+                    Fn::Transform:
+                      Name: AWS::Include
+                      Parameters:
+                        Location:
+                          Fn::Sub:
+                            - s3://${Bucket}/names.yaml
+                            - Bucket: { Fn::ImportValue: SharedSnippetBucket }
+            """;
+
+        JsonNode substitutions = mergedSubstitutions(template, Map.of(), "us-east-1", "000000000000", "", "",
+                exportName -> "SharedSnippetBucket".equals(exportName) ? "exported-snippets" : null);
+
+        assertEquals("orders-exported", substitutions.get("orderTableName").asString());
+        assertFalse(substitutions.has("Fn::Transform"));
+    }
+
+    @Test
+    void refLocationResolvesTemplateParameter() throws Exception {
+        stubMeasuredFragment();
+        String template = """
+            Parameters:
+              InputValue:
+                Type: String
+                Default: %s
+            Resources:
+              OrdersStateMachine:
+                Type: AWS::StepFunctions::StateMachine
+                Properties:
+                  DefinitionSubstitutions:
+                    Fn::Transform:
+                      Name: AWS::Include
+                      Parameters:
+                        Location: { Ref: InputValue }
+            """.formatted(LOCATION);
+
+        JsonNode substitutions = mergedSubstitutions(template);
+
+        assertEquals(EXPAND_ITEMS, substitutions.path("expandItems").asString());
+        assertEquals("orders", substitutions.get("orderTableName").asString());
+        assertFalse(substitutions.has("Fn::Transform"));
+    }
+
+    @Test
     void locationAsAMappingNamesTheNodeInTheRejectionMessage() {
         // Location: {Ref: InputValue} is the form AWS's own Fn::Transform documentation uses in its
-        // only AWS::Include example. Ref resolution is not implemented; the node must still be named.
+        // AWS::Include example. When InputValue is not declared, the unresolved node is named.
         String template = """
             Resources:
               OrdersStateMachine:
@@ -280,10 +417,10 @@ class AwsIncludeProcessorTest {
 
         JsonNode substitutions = mergedSubstitutions(blockForm());
 
-        assertEquals("SomeOtherMacro", substitutions.at("/someResource/Fn::Transform/Name").asText(),
+        assertEquals("SomeOtherMacro", substitutions.at("/someResource/Fn::Transform/Name").asString(),
                 "the foreign transform node did not survive the merge untouched");
-        assertEquals("bar", substitutions.at("/someResource/Fn::Transform/Parameters/Foo").asText());
-        assertEquals("orders", substitutions.get("orderTableName").asText());
+        assertEquals("bar", substitutions.at("/someResource/Fn::Transform/Parameters/Foo").asString());
+        assertEquals("orders", substitutions.get("orderTableName").asString());
     }
 
     @Test
@@ -357,10 +494,10 @@ class AwsIncludeProcessorTest {
         JsonNode first = merged.at("/Resources/OrdersStateMachine/Properties/DefinitionSubstitutions");
         JsonNode second = merged.at("/Resources/InventoryStateMachine/Properties/DefinitionSubstitutions");
 
-        assertEquals("orders", first.path("orderTableName").asText(),
+        assertEquals("orders", first.path("orderTableName").asString(),
                 "the first resource's Fn::Transform did not merge; substitutions are " + first);
         assertFalse(first.has("Fn::Transform"));
-        assertEquals("second-orders", second.path("secondOrderTableName").asText(),
+        assertEquals("second-orders", second.path("secondOrderTableName").asString(),
                 "the second resource's Fn::Transform did not merge; a regression that splices the "
                         + "first include and stops would leave this unset: substitutions are " + second);
         assertFalse(second.has("Fn::Transform"));
