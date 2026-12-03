@@ -8122,7 +8122,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
                     instance.getContainerHost(), instance.getContainerPort());
         }
 
-        validateTargetEngineFamily(proxy, engine);
+        validateTargetEngineFamily(proxy, engine, clusterCount == 1);
         if (targetGroup.getTargets().stream().anyMatch(existing ->
                 existing.getType().equals(target.getType())
                         && existing.getRdsResourceId().equals(target.getRdsResourceId()))) {
@@ -10839,11 +10839,11 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
         }
     }
 
-    private void validateTargetEngineFamily(DbProxy proxy, DatabaseEngine targetEngine) {
+    private void validateTargetEngineFamily(DbProxy proxy, DatabaseEngine targetEngine, boolean clusterTarget) {
         boolean compatible = switch (proxy.getEngineFamily()) {
             case "POSTGRESQL" -> targetEngine == DatabaseEngine.POSTGRES;
             case "MYSQL" -> targetEngine == DatabaseEngine.MYSQL || targetEngine == DatabaseEngine.MARIADB;
-            case "SQLSERVER" -> targetEngine == DatabaseEngine.SQLSERVER;
+            case "SQLSERVER" -> targetEngine == DatabaseEngine.SQLSERVER && !clusterTarget;
             default -> false;
         };
         if (!compatible) {
@@ -10874,7 +10874,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
             }
             validateProxyTargetScope(cluster.getDbClusterArn(), proxyAccountId, region,
                     "DB cluster", clusterId);
-            validateTargetEngineFamily(proxy, cluster.getEngine());
+            validateTargetEngineFamily(proxy, cluster.getEngine(), true);
         } else if (!instanceIds.isEmpty()) {
             String instanceId = instanceIds.get(0);
             String proxyAccountId = accountIdFromArn(proxy.getDbProxyArn());
@@ -10889,7 +10889,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
             }
             validateProxyTargetScope(instance.getDbInstanceArn(), proxyAccountId, region,
                     "DB instance", instanceId);
-            validateTargetEngineFamily(proxy, instance.getEngine());
+            validateTargetEngineFamily(proxy, instance.getEngine(), false);
         }
     }
 
@@ -11082,7 +11082,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
             throw new AwsException("InvalidDBProxyStateFault",
                     "Target backend for proxy " + proxy.getDbProxyName() + " is not available.", 400);
         }
-        validateTargetEngineFamily(proxy, engine);
+        validateTargetEngineFamily(proxy, engine, clusterTarget);
         String effectiveMasterUser = masterUser != null ? masterUser : "root";
         String targetId = target.getRdsResourceId();
         proxyManager.startProxy(dbProxyRelayKey(proxy), backendRuntimeId, engine, proxy.isIamAuth(), proxy.getProxyPort(),

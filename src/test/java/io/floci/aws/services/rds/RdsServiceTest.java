@@ -10066,6 +10066,23 @@ class RdsServiceTest {
         assertEquals("InvalidParameterValue", e.getErrorCode());
     }
 
+    @Test
+    void sqlServerProxyRejectsSqlServerClusterTarget() {
+        when(config.services().rds().mock()).thenReturn(true);
+        rdsService.createDbCluster("mssql-cluster", "sqlserver-se", "15.00",
+                "sa", "Password123!", null, false, null);
+        createSqlServerProxy("DISABLED");
+
+        AwsException e = assertThrows(AwsException.class, () ->
+                rdsService.registerDbProxyTargets("mssql-proxy", null,
+                        List.of("mssql-cluster"), List.of(), 0, 0));
+
+        assertEquals("InvalidParameterValue", e.getErrorCode());
+        assertEquals("Target engine SQLSERVER is incompatible with proxy engine family SQLSERVER.",
+                e.getMessage());
+        assertTrue(rdsService.describeDbProxyTargets("mssql-proxy", "default", "us-east-1").isEmpty());
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"REQUIRED", "ENABLED"})
     void realModeSqlServerProxyWithIamAuthRefusesTargetRegistration(String iamAuth) {
@@ -10108,6 +10125,7 @@ class RdsServiceTest {
 
         assertEquals("InvalidDBProxyStateFault", e.getErrorCode());
         assertFalse(rdsService.getDbProxy("mssql-proxy", "us-east-1").isIamAuth());
+        verify(proxyManager, never()).stopProxy(any());
     }
 
     @Test
