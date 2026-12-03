@@ -5,7 +5,7 @@ import io.floci.aws.core.common.ContainerTeardown;
 import io.floci.aws.core.common.ContainerTeardowns;
 import io.floci.aws.core.common.ServiceRegistry;
 import io.floci.aws.core.storage.PersistentPathValidator;
-import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.core.storage.base.StorageFactory;
 import io.floci.aws.lifecycle.inithook.InitializationHook;
 import io.floci.aws.lifecycle.inithook.InitializationHooksRunner;
 import io.floci.aws.services.amazonmq.AmazonMqService;
@@ -48,6 +48,7 @@ import io.floci.aws.services.pipes.PipesService;
 import io.floci.aws.services.rds.RdsService;
 import io.floci.aws.services.rds.container.RdsContainerManager;
 import io.floci.aws.services.rds.integration.RdsIntegrationLoader;
+import io.floci.aws.services.rds.integration.RdsIntegrationReplicator;
 import io.floci.aws.services.rds.proxy.RdsProxyManager;
 import io.floci.aws.services.redshift.RedshiftDynamoDbZeroEtlConsumer;
 import io.floci.aws.services.sagemaker.SageMakerService;
@@ -143,6 +144,7 @@ public class EmulatorLifecycle {
     private final DynamoDbRuntime dynamoDbRuntime;
     private final RedshiftDynamoDbZeroEtlConsumer redshiftZeroEtlConsumer;
     private final RdsIntegrationLoader rdsIntegrationLoader;
+    private final RdsIntegrationReplicator rdsIntegrationReplicator;
     // Set on the boot thread, read by the async HttpServerStart observer.
     private volatile CompletableFuture<Void> metadataServerStarted = CompletableFuture.completedFuture(null);
 
@@ -197,7 +199,8 @@ public class EmulatorLifecycle {
                              EksService eksService,
                              CodeArtifactService codeArtifactService,
                              CloudWatchMetricsService cloudWatchMetricsService,
-                             RdsIntegrationLoader rdsIntegrationLoader) {
+                             RdsIntegrationLoader rdsIntegrationLoader,
+                             RdsIntegrationReplicator rdsIntegrationReplicator) {
         this.storageFactory = storageFactory;
         this.serviceRegistry = serviceRegistry;
         this.config = config;
@@ -250,6 +253,7 @@ public class EmulatorLifecycle {
         this.dynamoDbRuntime = dynamoDbRuntime;
         this.redshiftZeroEtlConsumer = redshiftZeroEtlConsumer;
         this.rdsIntegrationLoader = rdsIntegrationLoader;
+        this.rdsIntegrationReplicator = rdsIntegrationReplicator;
     }
 
     void onStart(@Observes StartupEvent ignored) {
@@ -308,6 +312,7 @@ public class EmulatorLifecycle {
         redshiftZeroEtlConsumer.startPersistedIntegrations();
         rdsService.restorePersistedRuntime();
         rdsIntegrationLoader.resumeInterruptedLoads();
+        rdsIntegrationReplicator.resumeReplication();
         if (config.services().memorydb().enabled()) {
             memoryDbService.restorePersistedRuntime().exceptionally(ex -> {
                 LOG.warnv(ex, "MemoryDB runtime restoration failed");
@@ -417,7 +422,7 @@ public class EmulatorLifecycle {
         // Compare against quarkus.http.port, not floci.port: it can be overridden alone, and
         // under TLS it is the internal backend while TlsProxyServer serves floci.port. A
         // hardcoded 4566 here made start/ready hooks never run on a non-default port (#2437).
-        if (event.options().getPort() != httpPort) {
+        if (event.config().getTcpPort() != httpPort) {
             return;
         }
         boolean hasStart = initializationHooksRunner.hasHooks(InitializationHook.START);

@@ -1,10 +1,9 @@
 package io.floci.aws.services.emr;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.ContainerTeardown;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.SparkConnectProxy;
 import io.floci.aws.services.ec2.model.Instance;
@@ -22,6 +21,8 @@ import io.floci.aws.services.iam.model.InstanceProfile;
 import io.floci.aws.testing.InMemoryStorageFactory;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -199,10 +200,10 @@ class EmrServiceContainerStepsTest {
         assertEquals("RUNNING", service.describeStep(cluster.getId(), cluster.getSteps().get(1).getId()).getState());
         // The step's FAILED, then the next one's RUNNING.
         JsonNode event = fixture.published.get(fixture.published.size() - 2).path("detail");
-        assertEquals("FAILED", event.path("state").asText());
-        assertEquals("ERROR", event.path("severity").asText());
+        assertEquals("FAILED", event.path("state").asString());
+        assertEquals("ERROR", event.path("severity").asString());
         assertEquals("Step " + failedId + " (breaks) in Amazon EMR cluster " + cluster.getId() + " (continuing) failed"
-                + " at 2026-01-01 00:00 UTC.", event.path("message").asText());
+                + " at 2026-01-01 00:00 UTC.", event.path("message").asString());
         runner.outcome = SparkJobRunner.Outcome.exitedWith(0);
         fixture.runStepThread();
         assertEquals("WAITING", service.describeCluster(cluster.getId()).getState());
@@ -225,11 +226,11 @@ class EmrServiceContainerStepsTest {
         assertEquals(List.of("STARTING", "PENDING breaks", "PENDING never", "RUNNING breaks", "FAILED breaks",
                 "CANCELLED never", "TERMINATED_WITH_ERRORS"), fixture.states());
         JsonNode event = fixture.published.get(fixture.published.size() - 1).path("detail");
-        assertEquals("CRITICAL", event.path("severity").asText());
+        assertEquals("CRITICAL", event.path("severity").asString());
         assertEquals("{\"code\":\"STEP_FAILURE\",\"message\":\"Shut down as step failed\"}",
-                event.path("stateChangeReason").asText());
+                event.path("stateChangeReason").asString());
         assertEquals("Amazon EMR Cluster " + cluster.getId() + " (doomed) has terminated with errors at"
-                + " 2026-01-01 00:00 UTC with a reason of STEP_FAILURE.", event.path("message").asText());
+                + " 2026-01-01 00:00 UTC with a reason of STEP_FAILURE.", event.path("message").asString());
     }
 
     @Test
@@ -1128,12 +1129,13 @@ class EmrServiceContainerStepsTest {
                 "public.ecr.aws/emr-serverless/hive/emr-7.5.0:latest", "true", "false")),
                 fixture.releaseImages.asked);
         assertEquals(List.of("trinodb/trino:446"), fixture.releaseImages.trinoImages);
-        assertEquals(new ClusterStorage.Trino("trinodb/trino:446", 2048, Map.of("hive", Map.of("hive.metastore",
-                "glue"), "tpch", Map.of()), Map.of("http-server.http.port", "8890"),
-                Map.of("node.environment", "production"), Map.of("io.trino", "DEBUG"),
+        assertEquals(new ClusterStorage.QueryEngine(EmrTrino.ENGINE, "trinodb/trino:446", 2048,
+                Map.of("hive", Map.of("hive.metastore", "glue"), "tpch", Map.of()),
+                Map.of("http-server.http.port", "8890"), Map.of("node.environment", "production"),
+                Map.of("io.trino", "DEBUG"),
                 Map.of("DB_PASSWORD", "s3cret"), Map.of(), Map.of("password-authenticator.name", "ldap", "ldap.url",
                 "ldaps://ldap.example.com:636"), null, 4, 1024, null),
-                fixture.clusterStorage.metastores.get(0).trino());
+                fixture.clusterStorage.metastores.get(0).queryEngine());
         SparkJobRunner.Job job = runner.jobs.get(0);
         assertEquals(args, job.command());
         String host = fixture.clusterStorage.hdfs.get(0).get(1);
@@ -1156,8 +1158,9 @@ class EmrServiceContainerStepsTest {
         fixture.runStepThread();
         fixture.runStepThread();
         assertEquals(List.of("true"), runner.jobs.get(0).command());
-        assertEquals(new ClusterStorage.Trino("trinodb/trino:446", 2048, Map.of(), Map.of(), Map.of(), Map.of(),
-                Map.of(), null, Map.of(), null, 4, 1024, null), fixture.clusterStorage.metastores.get(0).trino());
+        assertEquals(new ClusterStorage.QueryEngine(EmrTrino.ENGINE, "trinodb/trino:446", 2048, Map.of(), Map.of(),
+                Map.of(), Map.of(), Map.of(), null, Map.of(), null, 4, 1024, null),
+                fixture.clusterStorage.metastores.get(0).queryEngine());
         assertEquals(0, fixture.stepThreadsWaiting());
     }
 
@@ -1181,10 +1184,85 @@ class EmrServiceContainerStepsTest {
         }
 
         // What the actions wrote is in the image they left, the primary node's.
-        assertEquals(new ClusterStorage.Trino("trinodb/trino:446", 2048, Map.of(),
+        assertEquals(new ClusterStorage.QueryEngine(EmrTrino.ENGINE, "trinodb/trino:446", 2048, Map.of(),
                 Map.of("http-server.authentication.type", "PASSWORD"), Map.of(), Map.of(), Map.of(), null,
                 Map.of("password-authenticator.name", "file", "file.password-file", "/home/hadoop/password.db"),
-                "sha256:" + id, 4, 1024, null), bootstrapping.clusterStorage.metastores.get(0).trino());
+                "sha256:" + id, 4, 1024, null), bootstrapping.clusterStorage.metastores.get(0).queryEngine());
+    }
+
+    @Test
+    void aClusterWithPrestoRunsPrestoDbBesideItsMetastoreAndItsStepsPrestoCliReachesIt() {
+        fixture.clusterStorage.ownNetwork = true;
+        EmrService withPresto = fixture.withEngines(false, true);
+        List<String> args = List.of("presto-cli", "--catalog", "hive", "--execute", "SHOW SCHEMAS");
+        EmrStep step = sparkStep("presto", "CONTINUE");
+        step.setArgs(args);
+        EmrCluster requested = cluster("presto", true, step);
+        requested.setApplications("[{\"Name\": \"Presto\"}]");
+        requested.setConfigurations("[{\"Classification\": \"presto-connector-hive\", \"Properties\": "
+                + "{\"hive.metastore\": \"glue\"}}, {\"Classification\": \"presto-config\", \"Properties\": "
+                + "{\"http-server.http.port\": \"8890\"}}, {\"Classification\": \"presto-node\", \"Properties\": "
+                + "{\"node.environment\": \"production\"}}, {\"Classification\": \"trino-config\", \"Properties\": "
+                + "{\"query.max-memory\": \"1GB\"}}]");
+        withPresto.runJobFlow(requested, REGION);
+
+        fixture.runStepThread();
+
+        // The image has Hive, as EMR installs hive-client and hcatalog-server with Presto, and the CLI of the PrestoDB
+        // the release ships, 0.287 for emr-7.5.0.
+        assertEquals(List.of("prestodb/presto:0.287"), fixture.releaseImages.trinoImages);
+        ClusterStorage.QueryEngine presto = fixture.clusterStorage.metastores.get(0).queryEngine();
+        assertEquals(EmrPresto.ENGINE, presto.engine());
+        assertEquals("prestodb/presto:0.287", presto.image());
+        // Its presto- classifications, no trino- one, and no exchange manager.
+        assertEquals(Map.of("hive", Map.of("hive.metastore", "glue")), presto.connectors());
+        assertEquals(Map.of("http-server.http.port", "8890"), presto.config());
+        assertEquals(Map.of("node.environment", "production"), presto.node());
+        assertNull(presto.exchangeManager());
+        String host = fixture.clusterStorage.hdfs.get(0).get(1);
+        assertEquals("http://" + host + ":8890", runner.jobs.get(0).environment().get("FLOCI_PRESTO_SERVER"));
+        assertFalse(runner.jobs.get(0).environment().containsKey("FLOCI_TRINO_SERVER"));
+    }
+
+    @Test
+    void aClusterWhosePrestoWouldLetEveryoneInSaysWhyItsHostRefusesItsClients() {
+        fixture.clusterStorage.ownNetwork = true;
+        EmrService withPresto = fixture.withEngines(false, true);
+        EmrCluster requested = cluster("presto", true);
+        requested.setApplications("[{\"Name\": \"Presto\"}]");
+        requested.setConfigurations("[{\"Classification\": \"presto-config\", \"Properties\": "
+                + "{\"http-server.authentication.type\": \"PASSWORD\"}}]");
+        String id = withPresto.runJobFlow(requested, REGION).getId();
+
+        assertEquals(EmrPresto.NO_AUTHENTICATION, withPresto.queryEngineCluster(id).orElseThrow().refusal());
+        // Nothing of it starts as the cluster becomes ready, its image not even pulled.
+        assertEquals(0, fixture.stepThreadsWaiting());
+    }
+
+    @Test
+    void aClusterThatNamesTrinoAndPrestoRunsTrinoAsTheyCannotRunTogether() {
+        fixture.clusterStorage.ownNetwork = true;
+        EmrService withBoth = fixture.withEngines(true, true);
+        EmrCluster requested = cluster("both", true);
+        requested.setApplications("[{\"Name\": \"Presto\"}, {\"Name\": \"Trino\"}]");
+        withBoth.runJobFlow(requested, REGION);
+
+        fixture.runStepThread();
+        fixture.runStepThread();
+
+        // "Trino and Presto can't run simultaneously on the same cluster."
+        assertEquals(EmrTrino.ENGINE, fixture.clusterStorage.metastores.get(0).queryEngine().engine());
+    }
+
+    @Test
+    void aClusterWithPrestoRunsNoneWhereFlocisPrestoIsOff() {
+        fixture.clusterStorage.ownNetwork = true;
+        EmrCluster requested = cluster("presto", true);
+        requested.setApplications("[{\"Name\": \"Presto\"}]");
+
+        fixture.withEngines(true, false).runJobFlow(requested, REGION);
+
+        assertEquals(0, fixture.stepThreadsWaiting());
     }
 
     @Test
@@ -1203,7 +1281,7 @@ class EmrServiceContainerStepsTest {
         // metastore EMR installs with Trino runs, and the release's Trino, 479.
         ClusterStorage.HiveMetastore metastore = fixture.clusterStorage.metastores.get(0);
         assertFalse(metastore.hdfs());
-        assertEquals("trinodb/trino:479", metastore.trino().image());
+        assertEquals("trinodb/trino:479", metastore.queryEngine().image());
         assertEquals(List.of(), fixture.clusterStorage.yarns);
         // In the release's Hive image, as on a cluster without YARN.
         assertEquals("public.ecr.aws/emr-serverless/hive/emr-7.14.0:latest", fixture.clusterStorage.hdfs.get(0).get(2));
@@ -1233,7 +1311,7 @@ class EmrServiceContainerStepsTest {
         assertEquals(2, fixture.clusterStorage.yarns.size());
         // Their Trino's workers run on YARN's nodes.
         assertTrue(fixture.clusterStorage.metastores.stream()
-                .allMatch(metastore -> metastore.trino().ownNodes() == null));
+                .allMatch(metastore -> metastore.queryEngine().ownNodes() == null));
     }
 
     @Test
@@ -1249,7 +1327,7 @@ class EmrServiceContainerStepsTest {
         fixture.runStepThread();
 
         // Its core and task nodes run Trino's workers, and no YARN.
-        ClusterStorage.Trino trino = fixture.clusterStorage.metastores.get(0).trino();
+        ClusterStorage.QueryEngine trino = fixture.clusterStorage.metastores.get(0).queryEngine();
         assertEquals(List.of("1-1", "2-1"), trino.ownNodes().get().stream().map(ClusterStorage.Node::id).toList());
         assertEquals(List.of(), fixture.clusterStorage.yarns);
         String task = cluster.getInstanceGroups().get(2).getId();
@@ -1286,7 +1364,7 @@ class EmrServiceContainerStepsTest {
         bootstrap.bootstraps.forEach(ran -> roles.put(String.valueOf(ran.node()), ran.instanceRole()));
         assertEquals(Map.of("null", "MASTER", "1-1", "CORE", "2-1", "TASK"), roles);
         assertEquals(List.of("sha256:" + id + "-1-1", "sha256:" + id + "-2-1"), bootstrapping.clusterStorage.metastores
-                .get(0).trino().workers(null).stream().map(ClusterStorage.Node::image).toList());
+                .get(0).queryEngine().workers(null).stream().map(ClusterStorage.Node::image).toList());
     }
 
     @Test
@@ -1355,14 +1433,15 @@ class EmrServiceContainerStepsTest {
         hive.setApplications("[{\"Name\": \"Hive\"}]");
         String hiveId = withTrino.runJobFlow(hive, REGION).getId();
 
-        assertEquals(Optional.of(new EmrService.TrinoCluster(ACCOUNT, REGION, trinoId, "WAITING", 8890)),
-                withTrino.trinoCluster(trinoId));
-        assertEquals(Optional.empty(), withTrino.trinoCluster(hiveId));
-        assertEquals(Optional.empty(), withTrino.trinoCluster("j-NOSUCHCLUSTER"));
+        assertEquals(Optional.of(new EmrService.QueryEngineCluster(ACCOUNT, REGION, trinoId, "WAITING",
+                EmrTrino.ENGINE, 8890)),
+                withTrino.queryEngineCluster(trinoId));
+        assertEquals(Optional.empty(), withTrino.queryEngineCluster(hiveId));
+        assertEquals(Optional.empty(), withTrino.queryEngineCluster("j-NOSUCHCLUSTER"));
         // With Floci's Trino off, or on a network its steps share, it runs none.
-        assertEquals(Optional.empty(), service.trinoCluster(trinoId));
+        assertEquals(Optional.empty(), service.queryEngineCluster(trinoId));
         fixture.clusterStorage.ownNetwork = false;
-        assertEquals(Optional.empty(), withTrino.trinoCluster(trinoId));
+        assertEquals(Optional.empty(), withTrino.queryEngineCluster(trinoId));
     }
 
     @Test
@@ -1436,7 +1515,7 @@ class EmrServiceContainerStepsTest {
         EmrCluster cluster = service.runJobFlow(cluster("described", true, sparkStep("breaks", "CONTINUE")), REGION);
         runner.outcome = SparkJobRunner.Outcome.couldNotStart("Could not pull image: Downloading");
         fixture.runStepThread();
-        ObjectMapper objectMapper = new ObjectMapper();
+        ObjectMapper objectMapper = JacksonConfig.jsonMapper();
 
         JsonNode answer = (JsonNode) new EmrHandler(service, mock(EmrStudioService.class),
                 mock(EmrNotebookExecutionService.class), mock(EmrAppUiService.class), objectMapper)
@@ -1444,10 +1523,10 @@ class EmrServiceContainerStepsTest {
                         .put("StepId", cluster.getSteps().get(0).getId()), REGION).getEntity();
 
         JsonNode status = answer.path("Step").path("Status");
-        assertEquals("FAILED", status.path("State").asText());
-        assertEquals("Unknown Error", status.path("FailureDetails").path("Reason").asText());
+        assertEquals("FAILED", status.path("State").asString());
+        assertEquals("Unknown Error", status.path("FailureDetails").path("Reason").asString());
         assertEquals("The step could not start: Could not pull image: Downloading",
-                status.path("FailureDetails").path("Message").asText());
+                status.path("FailureDetails").path("Message").asString());
     }
 
     @Test
@@ -1871,7 +1950,7 @@ class EmrServiceContainerStepsTest {
             RegionResolver regionResolver = new RegionResolver(REGION, ACCOUNT);
 
             new EmrService(new InMemoryStorageFactory(ACCOUNT), config, regionResolver,
-                    new EmrEventPublisher(mock(EventBridgeService.class), new ObjectMapper(), regionResolver),
+                    new EmrEventPublisher(mock(EventBridgeService.class), JacksonConfig.jsonMapper(), regionResolver),
                     sparkRunner, bootstrapRunner, clusterStorage, mock(EmrReleaseImages.class), mock(IamService.class),
                     mock(SparkConnectProxy.class))
                     .shutdown();
@@ -2458,7 +2537,7 @@ class EmrServiceContainerStepsTest {
         String failedId = bootstrapping.service.runJobFlow(bootstrapped(cluster("failed", true)), REGION).getId();
         bootstrapping.runStepThread();
         String waitingId = bootstrapping.service.runJobFlow(cluster("waiting", true), REGION).getId();
-        ObjectMapper objectMapper = new ObjectMapper();
+        ObjectMapper objectMapper = JacksonConfig.jsonMapper();
         EmrHandler handler = new EmrHandler(bootstrapping.service, mock(EmrStudioService.class),
                 mock(EmrNotebookExecutionService.class), mock(EmrAppUiService.class), objectMapper);
         String page = ERROR_CODE_PAGES + "BOOTSTRAP_FAILURE_PRIMARY_WITH_NON_ZERO_CODE.html";
@@ -2479,7 +2558,7 @@ class EmrServiceContainerStepsTest {
         assertFalse(statuses.get(waitingId).has("ErrorDetails"));
         assertEquals(2, listed.size());
         for (JsonNode summary : listed) {
-            assertEquals(statuses.get(summary.path("Id").asText()), summary.path("Status"));
+            assertEquals(statuses.get(summary.path("Id").asString()), summary.path("Status"));
         }
     }
 

@@ -4,7 +4,7 @@ import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.ContainerTeardown;
 import io.floci.aws.core.common.ServiceRegistry;
 import io.floci.aws.core.storage.PersistentPathValidator;
-import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.core.storage.base.StorageFactory;
 import io.floci.aws.lifecycle.inithook.InitializationHook;
 import io.floci.aws.lifecycle.inithook.InitializationHooksRunner;
 import io.floci.aws.services.amazonmq.AmazonMqService;
@@ -47,6 +47,7 @@ import io.floci.aws.services.pipes.PipesService;
 import io.floci.aws.services.rds.RdsService;
 import io.floci.aws.services.rds.container.RdsContainerManager;
 import io.floci.aws.services.rds.integration.RdsIntegrationLoader;
+import io.floci.aws.services.rds.integration.RdsIntegrationReplicator;
 import io.floci.aws.services.rds.proxy.RdsProxyManager;
 import io.floci.aws.services.redshift.RedshiftDynamoDbZeroEtlConsumer;
 import io.floci.aws.services.sagemaker.SageMakerService;
@@ -58,7 +59,7 @@ import io.quarkus.runtime.ShutdownDelayInitiatedEvent;
 import io.quarkus.runtime.ShutdownEvent;
 import io.quarkus.runtime.StartupEvent;
 import io.quarkus.vertx.http.HttpServerStart;
-import io.vertx.core.http.HttpServerOptions;
+import io.vertx.core.http.HttpServerConfig;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.enterprise.event.ObservesAsync;
@@ -166,6 +167,7 @@ class EmulatorLifecycleTest {
     @Mock private DynamoDbRuntime dynamoDbRuntime;
     @Mock private RedshiftDynamoDbZeroEtlConsumer redshiftZeroEtlConsumer;
     @Mock private RdsIntegrationLoader rdsIntegrationLoader;
+    @Mock private RdsIntegrationReplicator rdsIntegrationReplicator;
 
     private EmulatorLifecycle emulatorLifecycle;
 
@@ -229,7 +231,7 @@ class EmulatorLifecycleTest {
                 schemaCreationWorker, stepFunctionsService, durableExecutionService, containerTeardowns,
                 persistentPathValidator,
                 dynamoDbRuntime, redshiftZeroEtlConsumer, eksService, codeArtifactService,
-                cloudWatchMetricsService, rdsIntegrationLoader);
+                cloudWatchMetricsService, rdsIntegrationLoader, rdsIntegrationReplicator);
         Mockito.lenient().when(containerTeardowns.iterator())
                 .thenReturn(Collections.emptyIterator());
     }
@@ -424,7 +426,7 @@ class EmulatorLifecycleTest {
         emulatorLifecycle.onStart(Mockito.mock(StartupEvent.class));
         verify(eksService, never()).restorePersistedRuntime();
 
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566)));
         verify(eksService).restorePersistedRuntime();
     }
 
@@ -441,7 +443,7 @@ class EmulatorLifecycleTest {
         emulatorLifecycle.onStart(Mockito.mock(StartupEvent.class));
 
         Thread httpStart = Thread.ofVirtual().start(() ->
-                emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566))));
+                emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566))));
         verify(eksService, Mockito.after(300).never()).restorePersistedRuntime();
 
         imdsStarted.complete(null);
@@ -456,7 +458,7 @@ class EmulatorLifecycleTest {
         when(initializationHooksRunner.hasHooks(InitializationHook.START)).thenReturn(true);
         when(initializationHooksRunner.hasHooks(InitializationHook.READY)).thenReturn(true);
 
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566)));
 
         InOrder inOrder = Mockito.inOrder(initializationHooksRunner, initLifecycleState, eksService);
         inOrder.verify(initializationHooksRunner).run(InitializationHook.START);
@@ -475,7 +477,7 @@ class EmulatorLifecycleTest {
 
         try (MockedStatic<Quarkus> quarkus = Mockito.mockStatic(Quarkus.class,
                 Mockito.withSettings().mockMaker(MockMakers.INLINE))) {
-            emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566)));
+            emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566)));
             quarkus.verify(Quarkus::asyncExit, never());
         }
         verify(initLifecycleState).markReadyCompleted();
@@ -488,7 +490,7 @@ class EmulatorLifecycleTest {
         when(initializationHooksRunner.hasHooks(InitializationHook.READY)).thenReturn(false);
 
         emulatorLifecycle.onStart(Mockito.mock(StartupEvent.class));
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566)));
 
         verify(eksService, Mockito.never()).restorePersistedRuntime();
     }
@@ -502,7 +504,7 @@ class EmulatorLifecycleTest {
         when(initializationHooksRunner.hasHooks(InitializationHook.READY)).thenReturn(false);
 
         emulatorLifecycle.onStart(Mockito.mock(StartupEvent.class));
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566)));
 
         verify(eksService, Mockito.never()).restorePersistedRuntime();
     }
@@ -936,7 +938,7 @@ class EmulatorLifecycleTest {
         when(initializationHooksRunner.hasHooks(InitializationHook.START)).thenReturn(true);
         when(initializationHooksRunner.hasHooks(InitializationHook.READY)).thenReturn(false);
 
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566)));
 
         verify(initializationHooksRunner).run(InitializationHook.START);
         verify(initLifecycleState).markStartCompleted();
@@ -950,7 +952,7 @@ class EmulatorLifecycleTest {
         when(initializationHooksRunner.hasHooks(InitializationHook.START)).thenReturn(true);
         when(initializationHooksRunner.hasHooks(InitializationHook.READY)).thenReturn(true);
 
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4577)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4577)));
 
         verify(initializationHooksRunner).run(InitializationHook.START);
         verify(initializationHooksRunner).run(InitializationHook.READY);
@@ -966,7 +968,7 @@ class EmulatorLifecycleTest {
         when(initializationHooksRunner.hasHooks(InitializationHook.START)).thenReturn(true);
         when(initializationHooksRunner.hasHooks(InitializationHook.READY)).thenReturn(false);
 
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4811)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4811)));
 
         verify(initializationHooksRunner).run(InitializationHook.START);
         verify(initLifecycleState).markStartCompleted();
@@ -976,7 +978,7 @@ class EmulatorLifecycleTest {
     @DisplayName("onHttpStart on wrong port (non-TLS) is ignored")
     void onHttpStart_nonTls_ignoresWrongPort() throws IOException, InterruptedException {
 
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4510)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4510)));
 
         verify(initializationHooksRunner, never()).run(InitializationHook.START);
         verify(initLifecycleState, never()).markStartCompleted();
@@ -990,7 +992,7 @@ class EmulatorLifecycleTest {
         when(initializationHooksRunner.hasHooks(InitializationHook.START)).thenReturn(true);
         when(initializationHooksRunner.hasHooks(InitializationHook.READY)).thenReturn(false);
 
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4510)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4510)));
 
         verify(initializationHooksRunner).run(InitializationHook.START);
         verify(initLifecycleState).markStartCompleted();
@@ -1002,7 +1004,7 @@ class EmulatorLifecycleTest {
         // TlsConfigSource pins quarkus.http.port to the internal HTTP backend.
         emulatorLifecycle.httpPort = 4510;
 
-        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566)));
+        emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566)));
 
         verify(initializationHooksRunner, never()).run(InitializationHook.START);
         verify(initLifecycleState, never()).markStartCompleted();
@@ -1020,7 +1022,7 @@ class EmulatorLifecycleTest {
         try (MockedStatic<Quarkus> quarkus = Mockito.mockStatic(Quarkus.class,
                 Mockito.withSettings().mockMaker(MockMakers.INLINE))) {
             try {
-                emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566)));
+                emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566)));
 
                 assertTrue(Thread.currentThread().isInterrupted(),
                         "Interrupt flag must be restored so the JVM sees the request to stop");
@@ -1250,7 +1252,7 @@ class EmulatorLifecycleTest {
         when(initializationHooksRunner.hasHooks(InitializationHook.READY)).thenReturn(false);
 
         List<String> messages = lifecycleLogMessages(() ->
-                emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerOptions().setPort(4566))));
+                emulatorLifecycle.onHttpStart(new HttpServerStart(new HttpServerConfig().setPort(4566))));
 
         assertEquals(1, messages.stream().filter("Ready."::equals).count(),
                 "Exactly one parity \"Ready.\" line must be emitted on the hook path");

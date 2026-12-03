@@ -1,15 +1,10 @@
 package io.floci.aws.services.dms;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.EpochSeconds;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
@@ -23,6 +18,13 @@ import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.model.Subnet;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.security.SecureRandom;
 import java.time.Instant;
@@ -36,6 +38,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 @ApplicationScoped
 public class DmsService implements Resettable {
@@ -54,7 +57,7 @@ public class DmsService implements Resettable {
     private static final int RESOURCE_IDENTIFIER_ARN_MAX = 31;
     private static final String RESOURCE_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = JacksonConfig.jsonMapper();
     private static final String TASK_RUNNING = "running";
 
     /** Members of {@code Endpoint} that are strings on both CreateEndpoint and ModifyEndpoint. */
@@ -212,6 +215,14 @@ public class DmsService implements Resettable {
         return create(instances, region, identifier, attributes, request,
                 () -> attributes.putObject("ReplicationSubnetGroup")
                         .put("ReplicationSubnetGroupIdentifier", resolveInstanceSubnetGroup(request, region)));
+    }
+
+    /**
+     * The ARN of the caller's {@code default} replication subnet group in {@code region}, the one a replication
+     * instance a create names no subnet group for goes into ({@link #resolveInstanceSubnetGroup}).
+     */
+    public String defaultSubnetGroupArn(String region) {
+        return regionResolver.buildArn("dms", region, SUBNET_GROUP_ARN_RESOURCE_TYPE + ":default");
     }
 
     private String resolveInstanceSubnetGroup(JsonNode request, String region) {
@@ -423,8 +434,8 @@ public class DmsService implements Resettable {
 
     private boolean subnetGroupInUse(String region, String identifier) {
         return regionScan(instances, region).stream()
-                .anyMatch(instance -> identifier.equals(instance.getAttributes()
-                        .path("ReplicationSubnetGroup").path("ReplicationSubnetGroupIdentifier").asText(null)));
+                .anyMatch(instance -> identifier.equals(JsonNodes.asText(instance.getAttributes()
+                        .path("ReplicationSubnetGroup").path("ReplicationSubnetGroupIdentifier"), null)));
     }
 
     public List<ResourceTag> listTagsForResource(JsonNode request, String region) {
@@ -441,6 +452,75 @@ public class DmsService implements Resettable {
         return tagsByArn(resourceArn, region).entrySet().stream()
                 .map(entry -> new ResourceTag(null, entry.getKey(), entry.getValue()))
                 .toList();
+    }
+
+    /**
+     * The ARN of the caller's endpoint, replication instance, replication task or replication subnet group in
+     * {@code region} that {@code value} names, its identifier or the ARN DMS gave it, read in place; empty for another
+     * type or a value naming none. An endpoint's, an instance's or a task's ARN ends in the id DMS minted, not in its
+     * identifier, so a request naming one by its identifier is checked on the ARN this finds; a subnet group's ends in
+     * its identifier. A resource stored before keys carried the account is the default account's and is found too.
+     */
+    public synchronized Optional<String> storedArn(String type, String value, String region) {
+        if ("ReplicationSubnetGroup".equals(type)) {
+            String identifier = value.toLowerCase(Locale.ROOT);
+            return AccountAwareStorageBackend.readInAccount(subnetGroups, regionResolver.getAccountId(),
+                            storageKey(region, identifier))
+                    .map(group -> regionResolver.buildArn("dms", region,
+                            SUBNET_GROUP_ARN_RESOURCE_TYPE + ":" + identifier));
+        }
+        Kind kind = switch (type) {
+            case "Endpoint" -> endpoints;
+            case "ReplicationInstance" -> instances;
+            case "ReplicationTask" -> tasks;
+            default -> null;
+        };
+        if (kind == null) {
+            return Optional.empty();
+        }
+        String identifier = kind.lowercaseId() ? value.toLowerCase(Locale.ROOT) : value;
+        String account = regionResolver.getAccountId();
+        // Every resource of the kind in the Region the handlers can load, pre-multi-account ones of the default account
+        // included, each read where it is.
+        return kind.store().keysIncludingLegacyForAccount(account, key -> key.startsWith(region + "::")).stream()
+                .map(key -> AccountAwareStorageBackend.readInAccount(kind.store(), account, key))
+                .flatMap(Optional::stream)
+                .filter(resource -> value.equals(JsonNodes.asText(resource.getAttributes().path(kind.arnMember()), null))
+                        || identifier.equals(JsonNodes.asText(resource.getAttributes().path(kind.idMember()), null)))
+                .map(resource -> JsonNodes.asText(resource.getAttributes().path(kind.arnMember()), null))
+                .filter(Objects::nonNull)
+                .findFirst();
+    }
+
+    /**
+     * The tags of the endpoint, replication instance, replication task or replication subnet group the ARN names, in
+     * the account and Region it names, the ones {@code ListTagsForResource} reads, read in place and copied under the
+     * monitor DMS's tag changes hold; empty for an ARN of another account, of a kind DMS holds none of, or naming no
+     * resource it holds. The lookups the handlers make move a pre-multi-account entry into the caller's account, which
+     * a read made before the request is allowed must not do.
+     */
+    public synchronized Map<String, String> storedTags(String arn) {
+        String region;
+        String[] parsed;
+        try {
+            region = AwsArnUtils.parse(arn).region();
+            parsed = parseArn(arn, region);
+        } catch (IllegalArgumentException | AwsException expected) {
+            // An ARN that names no resource DMS holds has no stored tags for IAM to read.
+            return Map.of();
+        }
+        String account = regionResolver.getAccountId();
+        Optional<Map<String, String>> tags;
+        if (SUBNET_GROUP_ARN_RESOURCE_TYPE.equals(parsed[0])) {
+            tags = AccountAwareStorageBackend.readInAccount(subnetGroups, account,
+                    storageKey(region, parsed[1].toLowerCase(Locale.ROOT))).map(ReplicationSubnetGroup::getTags);
+        } else {
+            tags = Stream.of(endpoints, instances, tasks).filter(kind -> kind.arnType().equals(parsed[0])).findFirst()
+                    .flatMap(kind -> AccountAwareStorageBackend.readInAccount(kind.store(), account,
+                            storageKey(region, parsed[1])))
+                    .map(DmsResource::getTags);
+        }
+        return tags.<Map<String, String>>map(LinkedHashMap::new).orElse(Map.of());
     }
 
     public synchronized void addTagsToResource(JsonNode request, String region) {
@@ -667,7 +747,7 @@ public class DmsService implements Resettable {
         putText(attributes, request, "PreferredMaintenanceWindow");
         putText(attributes, request, "EngineVersion");
         putText(attributes, request, "NetworkType");
-        String instanceClass = attributes.path("ReplicationInstanceClass").asText();
+        String instanceClass = JsonNodes.asText(attributes.path("ReplicationInstanceClass"));
         if (!instanceClass.startsWith("dms.")) {
             throw invalidParameter("Invalid ReplicationInstanceClass " + instanceClass + ".");
         }
@@ -728,7 +808,7 @@ public class DmsService implements Resettable {
             if (JSON.readTree(value) instanceof ObjectNode) {
                 return;
             }
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             // reported below
         }
         throw invalidParameter(member + " must be a JSON object.");
@@ -749,7 +829,7 @@ public class DmsService implements Resettable {
     }
 
     private static String member(DmsResource resource, String name) {
-        return resource.getAttributes().path(name).asText(null);
+        return JsonNodes.asText(resource.getAttributes().path(name), null);
     }
 
     private static String arnOf(Kind kind, DmsResource resource) {
@@ -761,10 +841,10 @@ public class DmsService implements Resettable {
         if (node == null || node.isNull()) {
             return null;
         }
-        if (!node.isIntegralNumber() || !node.canConvertToInt()) {
+        if (!node.isIntegralNumber() || !JsonNodes.canConvertToInt(node)) {
             throw serialization(field + " must be an integer.");
         }
-        return node.intValue();
+        return JsonNodes.intValue(node);
     }
 
     private static boolean bool(JsonNode request, String field, boolean defaultValue) {
@@ -775,7 +855,7 @@ public class DmsService implements Resettable {
         if (!node.isBoolean()) {
             throw serialization(field + " must be a boolean.");
         }
-        return node.booleanValue();
+        return node.booleanValue(false);
     }
 
     private static double now() {
@@ -896,10 +976,10 @@ public class DmsService implements Resettable {
         if (node == null || node.isNull()) {
             return null;
         }
-        if (!node.isIntegralNumber() || !node.canConvertToInt()) {
+        if (!node.isIntegralNumber() || !JsonNodes.canConvertToInt(node)) {
             throw serialization("MaxRecords must be an integer.");
         }
-        int value = node.intValue();
+        int value = JsonNodes.intValue(node);
         if (value < MINIMUM_MAX_RECORDS || value > MAXIMUM_MAX_RECORDS) {
             throw invalidParameter("Invalid value " + value + " for MaxRecords. Must be between "
                     + MINIMUM_MAX_RECORDS + " and " + MAXIMUM_MAX_RECORDS + ".");
@@ -983,10 +1063,10 @@ public class DmsService implements Resettable {
         if (node == null || node.isNull()) {
             return null;
         }
-        if (!node.isTextual()) {
+        if (!node.isString()) {
             throw serialization(field + " must be a string.");
         }
-        return node.textValue();
+        return node.stringValue(null);
     }
 
     private static List<String> stringList(JsonNode array, String field) {
@@ -995,10 +1075,10 @@ public class DmsService implements Resettable {
         }
         List<String> values = new ArrayList<>();
         for (JsonNode element : array) {
-            if (!element.isTextual()) {
+            if (!element.isString()) {
                 throw serialization(field + " must be a list of strings.");
             }
-            values.add(element.textValue());
+            values.add(element.stringValue(null));
         }
         return values;
     }

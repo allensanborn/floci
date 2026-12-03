@@ -1,6 +1,5 @@
 package io.floci.aws.services.ses;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsPartitions;
@@ -24,6 +23,7 @@ import io.floci.aws.services.ses.model.VdmOptions;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -206,6 +206,20 @@ public class SesConfigurationSetService implements SesTaggable {
      * storing/relaying the message and skipping event publishing later.
      */
     public void validateForSending(String configurationSetName, String region) {
+        requireExistsForSending(configurationSetName, region);
+        requireSendingNotPaused(configurationSetName, region);
+    }
+
+    /** The existence gate of {@link #validateForSending} alone, for a send that pauses later. */
+    public void requireExistsForSending(String configurationSetName, String region) {
+        if (configurationSetName == null || configurationSetName.isBlank()) {
+            return;
+        }
+        get(configurationSetName, region);
+    }
+
+    /** The sending-paused gate of {@link #validateForSending} alone. */
+    public void requireSendingNotPaused(String configurationSetName, String region) {
         if (configurationSetName == null || configurationSetName.isBlank()) {
             return;
         }

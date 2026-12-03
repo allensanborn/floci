@@ -267,7 +267,11 @@ under a Floci route keyed by the issuer's UUID, its first host label:
 A relying party fetches them without AWS credentials, as it would from AWS, and the UUID tells Floci
 which account's keys to answer with. The token's `iss` keeps AWS's form, and the discovery document
 names it as `issuer`, which is what a verifier compares, while `jwks_uri` points at the key route
-above. Point the relying party's JWKS URL (or its discovery URL) at Floci:
+above. A stack that would rather write both URLs once, in its compose file, than read the issuer at
+startup can fix the default account's UUID with
+`FLOCI_SERVICES_IAM_OUTBOUND_FEDERATION_ISSUER_ID` (see
+[IAM, Account Properties and Outbound Federation](iam.md#account-properties-and-outbound-federation)).
+Point the relying party's JWKS URL (or its discovery URL) at Floci:
 
 ```bash
 ISSUER=$(aws iam get-outbound-web-identity-federation-info --endpoint-url $AWS_ENDPOINT_URL \
@@ -518,7 +522,8 @@ list of values holds, the NOR of no values.
 The caller's own policy is read for it as well, and that half was already here: the generated
 tagging table has `sts:AssumeRole` and `sts:GetFederationToken` requiring `sts:TagSession` of a
 request that carries `Tags`, which [enforcement](iam.md#iam-enforcement-mode) reads before the
-operation runs, answering `User is not authorized to perform: sts:TagSession`. So a tagged
+operation runs, answering `User: <caller> is not authorized to perform: sts:TagSession on resource:
+<resource>` with the policy type that refused it. So a tagged
 `AssumeRole` is held to both permissions, the caller's and the role's, and a tagged
 `GetFederationToken` to the caller's alone, having no trust policy to read. The two operations that
 take their tags from an assertion or a token carry no `Tags` member, so nothing asks their caller's

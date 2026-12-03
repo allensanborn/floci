@@ -299,6 +299,35 @@ def test_an_arn_inside_a_structure_or_a_lists_structures_is_read_by_its_path():
     assert r.creates_for("svc:CreateThing", ["thing"], FORMATS, {"Parts[].ThingArn": "Parts[].ThingArn"}) == []
 
 
+def test_a_create_makes_no_resource_its_request_names_by_arn():
+    # Glue's CreateCatalog links the catalog it makes to a Redshift catalog its CatalogInput names by ARN: that one
+    # exists already, so its tags are not the create's to check, while the catalog and root catalog rows are made.
+    formats = {"catalog": "arn:${Partition}:glue:${Region}:${Account}:catalog/${CatalogName}",
+               "rootcatalog": "arn:${Partition}:glue:${Region}:${Account}:catalog"}
+    target = {"types": ["catalog", "rootcatalog"], "arn": "CatalogInput.TargetRedshiftCatalog.CatalogArn"}
+    catalog = {"type": "catalog", "fill": {"CatalogName": "Name"}}
+    root = {"type": "rootcatalog", "fill": {}}
+    assert r.with_made([target, catalog, root], "glue:CreateCatalog", formats) == [
+        target, dict(catalog, made=True), dict(root, made=True)]
+
+
+def test_a_create_named_with_a_version_makes_what_its_subject_names():
+    # MSK's CreateClusterV2 makes a cluster, as CreateCluster does, and names the configuration its brokers start from:
+    # read past its version, the cluster is what it makes. A subject naming a type with the version keeps it.
+    formats = {"cluster": "arn:${Partition}:kafka:${Region}:${Account}:cluster/${ClusterName}/${Uuid}",
+               "configuration":
+                   "arn:${Partition}:kafka:${Region}:${Account}:configuration/${ConfigurationName}/${Uuid}",
+               "event-busv2": "arn:${Partition}:events:${Region}:${Account}:event-bus/${EventBusName}",
+               "rule": "arn:${Partition}:events:${Region}:${Account}:rule/${RuleName}"}
+    configuration = {"types": ["cluster", "configuration"], "arn": "provisioned.configurationInfo.arn"}
+    cluster = {"type": "cluster", "fill": {"ClusterName": "clusterName"}}
+    assert r.with_made([configuration, cluster], "kafka:CreateClusterV2", formats) == [configuration,
+                                                                                       dict(cluster, made=True)]
+    bus = {"type": "event-busv2", "fill": {"EventBusName": "Name"}}
+    rule = {"type": "rule", "fill": {"RuleName": "Rule"}}
+    assert r.with_made([bus, rule], "events:CreateEventBusV2", formats) == [dict(bus, made=True), rule]
+
+
 def test_a_create_naming_others_marks_what_it_makes():
     formats = {"webhook": "arn:${Partition}:svc:${Region}:${Account}:webhook:${WebhookName}",
                "pipeline": "arn:${Partition}:svc:${Region}:${Account}:${PipelineName}",
@@ -1601,18 +1630,35 @@ def test_the_vendored_file_is_well_formed():
     assert without_apis(operations["config:DeleteConformancePack"]["resources"]) == [
         {"type": "ConformancePack", "fill": {"ConformancePackName": "ConformancePackName"}}]
     # An aggregation authorization is the caller's, its path the account and Region it authorizes; a recorder put
-    # names its recorder in the ConfigurationRecorder structure.
+    # names its recorder in the ConfigurationRecorder structure, the one it makes, not one an ARN there names.
     assert without_apis(operations["config:PutAggregationAuthorization"]["resources"]) == [
         {"type": "AggregationAuthorization",
          "fill": {"AggregatorAccount": "AuthorizedAccountId", "AggregatorRegion": "AuthorizedAwsRegion"}}]
-    assert {"type": "ConfigurationRecorder", "fill": {"RecorderName": "ConfigurationRecorder.name"}} in operations[
+    assert {"type": "ConfigurationRecorder", "fill": {"RecorderName": "ConfigurationRecorder.name"},
+            "made": True} in operations[
         "config:PutConfigurationRecorder"]["resources"]
-    # DMS is read whole: an existing resource by the ARN its request names it by, each format ending in a literal `*`.
-    assert document["arnFormats"]["dms"]["Endpoint"] == "arn:${Partition}:dms:${Region}:${Account}:endpoint:*"
+    # DMS is read whole: an existing resource by the ARN its request names it by, each format the DMS User Guide's
+    # syntax gives where the Service Reference ends it in a wildcard (`ARN_FORMAT_SOURCES`), and a subnet group by its
+    # identifier, which the reader finds as DMS stores it.
+    assert document["arnFormats"]["dms"]["Endpoint"] == \
+        "arn:${Partition}:dms:${Region}:${Account}:endpoint:${resourcename}"
     assert "dms" in document["namespaces"] and "dms" not in document["notCovered"]
     assert without_apis(operations["dms:DeleteEndpoint"]["resources"]) == [{"types": ["Endpoint"], "arn": "EndpointArn"}]
-    # An endpoint written with no CertificateArn names no certificate.
-    assert not any(resource.get("type") == "Certificate" for resource in operations["dms:CreateEndpoint"]["resources"])
+    assert without_apis(operations["dms:DeleteReplicationSubnetGroup"]["resources"]) == [
+        {"type": "ReplicationSubnetGroup", "fill": {"resourcename": "ReplicationSubnetGroupIdentifier"}}]
+    # AWS answers a create with an ARN ending in an id DMS mints (the source's recorded `creates`), so the instance a
+    # create makes is left open, though its request names it; a subnet group's ARN ends in the identifier it is given.
+    assert {"type": "ReplicationInstance", "fill": {}, "made": True} in without_apis(
+        operations["dms:CreateReplicationInstance"]["resources"])
+    assert {"type": "ReplicationSubnetGroup", "fill": {"resourcename": "ReplicationSubnetGroupIdentifier"},
+            "made": True} in without_apis(operations["dms:CreateReplicationSubnetGroup"]["resources"])
+    # So is the task whose tags a CreateReplicationTask checks, which its action does not act on.
+    assert without_apis(operations["dms:CreateReplicationTask"]["makes"]) == [{"type": "ReplicationTask", "fill": {}}]
+    # An endpoint written with no CertificateArn names the certificate DMS uses for one naming none, which the reader
+    # asks DMS for, and DMS has none.
+    assert [resource for resource in without_apis(operations["dms:CreateEndpoint"]["resources"])
+            if resource.get("type") == "Certificate"] == [
+        {"type": "Certificate", "fill": {}, "when": {"CertificateArn": [None]}, "default": True}]
     # ElastiCache is read whole: a cluster, group or user by the identifier its request names.
     assert "elasticache" in document["namespaces"] and "elasticache" not in document["notCovered"]
     assert operations["elasticache:DeleteCacheCluster"]["resources"][0] == {
@@ -1914,6 +1960,46 @@ def test_a_member_two_clients_locate_apart_is_read_under_each_client(monkeypatch
     monkeypatch.setattr(r, "REST_MODELS", {"one": "svc", "two": "svc"})
     assert r.located_members({"one": one, "two": two}, "GetThing") == (
         {"Marker": "?marker"}, {"one": {"ThingName": "{ThingName}"}, "two": {"ThingName": "{name}"}})
+
+
+def _wire_model(protocol: str = "rest-json", name_on_wire: str = "name") -> dict:
+    return {"metadata": {"protocol": protocol},
+            "operations": {"CreateThing": {"input": {"shape": "CreateThingRequest"}}},
+            "shapes": {
+                "CreateThingRequest": {"type": "structure", "members": {
+                    "Name": {"shape": "String", "locationName": name_on_wire},
+                    "ClusterArn": {"shape": "String", "location": "uri", "locationName": "clusterArn"},
+                    "ConfigurationInfo": {"shape": "ConfigurationInfo", "locationName": "configurationInfo"},
+                    "Items": {"shape": "Items", "locationName": "items"},
+                    "Kept": {"shape": "String"}}},
+                "ConfigurationInfo": {"type": "structure",
+                                      "members": {"Arn": {"shape": "String", "locationName": "arn"}}},
+                "Items": {"type": "list", "member": {"shape": "Item"}},
+                "Item": {"type": "structure", "members": {"ItemArn": {"shape": "String", "locationName": "itemArn"}}},
+                "String": {"type": "string"}}}
+
+
+def test_a_json_body_member_is_read_by_the_name_its_request_carries_it_by():
+    # MSK's Name is `name` on the wire, and its handler reads `name`: a rule reading `Name` would find nothing.
+    models = {"kafka": _wire_model()}
+    assert r.wire_path("Name", models, "CreateThing") == "name"
+    assert r.wire_path("ConfigurationInfo.Arn", models, "CreateThing") == "configurationInfo.arn"
+    assert r.wire_path("Items[].ItemArn", models, "CreateThing") == "items[].itemArn"
+    assert r.wire_path("Kept", models, "CreateThing") == "Kept"
+    # A member its path locates keeps the name `located` gives it, and a path of no member is left as it is.
+    assert r.wire_path("ClusterArn", models, "CreateThing") == "ClusterArn"
+    assert r.wire_path("Missing.Arn", models, "CreateThing") == "Missing.Arn"
+    # A client that is not JSON, or clients naming the member apart, leave it as botocore names it.
+    assert r.wire_path("Name", {"kafka": _wire_model(), "xml": _wire_model("rest-xml")}, "CreateThing") == "Name"
+    assert r.wire_path("Name", {"one": _wire_model(), "two": _wire_model(name_on_wire="thingName")},
+                       "CreateThing") == "Name"
+    entry = {"action": "kafka:CreateThing", "types": ["thing"], "resources": [
+        {"type": "thing", "fill": {"ThingName": "Name"}, "fixed": {"Name": ""}, "when": {"Name": [None]}},
+        {"types": ["thing"], "arn": "ConfigurationInfo.Arn"}], "unread": ["Items[].ItemArn"]}
+    assert r.wire_named(entry, models, "CreateThing") == {
+        "action": "kafka:CreateThing", "types": ["thing"], "resources": [
+            {"type": "thing", "fill": {"ThingName": "name"}, "fixed": {"Name": ""}, "when": {"name": [None]}},
+            {"types": ["thing"], "arn": "configurationInfo.arn"}], "unread": ["items[].itemArn"]}
 
 
 def test_a_member_one_client_locates_and_another_carries_in_a_body_it_reads_is_located_for_the_first_alone(monkeypatch):
@@ -2706,6 +2792,23 @@ def test_a_nested_member_documented_as_an_arn_holds_one():
     assert r._nested_arns(model, "computeEnvironmentOrder", shapes["Orders"]) == ["computeEnvironmentOrder[].computeEnvironment"]
 
 
+def test_an_arn_two_structures_deep_is_read_as_one_one_deep_is():
+    # Glue's CreateCatalog names its Redshift catalog at CatalogInput.TargetRedshiftCatalog.CatalogArn, and MSK's
+    # CreateClusterV2 its configuration at Provisioned.ConfigurationInfo.Arn: a structure's structure's member ending in
+    # Arn holding a string is read. A list of them there, or one a list reaches, is not.
+    shapes = {"String": {"type": "string"},
+              "Strings": {"type": "list", "member": {"shape": "String"}},
+              "Target": {"type": "structure", "members": {"CatalogArn": {"shape": "String"},
+                                                           "SecondaryArns": {"shape": "Strings"},
+                                                           "Name": {"shape": "String"}}},
+              "Input": {"type": "structure", "members": {"TargetRedshiftCatalog": {"shape": "Target"},
+                                                          "Description": {"shape": "String"}}},
+              "Inputs": {"type": "list", "member": {"shape": "Input"}}}
+    model = {"shapes": shapes}
+    assert r._nested_arns(model, "CatalogInput", shapes["Input"]) == ["CatalogInput.TargetRedshiftCatalog.CatalogArn"]
+    assert r._nested_arns(model, "CatalogInputs", shapes["Inputs"]) == []
+
+
 def test_a_spelled_form_wins_over_the_name_its_member_fills():
     # Batch's job definition revision: a variable sharing words with its type's name is spelled by what is left, and
     # a bare name by its kind, so its documentation's "(name:revision)" names the type whole, where the member's name
@@ -2978,6 +3081,52 @@ def test_resource_type_tag_prefixes_require_the_documented_namespace_and_type():
         "aws:ResourceTag/${TagKey}", "rds:pg-tag/${TagKey}", "rds:pg-tag/tag-key",
         "rds:req-tag/${TagKey}", "rds:db-tag/${TagKey}", "other:pg-tag/${TagKey}", "rds:pg-tag/Owner"]}]}]
     assert r.resource_tag_keys(documents, formats) == {"rds": {"pg": ["aws:ResourceTag/", "rds:pg-tag/"]}}
+
+
+def test_a_tag_key_named_after_a_type_is_that_types_or_the_ones_its_resource_lies_in():
+    # S3 writes the type before `Tag`: `s3:BucketTag/${TagKey}`, "the tags associated with the bucket", on the bucket
+    # and on its objects, whose paths continue the bucket's. An access point's object lies in its access point's path,
+    # and in no bucket's; a key of another namespace, or naming no type, is not read.
+    formats = {"s3": {
+        "bucket": "arn:${Partition}:s3:::${BucketName}",
+        "object": "arn:${Partition}:s3:::${BucketName}/${ObjectName}",
+        "accesspoint": "arn:${Partition}:s3:${Region}:${Account}:accesspoint/${AccessPointName}",
+        "accesspointobject": "arn:${Partition}:s3:${Region}:${Account}:accesspoint/${AccessPointName}/object/"
+                             "${ObjectName}"}}
+    tagged = ["aws:ResourceTag/${TagKey}", "s3:BucketTag/${TagKey}"]
+    documents = [{"Name": "s3", "Resources": [
+        {"Name": "bucket", "ConditionKeys": tagged + ["s3:WidgetTag/${TagKey}", "other:BucketTag/${TagKey}"]},
+        {"Name": "object", "ConditionKeys": tagged},
+        {"Name": "accesspoint", "ConditionKeys": ["aws:ResourceTag/${TagKey}", "s3:AccessPointTag/tag-key"]},
+        {"Name": "accesspointobject", "ConditionKeys": tagged + ["s3:AccessPointTag/${TagKey}"]}]}]
+    assert r.resource_tag_keys(documents, formats) == {"s3": {
+        "accesspoint": ["aws:ResourceTag/", "s3:AccessPointTag/"], "accesspointobject": ["aws:ResourceTag/"],
+        "bucket": ["aws:ResourceTag/", "s3:BucketTag/"], "object": ["aws:ResourceTag/"]}}
+    assert r.container_tag_keys(documents, formats) == {"s3": {
+        "accesspointobject": {"s3:AccessPointTag/": {
+            "type": "accesspoint", "arn": "arn:${Partition}:s3:${Region}:${Account}:accesspoint/${AccessPointName}"}},
+        "object": {"s3:BucketTag/": {"type": "bucket", "arn": "arn:${Partition}:s3:::${BucketName}"}}}}
+
+
+def test_the_vendored_table_reads_the_bucket_tag_keys_of_s3_s3_tables_and_s3_vectors():
+    table = json.loads(r.OUTPUT.read_text(encoding="utf-8"))
+    assert table["resourceTagKeys"]["s3"]["bucket"] == ["aws:ResourceTag/", "s3:BucketTag/"]
+    assert table["containerTagKeys"]["s3"]["object"] == {
+        "s3:BucketTag/": {"type": "bucket", "arn": "arn:${Partition}:s3:::${BucketName}"}}
+    assert table["containerTagKeys"]["s3tables"]["Table"]["s3tables:TableBucketTag/"]["type"] == "TableBucket"
+    assert table["containerTagKeys"]["s3vectors"]["Index"]["s3vectors:VectorBucketTag/"]["type"] == "VectorBucket"
+
+
+def test_a_container_tag_key_must_name_the_type_whose_path_its_types_continues():
+    table = json.loads(r.OUTPUT.read_text(encoding="utf-8"))
+    refused = "containerTagKeys is not the prefixes of keys naming a type a supported type lies in"
+    assert refused not in r.validate(table)
+    for wrong in ({"s3:BucketTag/": {"type": "bucket", "arn": "arn:${Partition}:s3:::other"}},
+                  {"s3:ObjectTag/": {"type": "bucket", "arn": "arn:${Partition}:s3:::${BucketName}"}},
+                  {"s3:ObjectTag/": {"type": "object", "arn": "arn:${Partition}:s3:::${BucketName}/${ObjectName}"}}):
+        changed = json.loads(json.dumps(table))
+        changed["containerTagKeys"]["s3"]["object"] = wrong
+        assert refused in r.validate(changed)
 
 
 def test_distinct_qualified_parameter_groups_do_not_collapse_to_one_ambiguous_member():
@@ -4264,3 +4413,255 @@ def test_an_example_arn_with_a_variable_empty_names_it_empty_for_a_request_leavi
     assert r.with_empty_variables([given], examples, REPOSITORIES) == [given]
     assert r.with_empty_variables([package], [{"arn": "arn:aws:svc:r:1:package/d/r/npm/scope/react"}],
                                   REPOSITORIES) == [package]
+
+
+ACCELERATOR = "arn:${Partition}:globalaccelerator::${Account}:accelerator/${ResourceId}"
+LISTENER = "arn:${Partition}:globalaccelerator::${Account}:accelerator/${ResourceId}/listener/${ListenerId}"
+ENDPOINT_GROUP = ("arn:${Partition}:globalaccelerator::${Account}:accelerator/${ResourceId}/listener/${ListenerId}"
+                  "/endpoint-group/${EndpointGroupId}")
+
+
+def test_a_format_lies_within_another_when_every_arn_of_it_fits_the_other():
+    """A format lies within another when the other's pattern matches every ARN its own does, each variable read as the
+    reader reads it: an id takes any character, so an endpoint group's format lies within its accelerator's and its
+    listener's; the Region and the account take none or any but a colon, so an empty Region, or the account `aws`,
+    lies within a variable one; an id takes a colon too; a literal takes itself alone, and a variable may not
+    stand for one."""
+    assert r.format_within(ENDPOINT_GROUP, ACCELERATOR)
+    assert r.format_within(ENDPOINT_GROUP, LISTENER)
+    assert r.format_within(LISTENER, ACCELERATOR)
+    assert not r.format_within(ACCELERATOR, LISTENER)
+    assert r.format_within("arn:${Partition}:s3::${Account}:accesspoint/${AccessPointAlias}",
+                           "arn:${Partition}:s3:${Region}:${Account}:accesspoint/${AccessPointName}")
+    assert not r.format_within("arn:${Partition}:s3:${Region}:${Account}:accesspoint/${AccessPointName}",
+                               "arn:${Partition}:s3::${Account}:accesspoint/${AccessPointAlias}")
+    assert r.format_within("arn:${Partition}:ram::aws:permission/${ResourcePath}",
+                           "arn:${Partition}:ram:${Region}:${Account}:permission/${ResourcePath}")
+    assert not r.format_within("arn:${Partition}:svc:${Region}:${Account}:a:${Id}",
+                               "arn:${Partition}:svc:${Region}:${Account}:a:b${Id}")
+    assert r.format_within("arn:${Partition}:svc:${Region}:${Account}:a:b:${Id}",
+                           "arn:${Partition}:svc:${Region}:${Account}:a:${Id}")
+    assert not r.format_within("arn:${Partition}:svc:${Region}:${Account}:a:${Id}",
+                               "arn:${Partition}:svc:${Region}:${Account}:${Kind}/${Id}")
+
+
+def test_a_namespace_gives_each_format_the_ones_strictly_within_it():
+    """Each type is given the types of its namespace whose formats lie within its own and not the other way, route types
+    among them; formats that only overlap, or match the same ARNs, give nothing."""
+    formats = {"globalaccelerator": {"accelerator": ACCELERATOR, "listener": LISTENER, "endpointgroup": ENDPOINT_GROUP,
+                                     "attachment": "arn:${Partition}:globalaccelerator::${Account}:attachment/${Id}"},
+               "svc": {"one": "arn:${Partition}:svc:${Region}:${Account}:thing/${Name}",
+                       "same": "arn:${Partition}:svc:${Region}:${Account}:thing/${Other}",
+                       "left": "arn:${Partition}:svc:${Region}:${Account}:a/${Id}",
+                       "right": "arn:${Partition}:svc:${Region}:${Account}:${Id}/b"}}
+    assert r.narrower_formats(formats, {"svc": {"route": "arn:${Partition}:svc:${Region}:${Account}:thing/x/y"}}) == {
+        "globalaccelerator": {"accelerator": ["endpointgroup", "listener"], "listener": ["endpointgroup"]},
+        "svc": {"one": ["route"], "same": ["route"]}}
+
+
+REST_API = "arn:${Partition}:apigateway:${Region}::/restapis/${RestApiId}"
+REST_STAGE = "arn:${Partition}:apigateway:${Region}::/restapis/${ApiId}/stages/${StageName}"
+DOMAIN_NAME = "arn:${Partition}:apigateway:${Region}::/domainnames/${DomainName}"
+ROUTING_RULE = "arn:${Partition}:apigateway:${Region}:${Account}:/domainnames/${DomainName}/routingrules/${RuleId}"
+
+
+def test_a_type_whose_path_continues_a_parent_s_has_the_parent_s_format_in_its_names():
+    """A type whose resource path continues a parent's past a `/` is under it, the parent's variables standing where the
+    type's do, whatever the account part; a path that continues the parent's otherwise, or with a literal where the
+    parent has a variable, or of another Region, is not."""
+    assert r.parent_format(REST_API, REST_STAGE) == "arn:${Partition}:apigateway:${Region}::/restapis/${ApiId}"
+    assert r.parent_format(DOMAIN_NAME, ROUTING_RULE) == DOMAIN_NAME
+    assert r.parent_format(DOMAIN_NAME, "arn:${Partition}:apigateway:${Region}::/domainnames/${DomainName}"
+                                        "+${DomainIdentifier}/basepathmappings/${BasePath}") is None
+    assert r.parent_format(REST_API, "arn:${Partition}:apigateway:${Region}::/restapis/models/${ModelName}/template") \
+        is None
+    assert r.parent_format(REST_API, REST_API) is None
+    assert r.parent_format(REST_API, REST_STAGE.replace("${Region}", "us-east-1")) is None
+
+
+def test_the_types_under_a_parent_the_source_names_inherit_its_tags(tmp_path, monkeypatch):
+    """Each type under a parent the tag inheritance source names is given it, the parents' own types and the types
+    under no named parent nothing; a parent the namespace lacks is refused."""
+    source = tmp_path / "apigateway-tag-inheritance.json"
+    monkeypatch.setattr(r, "TAG_INHERITANCE_SOURCES", {"apigateway": source})
+    vendored = {"_source": {"fetcher": "tools/aws/fetch_apigateway_tag_inheritance.py"},
+                "parents": [{"type": "RestApi"}, {"type": "DomainName"}]}
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    formats = {"apigateway": {"RestApi": REST_API, "DomainName": DOMAIN_NAME, "RoutingRule": ROUTING_RULE,
+                              "Api": "arn:${Partition}:apigateway:${Region}::/apis/${ApiId}",
+                              "Route": "arn:${Partition}:apigateway:${Region}::/apis/${ApiId}/routes/${RouteId}"}}
+    assert r.tag_parents(formats, {"apigateway": {"Stage (REST API resources)": REST_STAGE}}) == {"apigateway": {
+        "RoutingRule": {"type": "DomainName", "arn": DOMAIN_NAME},
+        "Stage (REST API resources)": {"type": "RestApi",
+                                       "arn": "arn:${Partition}:apigateway:${Region}::/restapis/${ApiId}"}}}
+    vendored["parents"].append({"type": "UsagePlan"})
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    with pytest.raises(ValueError, match="fetch_apigateway_tag_inheritance"):
+        r.tag_parents(formats, {})
+
+
+def test_an_s3_object_is_under_the_bucket_the_s3_source_names(tmp_path, monkeypatch):
+    """The S3 source names the bucket, and an object's path continues its bucket's, so the object has its bucket as
+    its tag parent; no other type is under it."""
+    source = tmp_path / "s3-tag-inheritance.json"
+    source.write_text(json.dumps({"_source": {"fetcher": "tools/aws/fetch_s3_tag_inheritance.py"},
+                                  "parents": [{"type": "bucket"}]}), encoding="utf-8")
+    monkeypatch.setattr(r, "TAG_INHERITANCE_SOURCES", {"s3": source})
+    formats = {"s3": {"bucket": "arn:${Partition}:s3:::${BucketName}",
+                      "object": "arn:${Partition}:s3:::${BucketName}/${ObjectName}",
+                      "accesspoint": "arn:${Partition}:s3:${Region}:${Account}:accesspoint/${AccessPointName}"}}
+    assert r.tag_parents(formats, {}) == {"s3": {"object": {"type": "bucket",
+                                                            "arn": "arn:${Partition}:s3:::${BucketName}"}}}
+
+
+def test_a_built_document_gives_the_nested_formats_and_the_check_derives_them_again(isolated, tmp_path):
+    """The table gives each type the types whose formats lie within its own, and the check derives them again from
+    the formats, reporting a file that gives others."""
+    write_models(tmp_path, {"svc": model({"DescribeListener": {"ListenerArn": "String"}})})
+    formats = {kind: written.replace("globalaccelerator", "svc") for kind, written in
+               (("accelerator", ACCELERATOR), ("listener", LISTENER), ("endpointgroup", ENDPOINT_GROUP))}
+    document = r.build([reference("svc", {"DescribeListener": ["listener"]}, formats)], "test", tmp_path,
+                       "botocore test")
+    assert document["narrowerFormats"] == {"svc": {"accelerator": ["endpointgroup", "listener"],
+                                                   "listener": ["endpointgroup"]}}
+    assert r.validate(with_apis_named(document)) == [] and r.derive(document, tmp_path) == []
+    document["narrowerFormats"] = {"svc": {"accelerator": ["listener"]}}
+    assert any("narrowerFormats differ from the formats" in problem for problem in r.derive(document, tmp_path))
+    assert document["tagParents"] == {}
+    document["tagParents"] = {"svc": {"listener": {"type": "accelerator", "arn": formats["accelerator"]}}}
+    assert any("tagParents differ from the tag inheritance sources" in problem
+               for problem in r.derive(document, tmp_path))
+
+
+def test_a_vendored_arn_format_replaces_the_reference_wildcard_alone(tmp_path, monkeypatch):
+    """A namespace's vendored ARN format takes the place of the Service Reference's where the reference ends the format
+    in a wildcard, the vendored one having a variable there; one differing anywhere else is refused, the source being
+    one the reference no longer agrees with."""
+    source = tmp_path / "dms-arn-formats.json"
+    monkeypatch.setitem(r.ARN_FORMAT_SOURCES, "dms", source)
+    document = {"Name": "dms", "Resources": [
+        {"Name": "Endpoint", "ARNFormats": ["arn:${Partition}:dms:${Region}:${Account}:endpoint:*"]},
+        {"Name": "Certificate", "ARNFormats": ["arn:${Partition}:dms:${Region}:${Account}:cert:*"]}]}
+    vendored = {"_source": {"fetcher": "tools/aws/fetch_dms_arn_formats.py"}, "arnFormats": {
+        "Endpoint": "arn:${Partition}:dms:${Region}:${Account}:endpoint:${resourcename}"}}
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    assert r.arn_formats([document], {"dms"})["dms"] == {
+        "Certificate": "arn:${Partition}:dms:${Region}:${Account}:cert:*",
+        "Endpoint": "arn:${Partition}:dms:${Region}:${Account}:endpoint:${resourcename}"}
+    for written in ("arn:${Partition}:dms:${Region}:${Account}:ep:${resourcename}",
+                    "arn:${Partition}:dms:${Region}:${Account}:endpoint:x${resourcename}"):
+        vendored["arnFormats"]["Endpoint"] = written
+        source.write_text(json.dumps(vendored), encoding="utf-8")
+        with pytest.raises(ValueError, match="fetch_dms_arn_formats"):
+            r.arn_formats([document], {"dms"})
+
+
+def test_a_vendored_arn_format_replaces_an_account_wildcard(tmp_path, monkeypatch):
+    """A vendored ARN format takes the place of the Service Reference's where the reference has a wildcard in the
+    account's place, AWS Backup's recovery point, the vendored one having a variable there; one with more changed, or
+    for a format with no wildcard, is refused."""
+    source = tmp_path / "backup-arn-formats.json"
+    monkeypatch.setitem(r.ARN_FORMAT_SOURCES, "backup", source)
+    document = {"Name": "backup", "Resources": [
+        {"Name": "recoveryPoint",
+         "ARNFormats": ["arn:${Partition}:${Vendor}:${Region}:*:${ResourceType}:${RecoveryPointId}"]},
+        {"Name": "backupPlan", "ARNFormats": ["arn:${Partition}:backup:${Region}:${Account}:backup-plan:${Id}"]}]}
+    vendored = {"_source": {"fetcher": "tools/aws/fetch_backup_arn_formats.py"}, "arnFormats": {
+        "recoveryPoint": "arn:${Partition}:${Vendor}:${Region}:${Account}:${ResourceType}:${RecoveryPointId}"}}
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    assert r.arn_formats([document], {"backup"})["backup"] == {
+        "backupPlan": "arn:${Partition}:backup:${Region}:${Account}:backup-plan:${Id}",
+        "recoveryPoint": "arn:${Partition}:${Vendor}:${Region}:${Account}:${ResourceType}:${RecoveryPointId}"}
+    for kind, written in (
+            ("recoveryPoint", "arn:${Partition}:backup:${Region}:${Account}:${ResourceType}:${RecoveryPointId}"),
+            ("recoveryPoint", "arn:${Partition}:${Vendor}:${Region}:1${Account}:${ResourceType}:${RecoveryPointId}"),
+            ("backupPlan", "arn:${Partition}:backup:${Region}:${Account}:backup-plan:${Id}")):
+        vendored["arnFormats"] = {kind: written}
+        source.write_text(json.dumps(vendored), encoding="utf-8")
+        with pytest.raises(ValueError, match="fetch_backup_arn_formats"):
+            r.arn_formats([document], {"backup"})
+
+
+RECOVERY_POINT_FORMAT = "arn:${Partition}:${Vendor}:${Region}:${Account}:${ResourceType}:${RecoveryPointId}"
+EBS_RECOVERY_POINT = "arn:${Partition}:ec2:${Region}::snapshot/${RecoveryPointId}"
+
+
+def test_a_member_the_passed_roles_table_gives_as_a_role_is_no_resource_of_the_action(tmp_path, monkeypatch):
+    """A row read as an ARN from a member the passed-roles table gives as a role the operation passes is dropped, its
+    ARN being iam:PassRole's resource, not the action's; another operation's rows, and rows of other members, stay."""
+    passed = tmp_path / "iam-passed-roles.json"
+    passed.write_text(json.dumps({"operations": {"backup:StartRestoreJob": {
+        "passedTo": ["backup"], "roles": [{"member": "IamRoleArn", "passedTo": "backup"}]}}}), encoding="utf-8")
+    monkeypatch.setattr(r, "PASSED_ROLES", passed)
+    resources = [{"types": ["recoveryPoint"], "arn": "IamRoleArn"},
+                 {"types": ["recoveryPoint"], "arn": "RecoveryPointArn"},
+                 {"type": "recoveryPoint", "fill": {"RecoveryPointId": "IamRoleArn"}}]
+    assert r.without_passed_roles(resources, "backup:StartRestoreJob") == resources[1:]
+    assert r.without_passed_roles(resources, "backup:StartCopyJob") == resources
+
+
+def test_a_source_s_alternate_formats_are_kept_where_the_type_s_format_does_not_fit_them(tmp_path, monkeypatch):
+    """An ARN format source's alternate formats of a type are kept where the type's own format does not fit them
+    already, and count when one type's formats lie within another's; one of a type the namespace lacks, or not an
+    ARN's, is refused."""
+    source = tmp_path / "backup-arn-formats.json"
+    monkeypatch.setattr(r, "ARN_FORMAT_SOURCES", {"backup": source})
+    vendored = {"_source": {"fetcher": "tools/aws/fetch_backup_arn_formats.py"}, "alternateFormats": {
+        "recoveryPoint": [EBS_RECOVERY_POINT, "arn:${Partition}:backup:${Region}:${Account}:recovery-point:${Id}"]}}
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    formats = {"backup": {"recoveryPoint": RECOVERY_POINT_FORMAT,
+                          "backupVault": "arn:${Partition}:backup:${Region}:${Account}:backup-vault:${Name}"},
+               "ec2": {"snapshot": "arn:${Partition}:ec2:${Region}::snapshot/${SnapshotId}"}}
+    alternates = r.alternate_formats(formats)
+    assert alternates == {"backup": {"recoveryPoint": [EBS_RECOVERY_POINT]}}
+    assert r.narrower_formats({"backup": formats["backup"]}, {}, alternates) == {
+        "backup": {"recoveryPoint": ["backupVault"]}}
+    assert r.narrower_formats({"backup": {**formats["backup"], "snapshot": formats["ec2"]["snapshot"]}}, {},
+                              alternates)["backup"]["recoveryPoint"] == ["backupVault", "snapshot"]
+    for kind, written in (("unknown", [EBS_RECOVERY_POINT]), ("recoveryPoint", ["snapshot/${Id}"])):
+        vendored["alternateFormats"] = {kind: written}
+        source.write_text(json.dumps(vendored), encoding="utf-8")
+        with pytest.raises(ValueError, match="fetch_backup_arn_formats"):
+            r.alternate_formats(formats)
+
+
+def test_a_create_aws_answers_with_a_minted_arn_leaves_what_it_makes_open(tmp_path, monkeypatch):
+    """A create the namespace's ARN format source records AWS answering with an ARN no member of its request gives
+    leaves the type it makes open, whatever member a rule filled it from; one recorded as named by a member, or a type
+    of another row, keeps its fill."""
+    source = tmp_path / "dms-arn-formats.json"
+    source.write_text(json.dumps({"creates": {
+        "CreateReplicationInstance": {"type": "ReplicationInstance", "arn": "minted", "evidence": []},
+        "CreateReplicationSubnetGroup": {"type": "ReplicationSubnetGroup", "arn": "named",
+                                         "member": "ReplicationSubnetGroupIdentifier", "evidence": []}}}),
+        encoding="utf-8")
+    monkeypatch.setitem(r.ARN_FORMAT_SOURCES, "dms", source)
+    r._recorded_creates.cache_clear()
+    made = {"type": "ReplicationInstance", "fill": {"resourcename": "ReplicationInstanceIdentifier"}, "made": True}
+    group = {"type": "ReplicationSubnetGroup", "fill": {"resourcename": "ReplicationSubnetGroupIdentifier"}}
+    assert r.with_recorded_mints([made, group], "dms:CreateReplicationInstance") == [
+        {"type": "ReplicationInstance", "fill": {}, "made": True}, group]
+    assert r.with_recorded_mints([group], "dms:CreateReplicationSubnetGroup") == [group]
+    assert r.with_recorded_mints([made], "elasticache:CreateReplicationInstance") == [made]
+    r._recorded_creates.cache_clear()
+
+
+
+def test_a_fixed_format_within_another_types_is_that_types_resource_and_named_only_by_naming_it():
+    # A pool of a fixed name, as Redshift Serverless's Express workgroup is a workgroup: beside the pool the request
+    # names, it is not the account's one, which every request would name.
+    formats = dict(FORMATS, **{"default-pool": "arn:${Partition}:svc:${Region}:${Account}:pool/default/main"})
+    assert r.resources_for("svc:GetPoolCredentials", ["default-pool", "pool"], formats, members("PoolId")) == [
+        {"type": "pool", "fill": {"PoolId": "PoolId"}}]
+    # Alone, it is what the action acts on, as the account's one is.
+    assert r.resources_for("svc:GetDefaultPool", ["default-pool"], formats, {}) == [
+        {"type": "default-pool", "fill": {}}]
+    # A fixed format within none of the action's other types is still the account's one.
+    assert {"type": "catalog", "fill": {}} in r.resources_for("svc:CreatePool", ["catalog", "pool"], FORMATS,
+                                                              members("Description"))
+
+
+def test_redshift_serverless_get_credentials_is_checked_on_the_workgroup_it_names_alone():
+    table = json.loads(r.OUTPUT.read_text(encoding="utf-8"))
+    assert table["operations"]["redshift-serverless:GetCredentials"]["resources"] == [
+        {"type": "workgroup", "fill": {}, "find": ["workgroupName"], "apis": ["json/2021-04-21"]}]

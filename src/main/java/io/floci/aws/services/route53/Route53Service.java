@@ -1,6 +1,5 @@
 package io.floci.aws.services.route53;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.DomainNames;
@@ -24,6 +23,7 @@ import io.floci.aws.services.route53.model.ResourceRecordSet;
 import io.floci.aws.services.route53.model.VpcAssociation;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.core.type.TypeReference;
 
 import java.math.BigInteger;
 import java.security.SecureRandom;
@@ -255,7 +255,8 @@ public class Route53Service implements Resettable, RequestConditionSpelling {
 
     public synchronized CreateZoneResult createHostedZone(String name, String callerReference, String comment,
                                                            VpcAssociation vpcAssociation, String delegationSetId) {
-        String normalizedName = normalizeName(name);
+        // Route 53 stores alphabetic characters of a domain name lowercased
+        String normalizedName = lowerName(name);
 
         for (HostedZone existing : zoneStore.scan(k -> true)) {
             if (existing.getCallerReference().equals(callerReference)) {
@@ -383,7 +384,7 @@ public class Route53Service implements Resettable, RequestConditionSpelling {
             zone.setResourceRecordSetCount(recordCount(zone.getId()));
         }
         if (dnsName != null && !dnsName.isEmpty()) {
-            String startName = reversedDnsName(normalizeName(dnsName));
+            String startName = reversedDnsName(dnsName);
             all.removeIf(zone -> {
                 int comparison = reversedDnsName(zone.getName()).compareTo(startName);
                 return comparison < 0 || (comparison == 0 && hostedZoneId != null && !hostedZoneId.isEmpty()
@@ -395,7 +396,7 @@ public class Route53Service implements Resettable, RequestConditionSpelling {
     }
 
     static String reversedDnsName(String name) {
-        String normalized = normalizeName(name);
+        String normalized = lowerName(name);
         List<String> labels = new ArrayList<>();
         int labelStart = 0;
         boolean escaped = false;
@@ -759,6 +760,27 @@ public class Route53Service implements Resettable, RequestConditionSpelling {
             });
         }
         tagStore.put(key, tags);
+    }
+
+    /**
+     * The tags Route 53 keeps on the resource of {@code accountId} an ARN names as {@code <type>/<id>}, the key
+     * {@code ChangeTagsForResource} keeps them under, read in place; empty for a type Route 53 holds no resource of, or
+     * an id naming none. {@code ChangeTagsForResource} keeps tags under any type and id, a resource behind them or
+     * not, so they count only for a resource this service holds: a hosted zone or a health check. A health check
+     * source, a type the tag operations already take, has its tags read here once this service holds one.
+     */
+    public Map<String, String> heldTags(String type, String id, String accountId) {
+        boolean held = switch (type) {
+            case "hostedzone" -> AccountAwareStorageBackend.readInAccount(zoneStore, accountId, id).isPresent();
+            case "healthcheck" -> AccountAwareStorageBackend.readInAccount(healthCheckStore, accountId, id).isPresent();
+            default -> false;
+        };
+        if (!held) {
+            return Map.of();
+        }
+        return AccountAwareStorageBackend.readInAccount(tagStore, accountId, type + "/" + id)
+                .<Map<String, String>>map(LinkedHashMap::new)
+                .orElse(Map.of());
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -1291,6 +1313,13 @@ public class Route53Service implements Resettable, RequestConditionSpelling {
 
     private static boolean aliasDnsNamesMatch(String a, String b) {
         return Objects.equals(normalizeRecordName(a), normalizeRecordName(b));
+    }
+
+    /** Lowercase only: {@code normalizeRecordName} would escape characters such as {@code ~} and a backslash. */
+    private static String lowerName(String name) {
+        String normalized = normalizeName(name);
+        return normalized == null ? null : normalized.chars()
+                .collect(StringBuilder::new, (b, c) -> b.append(asciiLower((char) c)), StringBuilder::append).toString();
     }
 
     private static char asciiLower(char c) {
