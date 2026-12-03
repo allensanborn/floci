@@ -433,7 +433,11 @@ class Ec2SecurityGroupCfnProvisionerTest {
         IpPermission external = tcp(80, "0.0.0.0/0");
         external.getIpRanges().add(new IpRange("10.0.0.0/8"));
         group.getIpPermissions().add(external);
-        when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of())).thenReturn(List.of(group));
+        SecurityGroup afterUpdate = group("sg-1", "web", "web tier", "vpc-1");
+        afterUpdate.getIpPermissions().add(external);
+        afterUpdate.getIpPermissions().add(tcp(8080, "0.0.0.0/0"));
+        when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of()))
+                .thenReturn(List.of(group), List.of(afterUpdate));
 
         provisioner.provision(r, props(WEB_80_8080), ctx("sg-1"));
         assertTrue(provisioner.rollbackUpdate(r));
@@ -466,8 +470,10 @@ class Ec2SecurityGroupCfnProvisionerTest {
     @Test
     void aFailedStepPutsAReusedGroupBackBeforeTheFailurePropagates() throws Exception {
         StackResource r = createdWeb();
+        SecurityGroup afterUpdate = webBeforeUpdate();
+        afterUpdate.getIpPermissions().add(tcp(8080, "0.0.0.0/0"));
         when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of()))
-                .thenReturn(List.of(webBeforeUpdate()));
+                .thenReturn(List.of(webBeforeUpdate()), List.of(afterUpdate));
         when(ec2.describeTags(eq("us-east-1"), any())).thenReturn(List.of(tagEntry("sg-1", "team", "core")));
         doThrow(new AwsException("InternalError", "ec2 is down", 500))
                 .when(ec2).createTags(eq("us-east-1"), eq(List.of("sg-1")), argThat(tags("owner")));
@@ -477,6 +483,33 @@ class Ec2SecurityGroupCfnProvisionerTest {
         verify(ec2).revokeSecurityGroupIngress(eq("us-east-1"), eq("sg-1"), argThat(port(8080)));
         assertFalse(r.getAttributes().containsKey(Ec2SecurityGroupCfnProvisioner.UPDATE_SNAPSHOT_ATTR));
         verify(ec2, never()).deleteSecurityGroup(anyString(), anyString());
+    }
+
+    @Test
+    void aFailedAuthorizeRevokesTheRuleThatLandedAndNotTheOneItNeverAdded() throws Exception {
+        StackResource r = createdWeb();
+        SecurityGroup afterUpdate = webBeforeUpdate();
+        afterUpdate.getIpPermissions().add(tcp(8080, "0.0.0.0/0"));
+        when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of()))
+                .thenReturn(List.of(webBeforeUpdate()), List.of(afterUpdate));
+        when(ec2.describeTags(eq("us-east-1"), any())).thenReturn(List.of(tagEntry("sg-1", "team", "core")));
+        doThrow(new AwsException("InvalidParameterValue", "rejected", 400))
+                .when(ec2).authorizeSecurityGroupIngress(eq("us-east-1"), eq("sg-1"), argThat(port(9090)));
+
+        assertThrows(AwsException.class, () -> provisioner.provision(r, props("""
+                {"GroupName": "web", "GroupDescription": "web tier", "VpcId": "vpc-1",
+                 "SecurityGroupIngress": [
+                   {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "CidrIp": "0.0.0.0/0"},
+                   {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "CidrIp": "0.0.0.0/0"},
+                   {"IpProtocol": "tcp", "FromPort": 8080, "ToPort": 8080, "CidrIp": "0.0.0.0/0"},
+                   {"IpProtocol": "tcp", "FromPort": 9090, "ToPort": 9090, "CidrIp": "0.0.0.0/0"}
+                 ],
+                 "Tags": [{"Key": "team", "Value": "core"}]}
+                """), ctx("sg-1")));
+
+        verify(ec2).revokeSecurityGroupIngress(eq("us-east-1"), eq("sg-1"), argThat(port(8080)));
+        // EC2 rejects revoking a rule the group never carried, which would fail the rollback itself.
+        verify(ec2, never()).revokeSecurityGroupIngress(anyString(), anyString(), argThat(port(9090)));
     }
 
     @Test

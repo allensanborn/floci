@@ -28,6 +28,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -228,8 +229,9 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
 
     @Test
     void updateAuthorizesTheNewRuleBeforeRevokingThePrevious() {
+        SecurityGroupRule successor = rule("sgr-new");
         when(ec2.authorizeSecurityGroupIngress(eq("us-east-1"), eq("sg-123"), anyList()))
-                .thenReturn(List.of(rule("sgr-new")));
+                .thenReturn(List.of(successor));
         StackResource r = resource(INGRESS, "WebIngress");
         r.setPhysicalId("sgr-old"); // what the previous stack execution created
         ObjectNode props = mapper.createObjectNode()
@@ -243,7 +245,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
 
         InOrder order = inOrder(ec2);
         order.verify(ec2).authorizeSecurityGroupIngress(eq("us-east-1"), eq("sg-123"), anyList());
-        order.verify(ec2).deleteSecurityGroupRule("us-east-1", "sgr-old");
+        order.verify(ec2).deleteSupersededRule(eq("us-east-1"), eq("sgr-old"), same(successor));
         assertEquals("sgr-new", r.getPhysicalId());
     }
 
