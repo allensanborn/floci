@@ -1,7 +1,5 @@
 package io.floci.aws.services.s3;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AccountResolver;
 import io.floci.aws.core.common.AwsArnUtils;
@@ -12,6 +10,8 @@ import io.floci.aws.core.common.AwsRegions;
 import io.floci.aws.core.common.ClosedAccountLookup;
 import io.floci.aws.core.common.Digests;
 import io.floci.aws.core.common.IamEnforcementFilter;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.MultipartFormParser;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
@@ -61,11 +61,14 @@ import jakarta.ws.rs.core.StreamingOutput;
 import jakarta.ws.rs.core.UriInfo;
 import org.jboss.logging.Logger;
 import org.jboss.resteasy.reactive.server.ServerExceptionMapper;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
@@ -139,7 +142,7 @@ public class S3Controller {
     private static final String[] DAY_NAMES = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
     private static final String[] MONTH_NAMES = {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final ObjectMapper OBJECT_MAPPER = JacksonConfig.jsonMapper();
 
     private final S3Service s3Service;
     private final S3SelectService s3SelectService;
@@ -269,9 +272,15 @@ public class S3Controller {
         try {
             boolean includeRegion = List.of("bucket-region", "continuation-token", "max-buckets", "prefix")
                     .stream().anyMatch(queryParams::containsKey);
+            String prefix = queryParams.getFirst("prefix");
+            String bucketRegion = queryParams.getFirst("bucket-region");
+            if (bucketRegion != null && !bucketRegion.isBlank()) {
+                requireBucketRegion(bucketRegion, regionResolver.getRegion());
+            }
             PaginatedResult<Bucket> page = s3Service.listBuckets(
                     Pagination.parseMaxResults(queryParams.getFirst("max-buckets"), "InvalidArgument"),
-                    queryParams.getFirst("continuation-token"));
+                    queryParams.getFirst("continuation-token"),
+                    prefix, bucketRegion);
             XmlBuilder xml = new XmlBuilder()
                     .raw("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
                     .start("ListAllMyBucketsResult", AwsNamespaces.S3)
@@ -285,8 +294,7 @@ public class S3Controller {
                    .elem("Name", b.getName())
                    .elem("CreationDate", ISO_FORMAT.format(b.getCreationDate()));
                 if (includeRegion) {
-                    String region = b.getRegion();
-                    xml.elem("BucketRegion", region == null || region.isBlank() ? regionResolver.getDefaultRegion() : region);
+                    xml.elem("BucketRegion", s3Service.listedBucketRegion(b));
                 }
                 xml.end("Bucket");
             }
@@ -294,10 +302,32 @@ public class S3Controller {
             if (page.nextToken() != null) {
                 xml.elem("ContinuationToken", page.nextToken());
             }
+            if (prefix != null) {
+                xml.elem("Prefix", prefix);
+            }
             xml.end("ListAllMyBucketsResult");
             return Response.ok(xml.build()).type(MediaType.APPLICATION_XML).build();
         } catch (AwsException e) {
             return xmlErrorResponse(e);
+        }
+    }
+
+    /**
+     * AWS answers a {@code bucket-region} outside the Regions it publishes, and one naming a Region other
+     * than the endpoint the request reached, with {@code InvalidArgument} before it lists anything. The
+     * filter can only narrow what this endpoint's account has, so a mismatch is a caller mistake rather than
+     * an empty page. {@code requestRegion} is the Region {@code AccountContextFilter} resolved for the
+     * request, which for a presigned URL comes from its {@code X-Amz-Credential} because it sends no
+     * {@code Authorization} header. An empty value stays the no-filter the request without it sends.
+     */
+    private void requireBucketRegion(String bucketRegion, String requestRegion) {
+        if (!RegionResolver.isKnownRegion(bucketRegion) && !config.partitions().allowUnknownRegions()) {
+            throw new AwsException("InvalidArgument",
+                    "Argument value " + bucketRegion + " is not a valid AWS Region", 400);
+        }
+        if (!bucketRegion.equals(requestRegion)) {
+            throw new AwsException("InvalidArgument", "Requests with bucket-region specified must be made to"
+                    + " the corresponding regional endpoint", 400);
         }
     }
 
@@ -346,6 +376,10 @@ public class S3Controller {
                 s3Service.authorizeBucketWrite(bucket, "s3:PutBucketVersioning", authorization);
                 return handlePutBucketVersioning(bucket, body);
             }
+            if (hasQueryParam(uriInfo, "abac")) {
+                s3Service.authorizeBucketWrite(bucket, "s3:PutBucketAbac", authorization);
+                return handlePutBucketAbac(bucket, body);
+            }
             if (hasQueryParam(uriInfo, "tagging")) {
                 s3Service.authorizeBucketWrite(bucket, "s3:PutBucketTagging", authorization);
                 return handlePutBucketTagging(bucket, body);
@@ -365,7 +399,8 @@ public class S3Controller {
             }
             if (hasQueryParam(uriInfo, "policy")) {
                 s3Service.authorizeBucketWrite(bucket, "s3:PutBucketPolicy", authorization);
-                s3Service.putBucketPolicy(bucket, new String(body, StandardCharsets.UTF_8));
+                s3Service.putBucketPolicy(bucket, new String(body, StandardCharsets.UTF_8),
+                        requestContext.getAccessKeyId());
                 return Response.ok().build();
             }
             if (hasQueryParam(uriInfo, "cors")) {
@@ -497,12 +532,10 @@ public class S3Controller {
                     httpHeaders.getHeaderString("x-amz-grant-write"),
                     httpHeaders.getHeaderString("x-amz-grant-full-control"),
                     httpHeaders.getHeaderString("x-amz-grant-read-acp"),
-                    httpHeaders.getHeaderString("x-amz-grant-write-acp"));
-            // CreateBucketConfiguration may carry a <Tags> array; AWS applies those tags to the
-            // new bucket, so a follow-up GetBucketTagging / ListTagsForResource must return them.
-            if (!creationTags.isEmpty()) {
-                s3Service.putBucketTagging(bucket, creationTags);
-            }
+                    httpHeaders.getHeaderString("x-amz-grant-write-acp"),
+                    // CreateBucketConfiguration may carry a <Tags> array; AWS applies those tags to the new
+                    // bucket, so a follow-up GetBucketTagging / ListTagsForResource must return them.
+                    creationTags);
             String lockEnabled = httpHeaders.getHeaderString("x-amz-bucket-object-lock-enabled");
             if ("true".equalsIgnoreCase(lockEnabled)) {
                 s3Service.enableObjectLockOnCreate(bucket);
@@ -526,7 +559,7 @@ public class S3Controller {
                     s3Service.isAuthEnforced(), httpHeaders, uriInfo);
             if (hasQueryParam(uriInfo, "tagging")) {
                 s3Service.authorizeBucketWrite(bucket, "s3:PutBucketTagging", authorization);
-                s3Service.deleteBucketTagging(bucket);
+                s3Service.deleteBucketTaggingOutsideAbac(bucket);
                 return Response.noContent().build();
             }
             if (hasQueryParam(uriInfo, "website")) {
@@ -631,6 +664,10 @@ public class S3Controller {
             if (params.has("versioning")) {
                 s3Service.authorizeBucketRead(bucket, "s3:GetBucketVersioning", authorization);
                 return handleGetBucketVersioning(bucket);
+            }
+            if (params.has("abac")) {
+                s3Service.authorizeBucketRead(bucket, "s3:GetBucketAbac", authorization);
+                return handleGetBucketAbac(bucket);
             }
             if (params.has("versions")) {
                 s3Service.authorizeBucketRead(bucket, "s3:ListBucketVersions", authorization);
@@ -2183,6 +2220,52 @@ public class S3Controller {
         return Response.ok().build();
     }
 
+    private Response handlePutBucketAbac(String bucket, byte[] body) {
+        s3Service.putBucketAbac(bucket, abacStatus(body));
+        return Response.ok().build();
+    }
+
+    /**
+     * The {@code Status} of a PutBucketAbac body, which must be a whole XML document whose root is {@code AbacStatus}
+     * holding one {@code Status} of text alone; anything else, a broken document or markup inside {@code Status}
+     * among it, is {@code MalformedXML}, the bucket's status left as it was.
+     */
+    private static String abacStatus(byte[] body) {
+        Element root;
+        try {
+            root = XmlParser.parseDocument(body).getDocumentElement();
+        } catch (Exception malformed) {
+            // A body no parser reads whole is not the document PutBucketAbac takes; AWS answers it MalformedXML.
+            throw S3Service.malformedAbacXml();
+        }
+        List<Element> statuses = new ArrayList<>();
+        for (Node child = root.getFirstChild(); child != null; child = child.getNextSibling()) {
+            if (child instanceof Element element && "Status".equals(element.getLocalName())) {
+                statuses.add(element);
+            }
+        }
+        if (!"AbacStatus".equals(root.getLocalName()) || statuses.size() != 1) {
+            throw S3Service.malformedAbacXml();
+        }
+        Element status = statuses.getFirst();
+        for (Node child = status.getFirstChild(); child != null; child = child.getNextSibling()) {
+            if (child instanceof Element) {
+                throw S3Service.malformedAbacXml();
+            }
+        }
+        return status.getTextContent();
+    }
+
+    private Response handleGetBucketAbac(String bucket) {
+        String xml = new XmlBuilder()
+                .raw("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+                .start("AbacStatus", AwsNamespaces.S3)
+                .elem("Status", s3Service.getBucketAbac(bucket))
+                .end("AbacStatus")
+                .build();
+        return Response.ok(xml).type(MediaType.APPLICATION_XML).build();
+    }
+
     private Response handleGetBucketVersioning(String bucket) {
         String status = s3Service.getBucketVersioning(bucket);
         XmlBuilder xml = new XmlBuilder()
@@ -2729,7 +2812,7 @@ public class S3Controller {
     private Response handlePutBucketTagging(String bucket, byte[] body) {
         String xml = new String(body, StandardCharsets.UTF_8);
         Map<String, String> tags = XmlParser.extractPairs(xml, "Tag", "Key", "Value");
-        s3Service.putBucketTagging(bucket, tags);
+        s3Service.putBucketTaggingOutsideAbac(bucket, tags);
         return Response.noContent().build();
     }
 
@@ -4476,7 +4559,7 @@ public class S3Controller {
                 throw new AwsException("AccessDenied",
                         "Invalid according to Policy: Policy is missing required field expiration.", 403);
             }
-            Instant expiration = Instant.parse(expirationNode.asText());
+            Instant expiration = Instant.parse(JsonNodes.asText(expirationNode));
             if (Instant.now().isAfter(expiration)) {
                 throw new AwsException("AccessDenied",
                         "Invalid according to Policy: Policy expired.", 403);
@@ -4513,11 +4596,11 @@ public class S3Controller {
     }
 
     private void validateExactMatchCondition(JsonNode condition, String bucket, Map<String, String> fields) {
-        Iterator<Map.Entry<String, JsonNode>> fieldIter = condition.fields();
+        Iterator<Map.Entry<String, JsonNode>> fieldIter = condition.properties().iterator();
         while (fieldIter.hasNext()) {
             Map.Entry<String, JsonNode> entry = fieldIter.next();
             String fieldName = entry.getKey();
-            String expectedValue = entry.getValue().asText();
+            String expectedValue = JsonNodes.asText(entry.getValue());
             String actualValue;
             String lookupKey = fieldName.toLowerCase(Locale.ROOT);
             if ("bucket".equals(lookupKey)) {
@@ -4536,7 +4619,7 @@ public class S3Controller {
         if (condition.size() < 3) {
             return;
         }
-        String operator = condition.get(0).asText().toLowerCase(Locale.ROOT);
+        String operator = JsonNodes.asText(condition.get(0)).toLowerCase(Locale.ROOT);
         if ("content-length-range".equals(operator)) {
             long min = contentLengthBound(condition, 1);
             long max = contentLengthBound(condition, 2);
@@ -4547,16 +4630,16 @@ public class S3Controller {
                 throw S3Service.entityTooLarge(contentLength, max);
             }
         } else if ("eq".equals(operator)) {
-            String fieldRef = condition.get(1).asText();
-            String expectedValue = condition.get(2).asText();
+            String fieldRef = JsonNodes.asText(condition.get(1));
+            String expectedValue = JsonNodes.asText(condition.get(2));
             String fieldName = fieldRef.startsWith("$") ? fieldRef.substring(1) : fieldRef;
             String actualValue = resolveFieldValue(fieldName.toLowerCase(Locale.ROOT), bucket, fields);
             if (actualValue == null || !actualValue.equals(expectedValue)) {
                 throw policyConditionFailed("[\"eq\", \"$" + fieldName + "\", \"" + expectedValue + "\"]");
             }
         } else if ("starts-with".equals(operator)) {
-            String fieldRef = condition.get(1).asText();
-            String prefix = condition.get(2).asText();
+            String fieldRef = JsonNodes.asText(condition.get(1));
+            String prefix = JsonNodes.asText(condition.get(2));
             String fieldName = fieldRef.startsWith("$") ? fieldRef.substring(1) : fieldRef;
             String actualValue = resolveFieldValue(fieldName.toLowerCase(Locale.ROOT), bucket, fields);
             if (actualValue == null || !actualValue.startsWith(prefix)) {
@@ -4572,12 +4655,12 @@ public class S3Controller {
      */
     private static long contentLengthBound(JsonNode condition, int index) {
         JsonNode bound = condition.get(index);
-        if (bound.isNumber() && bound.canConvertToLong()) {
-            return bound.longValue();
+        if (bound.isNumber() && JsonNodes.canConvertToLong(bound)) {
+            return JsonNodes.longValue(bound);
         }
-        if (bound.isTextual()) {
+        if (bound.isString()) {
             try {
-                return Long.parseLong(bound.textValue());
+                return Long.parseLong(bound.stringValue(null));
             } catch (NumberFormatException e) {
                 throw policyConditionFailed(policyConditionText(condition));
             }

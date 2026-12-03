@@ -118,6 +118,25 @@ class EksAutoModeComputeTest {
     }
 
     /**
+     * Each pass sets the cluster node's control plane taint by the NodePools it read, so a pool changed since the last
+     * pass moves it: the amd64 pool first, then the same pool allowing arm64.
+     */
+    @Test
+    void eachPassSetsTheControlPlaneTaintByTheNodePoolsItRead() {
+        Cluster cluster = cluster("prod");
+
+        compute.reconcile(cluster, REGION);
+        lists.put("nodepools", POOLS.replace("[\"amd64\"]", "[\"amd64\", \"arm64\"]"));
+        compute.reconcile(cluster, REGION);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<EksAutoModeNodes.NodePool>> pools = ArgumentCaptor.forClass(List.class);
+        verify(clusterManager, times(2)).applyControlPlaneTaint(eq(cluster), eq("k3s-1"), pools.capture(), any());
+        assertEquals(List.of(List.of("amd64"), List.of("amd64", "arm64")), pools.getAllValues().stream()
+                .map(read -> read.getFirst().requirements().getFirst().values()).toList());
+    }
+
+    /**
      * The instance joins the API server at its address in the cluster's VPC, where the endpoint published on the
      * host isn't reachable, as an EKS private endpoint answers inside the VPC.
      */
@@ -824,11 +843,7 @@ class EksAutoModeComputeTest {
     /** A node whose kubelet runs keeps its pods' graceful shutdown: the drain gives them their grace period. */
     @Test
     void aKubeletsNodeIsDrainedWithItsPodsGracePeriod() {
-        Instance node = joinedNode("i-node", "node-1");
-        when(clusterManager.kubeletRegistersNode(node)).thenReturn(true);
-        lists.put("pods", "{\"items\": []}");
-        lists.put("nodes", "{\"items\": [{\"metadata\": {\"name\": \"node-1\", \"labels\": {}}}]}");
-        lists.put("nodepools", "{\"items\": []}");
+        Instance node = kubeletNodeOfADeletedPool("True");
         Cluster cluster = cluster("prod");
 
         compute.reconcile(cluster, REGION);
@@ -836,6 +851,35 @@ class EksAutoModeComputeTest {
         verify(clusterManager).execInContainerForResult("k3s-1", new String[]{"kubectl", "drain", "node-1",
                 "--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=10s"}, 15);
         verify(clusterManager).removeJoinedNode(cluster, node);
+    }
+
+    /**
+     * A node whose kubelet doesn't answer, NotReady as one whose instance stopped is, can't finish its pods' graceful
+     * shutdown: the drain lets them go at once rather than leave them terminating and the drain timing out every
+     * pass, so the node and its instance go.
+     */
+    @Test
+    void aNodeWhoseKubeletDoesntAnswerIsDrainedWithoutAGracePeriod() {
+        Instance node = kubeletNodeOfADeletedPool("False");
+        Cluster cluster = cluster("prod");
+
+        compute.reconcile(cluster, REGION);
+
+        verify(clusterManager).execInContainerForResult("k3s-1", new String[]{"kubectl", "drain", "node-1",
+                "--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=10s", "--grace-period=0"}, 15);
+        verify(clusterManager).removeJoinedNode(cluster, node);
+        verify(ec2).terminateInstances(REGION, List.of("i-node"));
+    }
+
+    /** node-1, whose kubelet registered it, Ready as {@code ready} says, of a pool that's gone. */
+    private Instance kubeletNodeOfADeletedPool(String ready) {
+        Instance node = joinedNode("i-node", "node-1");
+        when(clusterManager.kubeletRegistersNode(node)).thenReturn(true);
+        lists.put("pods", "{\"items\": []}");
+        lists.put("nodes", "{\"items\": [{\"metadata\": {\"name\": \"node-1\", \"labels\": {}}, \"status\": "
+                + "{\"conditions\": [{\"type\": \"Ready\", \"status\": \"" + ready + "\"}]}}]}");
+        lists.put("nodepools", "{\"items\": []}");
+        return node;
     }
 
     /**

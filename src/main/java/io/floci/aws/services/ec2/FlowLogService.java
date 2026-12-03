@@ -1,6 +1,5 @@
 package io.floci.aws.services.ec2;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AvailabilityZoneIds;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -20,6 +19,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -166,7 +166,7 @@ public class FlowLogService {
                                  String logDestination, String logGroupName,
                                  String deliverLogsPermissionArn,
                                  String logFormat, int maxAggregationInterval) {
-        String groupName = logGroupName != null ? logGroupName : logGroupFromArn(logDestination);
+        String groupName = effectiveLogGroupName(logDestination, logGroupName);
         FlowLog fl = new FlowLog();
         fl.setFlowLogId("fl-" + randomHex(17));
         fl.setResourceId(resourceId);
@@ -579,7 +579,12 @@ public class FlowLogService {
         if (logDestinationType != null && !logDestinationType.isBlank()) {
             return logDestinationType;
         }
-        return logGroupName != null || logGroupFromArn(logDestination) != null ? "cloud-watch-logs" : "s3";
+        return effectiveLogGroupName(logDestination, logGroupName) != null ? "cloud-watch-logs" : "s3";
+    }
+
+    /** The effective group for both creation and CloudFormation's unchanged-configuration check. */
+    public static String effectiveLogGroupName(String logDestination, String logGroupName) {
+        return logGroupName != null ? logGroupName : logGroupFromArn(logDestination);
     }
 
     /**
