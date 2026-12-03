@@ -8,6 +8,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -17,6 +18,17 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IamAuthorizedActionsTest {
+
+    /**
+     * A Secrets Manager batch read needs {@code secretsmanager:GetSecretValue} on each secret it reads ("you must have
+     * secretsmanager:GetSecretValue for each secret"), and an operation the file gives none needs none.
+     */
+    @Test
+    void aBatchReadNeedsGetSecretValueOnEachSecret() {
+        assertEquals(List.of(new IamAuthorizedActions.PerEntry("secretsmanager:GetSecretValue", "Secret")),
+                IamAuthorizedActions.perEntry("secretsmanager:BatchGetSecretValue"));
+        assertEquals(List.of(), IamAuthorizedActions.perEntry("secretsmanager:GetSecretValue"));
+    }
 
     @Test
     void batchOperationsAreAuthorizedAsTheirSingleItemAction() {
@@ -34,6 +46,34 @@ class IamAuthorizedActionsTest {
         assertEquals("budgets:ViewBudget", IamAuthorizedActions.actionFor("budgets", "DescribeBudgets"));
         // A budget action is authorized by an action of its own.
         assertEquals("budgets:CreateBudgetAction", IamAuthorizedActions.actionFor("budgets", "CreateBudgetAction"));
+    }
+
+    /**
+     * CloudWatch's PromQL operations are authorized as the user guide's PromQL permissions say, a query also needing
+     * {@code cloudwatch:ListMetrics} on every request: "To execute PromQL queries, you need both
+     * cloudwatch:GetMetricData and cloudwatch:ListMetrics permissions".
+     */
+    @Test
+    void promQlOperationsAreAuthorizedAsTheUserGuidesPermissionsSay() {
+        assertEquals("cloudwatch:ListMetrics", IamAuthorizedActions.actionFor("cloudwatch", "GetSeries"));
+        assertEquals("cloudwatch:ListMetrics", IamAuthorizedActions.actionFor("cloudwatch", "GetLabels"));
+        assertEquals("cloudwatch:GetMetricData", IamAuthorizedActions.actionFor("cloudwatch", "QueryMetrics"));
+        assertEquals(List.of(new IamAuthorizedActions.Companion("cloudwatch:ListMetrics", null, null, null, null, null,
+                false, true)), IamAuthorizedActions.companions("cloudwatch:QueryMetrics"));
+        assertEquals(List.of(), IamAuthorizedActions.companions("cloudwatch:GetSeries"));
+    }
+
+    @Test
+    void aCompanionEveryRequestNeedsNamesNoSourceOfAValue() throws IOException {
+        String base = "\"authorizedActions\": {\"sqs\": {\"A\": \"sqs:B\"}}, \"actionsWithoutResourceTypes\": {}, "
+                + "\"authorizedByMethod\": {}, ";
+        IamAuthorizedActions.Table parsed = IamAuthorizedActions.parse(json("{" + base + "\"companions\": "
+                + "{\"cloudwatch\": {\"QueryMetrics\": [{\"action\": \"cloudwatch:ListMetrics\", "
+                + "\"always\": true}]}}}"));
+        assertTrue(parsed.companions().get("cloudwatch:QueryMetrics").getFirst().always());
+        assertThrows(IllegalStateException.class, () -> IamAuthorizedActions.parse(json("{" + base + "\"companions\": "
+                + "{\"cloudwatch\": {\"QueryMetrics\": [{\"action\": \"cloudwatch:ListMetrics\", \"always\": true, "
+                + "\"member\": \"Query\"}]}}}")));
     }
 
     @Test

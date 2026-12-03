@@ -1,7 +1,9 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.JsonNodeFactory;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -1238,6 +1240,47 @@ public class DynamoDbPartiQLParser {
         }
     }
 
+    private void requireBetweenBounds(PVal lo, PVal hi) {
+        String loType = typeCode(lo);
+        String hiType = typeCode(hi);
+        if (!ORDERED_TYPES.contains(loType) || !ORDERED_TYPES.contains(hiType)) {
+            return;
+        }
+        String message = ExpressionEvaluator.betweenBoundsError(boundNode(lo), boundNode(hi),
+                DynamoDbPartiQLParser::displayBound);
+        if (message != null) {
+            deferExpression(message);
+        }
+    }
+
+    private static JsonNode boundNode(PVal val) {
+        return switch (val) {
+            case PVal.Str s -> JsonNodeFactory.instance.objectNode().put("S", s.v());
+            case PVal.Num n -> JsonNodeFactory.instance.objectNode().put("N", n.v());
+            default -> ((PVal.Av) val).node();
+        };
+    }
+
+    private static String displayBound(JsonNode node) {
+        String type = node.propertyNames().iterator().next();
+        String text = JsonNodes.asText(node.get(type));
+        return switch (type) {
+            case "N" -> new BigDecimal(text).toString();
+            case "B" -> "[" + text + "]";
+            default -> text;
+        };
+    }
+
+    static String betweenTypeMismatch(String lower, String upper) {
+        return "The BETWEEN operator requires same data type for lower and upper bounds; lower bound operand: "
+                + lower + ", upper bound operand: " + upper;
+    }
+
+    static String betweenReversed(String lower, String upper) {
+        return "The BETWEEN operator requires upper bound to be greater than or equal to lower bound; "
+                + "lower bound operand: " + lower + ", upper bound operand: " + upper;
+    }
+
     static String incorrectOperandType(String op, String type) {
         return "Incorrect operand type for operator or function; "
                 + "operator or function: " + op + ", operand type: " + type;
@@ -1246,6 +1289,10 @@ public class DynamoDbPartiQLParser {
     static String incorrectOperandCount(String function, int count) {
         return "Incorrect number of operands for operator or function; operator or function: "
                 + function + ", number of operands: " + count;
+    }
+
+    static String invalidFunctionName(String function) {
+        return "Invalid function name; function: " + function;
     }
 
     static String documentPathRequired(String function) {
@@ -1284,6 +1331,7 @@ public class DynamoDbPartiQLParser {
             PVal hi = parseValue();
             requireOrdered("BETWEEN", lo);
             requireOrdered("BETWEEN", hi);
+            requireBetweenBounds(lo, hi);
             return new Cond.Between(path, lo, hi);
         }
         if (peek().type() == TType.IN) {
@@ -2172,9 +2220,9 @@ public class DynamoDbPartiQLParser {
         JsonNode p = parameters.get(paramIdx++);
         String type = DynamoDbAttributeValueValidator.typeOf(p);
         return switch (type) {
-            case "S"    -> new PVal.Str(p.get("S").asText());
-            case "N"    -> new PVal.Num(p.get("N").asText());
-            case "BOOL" -> new PVal.Bool(p.get("BOOL").asBoolean());
+            case "S"    -> new PVal.Str(JsonNodes.asText(p.get("S")));
+            case "N"    -> new PVal.Num(JsonNodes.asText(p.get("N")));
+            case "BOOL" -> new PVal.Bool(JsonNodes.asBoolean(p.get("BOOL"), false));
             case "NULL" -> new PVal.Null();
             default     -> new PVal.Av(type, p);
         };

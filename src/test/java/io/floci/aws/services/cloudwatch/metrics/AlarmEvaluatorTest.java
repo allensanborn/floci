@@ -44,7 +44,7 @@ class AlarmEvaluatorTest {
     @SuppressWarnings("unchecked")
     private final Instance<AlarmActionHandler> handlers = mock(Instance.class);
     private final AlarmActionHandler handler = mock(AlarmActionHandler.class);
-    private final AlarmEvaluator evaluator = new AlarmEvaluator(metricsService, handlers);
+    private final AlarmEvaluator evaluator = new AlarmEvaluator(metricsService, handlers, null);
 
     private MetricAlarm alarm() {
         MetricAlarm alarm = new MetricAlarm();
@@ -200,7 +200,7 @@ class AlarmEvaluatorTest {
 
     @Test
     void evaluateAllSurvivesAllAlarmsThrowing() {
-        when(metricsService.allAlarms()).thenThrow(new RuntimeException("storage hiccup"));
+        when(metricsService.metricAlarmsInEveryAccount()).thenThrow(new RuntimeException("storage hiccup"));
 
         assertDoesNotThrow(evaluator::evaluateAll);
     }

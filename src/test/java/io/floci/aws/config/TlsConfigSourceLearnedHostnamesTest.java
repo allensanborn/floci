@@ -1,9 +1,10 @@
 package io.floci.aws.config;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.Pem;
 import io.floci.aws.services.acm.CertificateGenerator;
 import io.floci.aws.services.acm.model.KeyAlgorithm;
+import io.floci.aws.testing.ParallelLocks;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.junit.jupiter.api.AfterEach;
@@ -11,6 +12,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,11 +34,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@link TlsConfigSource}: a reused certificate, a regeneration after a configuration change,
  * a reissue of an expired leaf, and a certificate whose metadata write did not complete.
  */
+@ResourceLock(ParallelLocks.TLS_CONFIG)
 class TlsConfigSourceLearnedHostnamesTest {
 
     private static final String LEARNED = "api.example.localhost.floci.io";
     private static final List<String> DEFAULTS = TlsConfigSource.DEFAULT_SAN_HOSTNAMES;
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     @TempDir
     Path tempDir;

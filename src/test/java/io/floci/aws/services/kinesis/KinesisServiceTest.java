@@ -1,6 +1,5 @@
 package io.floci.aws.services.kinesis;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.InMemoryStorage;
@@ -19,6 +18,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -338,6 +338,24 @@ class KinesisServiceTest {
             AwsException ex = assertThrows(AwsException.class, () ->
                     kinesisService.getShardIterator("my-stream", "shardId-999999999999", type, "1", 0L, REGION));
             assertEquals("ResourceNotFoundException", ex.getErrorCode(), type);
+        }
+    }
+
+    @Test
+    void getShardIteratorSequenceTypesWithoutStartingSequenceNumberThrow() {
+        kinesisService.createStream("my-stream", 1, REGION);
+        String shardId = kinesisService.describeStream("my-stream", REGION).getShards().getFirst().getShardId();
+        kinesisService.putRecord("my-stream", "msg".getBytes(StandardCharsets.UTF_8), "pk", REGION);
+        for (String type : List.of("AT_SEQUENCE_NUMBER", "AFTER_SEQUENCE_NUMBER")) {
+            for (String missing : new String[] {null, ""}) {
+                AwsException ex = assertThrows(AwsException.class, () ->
+                        kinesisService.getShardIterator("my-stream", shardId, type, missing, REGION));
+                assertEquals("InvalidArgumentException", ex.getErrorCode(), type);
+                assertEquals(400, ex.getHttpStatus(), type);
+                assertEquals("Must either specify (1) AT_SEQUENCE_NUMBER or AFTER_SEQUENCE_NUMBER and "
+                        + "StartingSequenceNumber or (2) TRIM_HORIZON or LATEST and no StartingSequenceNumber. "
+                        + "Request specified " + type + " and no StartingSequenceNumber.", ex.getMessage());
+            }
         }
     }
 

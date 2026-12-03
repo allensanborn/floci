@@ -6,6 +6,8 @@ AWS::ApiGateway::Deployment	ApiGatewayRestApiCfnProvisioner
 AWS::ApiGateway::DomainName	ApiGatewayDomainCfnProvisioner
 AWS::ApiGateway::GatewayResponse	ApiGatewayGatewayResponseCfnProvisioner
 AWS::ApiGateway::Method	ApiGatewayRestApiCfnProvisioner
+AWS::ApiGateway::Model	ApiGatewayRestApiCfnProvisioner
+AWS::ApiGateway::RequestValidator	ApiGatewayRestApiCfnProvisioner
 AWS::ApiGateway::Resource	ApiGatewayRestApiCfnProvisioner
 AWS::ApiGateway::RestApi	ApiGatewayRestApiCfnProvisioner
 AWS::ApiGateway::Stage	ApiGatewayRestApiCfnProvisioner
@@ -49,7 +51,9 @@ AWS::CertificateManager::Certificate	AcmCfnProvisioner
 AWS::CloudFormation::CustomResource	CustomResourceCfnProvisioner
 AWS::CloudFormation::StackSet	StackSetCfnProvisioner
 AWS::CloudFront::CachePolicy	CloudFrontCfnProvisioner
+AWS::CloudFront::ConnectionGroup	CloudFrontCfnProvisioner
 AWS::CloudFront::Distribution	CloudFrontCfnProvisioner
+AWS::CloudFront::DistributionTenant	CloudFrontCfnProvisioner
 AWS::CloudFront::Function	CloudFrontCfnProvisioner
 AWS::CloudFront::KeyGroup	CloudFrontCfnProvisioner
 AWS::CloudFront::OriginAccessControl	CloudFrontCfnProvisioner
@@ -62,6 +66,7 @@ AWS::CloudWatch::CompositeAlarm	CloudWatchCompositeAlarmCfnProvisioner
 AWS::CloudWatch::Dashboard	CloudWatchDashboardCfnProvisioner
 AWS::CodeBuild::Project	CodeBuildCfnProvisioner
 AWS::CodeDeploy::Application	CodeDeployCfnProvisioner
+AWS::CodeDeploy::DeploymentConfig	CodeDeployCfnProvisioner
 AWS::CodePipeline::CustomActionType	CodePipelineCfnProvisioner
 AWS::CodePipeline::Pipeline	CodePipelineCfnProvisioner
 AWS::CodePipeline::Webhook	CodePipelineCfnProvisioner
