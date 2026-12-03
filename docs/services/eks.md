@@ -193,7 +193,7 @@ The credentials endpoint performs the following validations:
 
 Kubernetes only accepts an `https` `clientConfig.url` on a `MutatingWebhookConfiguration`, together with a `caBundle` the API server trusts. Floci serves HTTP with the default `floci.tls.enabled=false`, so the webhook is skipped with a warning in that case and pods start unmutated. Set `FLOCI_TLS_ENABLED=true` to get injection; the `caBundle` is then what `GET /_floci/ca.pem` serves: Floci's local CA, after the certificates in the `floci.tls.cert-path` file when Floci serves a certificate of your own.
 
-The API server also checks that the certificate names the webhook URL's host, so the URL uses a host the certificate Floci serves names. When the cluster resolves through Floci's embedded DNS (`FLOCI_SERVICES_EKS_EMBEDDED_DNS`, with the cluster on a Docker network that reaches Floci's DNS server, as it does by default with Floci in a container), that is Floci's hostname: `FLOCI_HOSTNAME`, or `localhost.floci.io`, both of which the self-signed certificate covers. Otherwise it is the host other containers reach Floci on: `host.docker.internal` when Floci runs natively, which the self-signed certificate also covers, or Floci's container IP, which it does not. When the certificate does not name that host, as with a certificate of your own issued for other names, pod identity injection is not available: the webhook is skipped with a warning naming the host, and pods start unmutated. To get it, have the API server call Floci by a name the certificate covers: with embedded DNS, set `FLOCI_HOSTNAME` to that name; without it, point `FLOCI_SERVICES_LAMBDA_DOCKER_HOST_OVERRIDE` at it. The self-signed certificate covers `FLOCI_HOSTNAME` too.
+The API server also checks that the certificate names the webhook URL's host, so the URL uses a host the certificate Floci serves names. When the cluster resolves through Floci's embedded DNS (`FLOCI_SERVICES_EKS_EMBEDDED_DNS`, with the cluster on a Docker network that reaches Floci's DNS server, as it does by default with Floci in a container), that is Floci's hostname: `FLOCI_HOSTNAME`, or `localhost.floci.io`, both of which the self-signed certificate covers. Otherwise it is the host other containers reach Floci on: `host.docker.internal` when Floci runs natively, which the self-signed certificate also covers, or Floci's container IP, which it does not. When the certificate does not name that host, as with a certificate of your own issued for other names, pod identity injection is not available: the webhook is skipped with a warning naming the host, and pods start unmutated. To get it, have the API server call Floci by a name the certificate covers: with embedded DNS, set `FLOCI_HOSTNAME` to that name; without it, point `FLOCI_DOCKER_HOST_OVERRIDE` at it. The self-signed certificate covers `FLOCI_HOSTNAME` too.
 
 The webhook carries `failurePolicy: Ignore`, and Floci admits the pod unchanged on any internal error, so a webhook that cannot be registered or cannot be reached never prevents a pod from being created. Registration failures log a warning and leave the cluster running.
 
@@ -483,9 +483,16 @@ launches nodes on AWS. Floci checks every 10 seconds.
   joining has what its instance type offers pods and 110 pods. A cordoned node, one with a taint of its own the pod
   doesn't tolerate, or one with a pod that the pod's required anti-affinity on `kubernetes.io/hostname` keeps it
   apart from (either pod's, counting pods placed on it in the same pass) has none; anti-affinity on another topology
-  key isn't modelled; the taints a node carries while it starts (`node.kubernetes.io/not-ready` and the
+  key isn't modelled; a node in a zone the pod's zone spread constraint refuses has none either (see Zone spread); the taints a node carries while it starts (`node.kubernetes.io/not-ready` and the
   like) don't count in the 3 minutes after its launch, as Karpenter counts a starting node.
-- **Instance.** One node a pool and pass, of the smallest type in the instance type catalog with at least 2 vCPUs
+- **Zone spread.** A pod's `topologySpreadConstraints` on `topology.kubernetes.io/zone` that the scheduler enforces
+  (`whenUnsatisfiable: DoNotSchedule`, the default) count the pods their `labelSelector` names in the pod's namespace,
+  in each zone where a node the pod could run on is, as the scheduler counts them. A node in a zone where the pod would
+  make that zone's count exceed the fewest by more than `maxSkew` has no room for it, and its new node goes to the
+  zone of the pool's NodeClass that keeps within `maxSkew` with the fewest such pods, as Karpenter spreads them, so
+  pods spread over zones get a node in each. `ScheduleAnyway` constraints, those on another key (`kubernetes.io/
+  hostname` among them), `minDomains`, `matchLabelKeys` and the node affinity and taint policies aren't modelled.
+- **Instance.** One node a pool and pass (one a zone for pods that spread over zones), of the smallest type in the instance type catalog with at least 2 vCPUs
   that fits all of the pool's waiting pods and the DaemonSet pods that would run on it (by their node selector,
   required node affinity and tolerations, against its labels and region), or else the largest of them. A node still joining has room for its
   DaemonSet pods taken too. AWS picked a 2-vCPU `c6a.large` for a pod of
@@ -776,6 +783,39 @@ Floci configures `--kubelet-arg=register-with-taints=...` using the taints speci
 #### Single shared node mapping
 Floci runs one k3s container per cluster. The worker node reflects the metadata of the first active nodegroup (ordered by `createdAt` ascending, then `nodegroupName`). If additional nodegroups are created on the same cluster, Floci logs a warning that only the first nodegroup provides node metadata to the shared node.
 
+#### Control plane
+
+EKS runs no pod on a cluster's control plane: a cluster with no node leaves its pods `Pending`, and EKS Auto Mode
+runs them on nodes of its own. Floci's k3s node is both the control plane and the node that stands in for nodes Floci
+doesn't run. It carries the taint `node-role.kubernetes.io/control-plane:NoSchedule`, keeping user pods off, where
+real nodes run them:
+
+| Cluster | Node's control plane taint | User pods |
+|---------|----------------------------|-----------|
+| An active managed node group | No | Run on the node, which stands for the group's nodes |
+| Auto Mode compute on, a node image whose kubelet registers its node for every architecture its NodePools launch for user pods | Yes | Get Auto Mode nodes and run there, as on EKS |
+| Auto Mode compute on, any such architecture whose node Floci registers | No | Run on the node, which stands for Auto Mode's nodes |
+| Neither (no node) | No, unless `FLOCI_SERVICES_EKS_CONTROL_PLANE_RUNS_PODS_WITHOUT_NODES=false` | Run on the node; with the setting `false`, stay `Pending`, as on EKS |
+
+- A NodePool launches for user pods unless its taints keep pods off (`NoSchedule` or `NoExecute`): the built-in
+  `system` pool's `CriticalAddonsOnly` taint keeps them off, so with the built-in pools only `general-purpose`'s
+  `amd64` counts. A pool's architectures are those its `kubernetes.io/arch` requirement allows, both without one.
+- For each of them, Auto Mode launches the recommended Amazon Linux 2023 image of the cluster's Kubernetes version
+  from the [image catalog](ec2.md); the node refuses user pods only when every one of those images has
+  `kubeletRegistersNode`, as pods on a node Floci registers itself are scheduled there but never start. With Floci's
+  own catalog, whose images are all registered by Floci, the node keeps running them.
+- Cluster-critical pods tolerate the taint and keep running there: k3s's CoreDNS and metrics-server, and Floci's Auto
+  Mode EBS provisioner.
+- A Fargate profile doesn't count as a node: Floci keeps Fargate profiles as metadata only.
+
+Floci sets the taint when it starts the node, judging Auto Mode by the built-in pools the cluster names, as no
+NodePool can be read yet. Auto Mode's pass then sets it by the NodePools it reads, so a pool added or changed later
+moves it, writing the node only when its taint should change; a pass that can't read the NodePools leaves it as it is.
+Floci also sets it when a node group is created or deleted, when Auto Mode compute is turned off, and each time it
+finalizes the node (after a restore or a restart). Each decision and its write take a lock of the cluster's, so a node
+group deleted and another created at once (as Terraform renames one) can't leave the taint of the state before. A
+taint with that key added by hand is removed when the cluster's state says the node runs user pods.
+
 #### Timing and post-start nodegroups
 Kubelet flags are fixed when the cluster container starts. For nodegroups created while the cluster is already running, metadata is recorded in the EKS store and Floci logs an informational message that labels and taints are not applied to the running node. Surviving cluster containers are adopted as-is without rebuilding kubelet flags on restore.
 
@@ -1060,13 +1100,14 @@ does not enable it; omitted or false values keep the simulated behavior.
 | `FLOCI_SERVICES_EKS_MAX_MEMORY_MIB` | `0` | Optional k3s container memory ceiling in MiB |
 | `FLOCI_SERVICES_EKS_MAX_VCPUS` | `0` | Optional k3s container vCPU ceiling |
 | `FLOCI_SERVICES_EKS_NODE_INSTANCE_TYPE` | *(unset)* | Catalog instance type the k3s node container is sized from; the API keeps the node group's type |
-| `FLOCI_SERVICES_EKS_DEFAULT_IMAGE` | `rancher/k3s:latest` | k3s Docker image fallback |
+| `FLOCI_SERVICES_EKS_DEFAULT_IMAGE` | `rancher/k3s:v1.36.0-k3s1` | k3s Docker image fallback |
 | `FLOCI_SERVICES_EKS_IMAGE_TEMPLATE` | *(unset)* | Format string for custom k3s images (e.g. `myregistry.io/k3s:v%s`), taking cluster version |
 | `FLOCI_SERVICES_EKS_API_SERVER_BASE_PORT` | `6500` | First port in the k3s API server range |
 | `FLOCI_SERVICES_EKS_API_SERVER_MAX_PORT` | `6599` | Last port in the k3s API server range |
 | `FLOCI_SERVICES_EKS_DATA_PATH` | `./data/eks` | Host bind-mount root for cluster data |
 | `FLOCI_SERVICES_EKS_DOCKER_NETWORK` | *(unset)* | Docker network for k3s containers (falls back to the global `FLOCI_SERVICES_DOCKER_NETWORK`, then Floci's own network) |
 | `FLOCI_SERVICES_EKS_KEEP_RUNNING_ON_SHUTDOWN` | `false` | Leave k3s containers running after Floci stops |
+| `FLOCI_SERVICES_EKS_CONTROL_PLANE_RUNS_PODS_WITHOUT_NODES` | `true` | Run user pods on the k3s node of a cluster with no managed node group and no Auto Mode compute; `false` leaves them `Pending`, as EKS does (see [Control plane](#control-plane)) |
 | `FLOCI_SERVICES_EKS_ENDPOINT_MODE` | `host` | `describe-cluster` endpoint: `host` (`localhost:<hostPort>`) or `network` (container DNS) |
 | `FLOCI_SERVICES_EKS_ENDPOINT_HOST` | _(unset)_ | Hostname or IP address `host` mode advertises instead of `localhost`, for clients on other machines. Added to the k3s certificate as a SAN when the cluster's container is created |
 | `FLOCI_SERVICES_EKS_IAM_AUTH_WEBHOOK` | `true` | Wire a token-auth webhook into k3s so `aws eks get-token` works |
@@ -1141,7 +1182,7 @@ Floci supports standard AWS EKS Kubernetes versions (`1.xx`, 1.28 and above). Kn
 - `1.36` (`rancher/k3s:v1.36.0-k3s1`)
 - `1.37+` (dynamically resolved to `rancher/k3s:v<version>.0-k3s1`)
 
-When `--version` is omitted, the cluster version defaults to `1.29` and the container image resolution uses `FLOCI_SERVICES_EKS_DEFAULT_IMAGE` (`rancher/k3s:latest` by default). When a version is explicitly requested, it maps to the corresponding pinned image or template.
+When `--version` is omitted, the cluster version defaults to `1.29` and the container image resolution uses `FLOCI_SERVICES_EKS_DEFAULT_IMAGE` (`rancher/k3s:v1.36.0-k3s1` by default). When a version is explicitly requested, it maps to the corresponding pinned image or template.
 
 You can specify standard EKS `version` and `kubernetesNetworkConfig.serviceIpv4Cidr` when creating a cluster:
 
