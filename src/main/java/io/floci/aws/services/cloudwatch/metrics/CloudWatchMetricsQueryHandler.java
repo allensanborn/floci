@@ -646,7 +646,11 @@ public class CloudWatchMetricsQueryHandler {
         return Response.ok(AwsQueryResponse.envelopeEmptyResult("StopMetricStreams", null)).build();
     }
 
+    /** Null when Names is absent, so the service can refuse it while accepting an empty list. */
     private List<String> parseNames(MultivaluedMap<String, String> params) {
+        if (params.keySet().stream().noneMatch(k -> k.equals("Names") || k.startsWith("Names.member."))) {
+            return null;
+        }
         List<String> names = new ArrayList<>();
         for (int i = 1; ; i++) {
             String name = params.getFirst("Names.member." + i);
