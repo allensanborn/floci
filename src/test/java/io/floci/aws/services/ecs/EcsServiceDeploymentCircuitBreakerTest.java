@@ -1,10 +1,7 @@
 package io.floci.aws.services.ecs;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.cloudwatch.metrics.CloudWatchMetricsService;
 import io.floci.aws.services.cloudwatch.metrics.model.MetricAlarm;
 import io.floci.aws.services.ecs.container.EcsContainerManager;
@@ -15,6 +12,7 @@ import io.floci.aws.services.ecs.model.Deployment;
 import io.floci.aws.services.ecs.model.EcsServiceModel;
 import io.floci.aws.services.ecs.model.EcsTask;
 import io.floci.aws.services.ecs.model.LaunchType;
+import io.floci.aws.services.ecs.model.ServiceConnectServiceResource;
 import io.floci.aws.services.ecs.model.ServiceDeployment;
 import io.floci.aws.services.ecs.model.ServiceRevision;
 import io.floci.aws.services.ecs.model.TaskDefinition;
@@ -24,6 +22,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -61,6 +61,8 @@ class EcsServiceDeploymentCircuitBreakerTest {
     private boolean healthy;
     /** When set, the next launch is stopped by a user while its image is still pulling. */
     private boolean stopDuringPull;
+    /** The Cloud Map side a service is built with; none unless a test sets one first. */
+    private EcsServiceDiscoveryRegistrar discoveryRegistrar;
     private EcsService service;
 
     @Test
@@ -349,6 +351,80 @@ class EcsServiceDeploymentCircuitBreakerTest {
         assertEquals("COMPLETED", liveDeployment(service, "cb-rollback").getRolloutState());
         verify(publisher, times(2)).emitDeploymentStateChange(any(), eq("SERVICE_DEPLOYMENT_COMPLETED"),
                 argThat(reason -> reason.contains(successfulDeploymentId)), eq(REGION));
+    }
+
+    /**
+     * A rollback restores the Service Connect configuration of the revision it returns to, and with
+     * it the namespace ListServicesByNamespace lists the service under and the Cloud Map services
+     * behind its endpoints. When another service took a discovery name meanwhile, the rollback goes
+     * through without endpoints and drops the failed deployment's.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rollbackRestoresTheServiceConnectEndpoints(boolean namesStillFree) {
+        discoveryRegistrar = mock(EcsServiceDiscoveryRegistrar.class);
+        String first = cloudMapNamespaceArn("first");
+        String second = cloudMapNamespaceArn("second");
+        when(discoveryRegistrar.namespaceArn("first", REGION)).thenReturn(first);
+        when(discoveryRegistrar.namespaceArn("second", REGION)).thenReturn(second);
+        List<ServiceConnectServiceResource> web = List.of(new ServiceConnectServiceResource("web",
+                "arn:aws:servicediscovery:" + REGION + ":000000000000:service/srv-web"));
+        List<ServiceConnectServiceResource> admin = List.of(new ServiceConnectServiceResource("admin",
+                "arn:aws:servicediscovery:" + REGION + ":000000000000:service/srv-admin"));
+        if (namesStillFree) {
+            when(discoveryRegistrar.syncServiceConnectServices(any(), eq(List.of("web")), eq(first),
+                    eq(REGION), any(), any())).thenReturn(web);
+        } else {
+            when(discoveryRegistrar.syncServiceConnectServices(any(), eq(List.of("web")), eq(first),
+                    eq(REGION), any(), any())).thenReturn(web).thenThrow(new AwsException(
+                    "InvalidParameterException", "SC service is already used by " + first, 400));
+        }
+        when(discoveryRegistrar.syncServiceConnectServices(any(), eq(List.of("admin")), eq(second),
+                eq(REGION), any(), any())).thenReturn(admin);
+        EcsService service = newService();
+        healthy = true;
+        service.createCluster("cb-connect-cluster", REGION);
+        registerTaskDef(service, "cb-connect-fam", "app:1");
+        CreateServiceRequest request = new CreateServiceRequest();
+        request.setCluster("cb-connect-cluster");
+        request.setServiceName("cb-connect");
+        request.setTaskDefinition("cb-connect-fam");
+        request.setDesiredCount(1);
+        request.setLaunchType(LaunchType.FARGATE);
+        request.setDeploymentConfiguration(Map.of("deploymentCircuitBreaker", breaker(true, true)));
+        request.setServiceConnectConfiguration(Map.of("enabled", true, "namespace", "first",
+                "services", List.of(Map.of("portName", "web"))));
+        String serviceArn = service.createService(request, REGION).getServiceArn();
+        service.reconcileServices();
+        service.reconcileServices();
+
+        healthy = false;
+        TaskDefinition broken = registerTaskDef(service, "cb-connect-fam", "app:broken");
+        String failedId = service.updateService("cb-connect-cluster", "cb-connect",
+                "cb-connect-fam:" + broken.getRevision(), null, null, null, false,
+                Map.of("enabled", true, "namespace", "second", "services", List.of(Map.of("portName", "admin"))),
+                REGION).getDeploymentId();
+        assertEquals(List.of(serviceArn), service.listServicesByNamespace("second", null, null, REGION).arns());
+        assertEquals(List.of(), service.listServicesByNamespace("first", null, null, REGION).arns());
+        assertEquals(admin, liveDeployment(service, "cb-connect").getServiceConnectResources());
+        for (int i = 0; i < 3; i++) {
+            service.reconcileServices();
+        }
+
+        assertEquals("ROLLBACK_IN_PROGRESS", deploymentOf(service, "cb-connect", failedId).getStatus());
+        assertEquals(List.of(serviceArn), service.listServicesByNamespace("first", null, null, REGION).arns());
+        assertEquals(List.of(), service.listServicesByNamespace("second", null, null, REGION).arns());
+        if (namesStillFree) {
+            assertEquals(web, liveDeployment(service, "cb-connect").getServiceConnectResources());
+        } else {
+            assertEquals(List.of(), liveDeployment(service, "cb-connect").getServiceConnectResources());
+            verify(discoveryRegistrar).syncServiceConnectServices(admin, List.of(), null, REGION, serviceArn,
+                    "InvalidParameterException");
+        }
+    }
+
+    private static String cloudMapNamespaceArn(String name) {
+        return "arn:aws:servicediscovery:" + REGION + ":" + EcsServiceFixtures.ACCOUNT + ":namespace/ns-" + name;
     }
 
     @Test
@@ -661,7 +737,7 @@ class EcsServiceDeploymentCircuitBreakerTest {
     @ParameterizedTest
     @CsvSource({"LATEST,false,LATEST", "1.3.0,false,1.3.0", "LATEST,true,1.4.0", "1.3.0,true,1.3.0"})
     void aRollbackAfterRestartUsesThePersistedSuccessfulRevision(String requestedVersion, boolean legacy,
-                                                                String expectedVersion) throws JsonProcessingException {
+                                                                String expectedVersion) {
         InMemoryStorageFactory storage = new InMemoryStorageFactory(EcsServiceFixtures.ACCOUNT);
         CloudWatchMetricsService metricsService = mock(CloudWatchMetricsService.class);
         MetricAlarm alarm = new MetricAlarm();
@@ -676,7 +752,7 @@ class EcsServiceDeploymentCircuitBreakerTest {
                         "alarmNames", List.of("restart-rollback-alarm"))), requestedVersion);
         before.reconcileServices();
         String successfulTaskDefinition = model.getTaskDefinition();
-        ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         ObjectNode snapshot = mapper.valueToTree(model.getLastSuccessfulServiceRevision());
         if (legacy) {
             snapshot.remove("requestedPlatformVersion");
@@ -817,6 +893,7 @@ class EcsServiceDeploymentCircuitBreakerTest {
                 .storageFactory(storage)
                 .cloudWatchMetricsService(metricsService)
                 .eventPublisher(eventPublisher)
+                .discoveryRegistrar(discoveryRegistrar)
                 .dockerMode()
                 .build();
         return service;

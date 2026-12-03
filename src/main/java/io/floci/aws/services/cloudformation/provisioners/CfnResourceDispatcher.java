@@ -1,7 +1,5 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
@@ -10,6 +8,8 @@ import io.floci.aws.services.cloudformation.model.StackResource;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -111,19 +111,21 @@ public class CfnResourceDispatcher {
                                    Map<String, String> existingAttributes, Consumer<StackEvent> progress,
                                    JsonNode priorProperties, PropertyChanges changes) {
         return provision(logicalId, resourceType, properties, engine, region, accountId, stackName,
-                existingPhysicalId, existingAttributes, progress, priorProperties, changes, null);
+                existingPhysicalId, existingAttributes, progress, priorProperties, changes, null, null);
     }
 
     /**
      * The same with the permissions boundary a delegation registered for whoever created the stack,
-     * which the role provisioner applies to a role it creates.
+     * which the role provisioner applies to a role it creates, and {@code priorEngine}, which
+     * resolves {@code priorProperties} with the previous deployment's parameters; see
+     * {@link ProvisionContext}.
      */
     public StackResource provision(String logicalId, String resourceType, JsonNode properties,
                                    CloudFormationTemplateEngine engine, String region, String accountId,
                                    String stackName, String existingPhysicalId,
                                    Map<String, String> existingAttributes, Consumer<StackEvent> progress,
                                    JsonNode priorProperties, PropertyChanges changes,
-                                   String delegatedRoleBoundaryArn) {
+                                   String delegatedRoleBoundaryArn, CloudFormationTemplateEngine priorEngine) {
         StackResource resource = new StackResource();
         resource.setLogicalId(logicalId);
         resource.setResourceType(resourceType);
@@ -135,7 +137,7 @@ public class CfnResourceDispatcher {
             if (owner != null) {
                 owner.provision(resource, properties,
                         new ProvisionContext(engine, region, accountId, stackName, existingPhysicalId, progress,
-                                priorProperties, changes, delegatedRoleBoundaryArn));
+                                priorProperties, changes, delegatedRoleBoundaryArn, priorEngine));
                 // A provisioner that migrated a stub without writing its own Arn would leave the
                 // stub's, and the real resource would read as a stub on its next update.
                 String arn = resource.getAttributes().get("Arn");

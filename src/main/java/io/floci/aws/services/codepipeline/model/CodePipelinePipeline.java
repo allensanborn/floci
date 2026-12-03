@@ -1,8 +1,8 @@
 package io.floci.aws.services.codepipeline.model;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -21,7 +21,7 @@ public class CodePipelinePipeline {
     private Double created;
     private Double updated;
     private JsonNode declaration;
-    private Map<String, String> tags = new LinkedHashMap<>();
+    private volatile Map<String, String> tags = new LinkedHashMap<>();
     private Map<String, TransitionState> transitions = new LinkedHashMap<>();
 
     public String getAccountId() {

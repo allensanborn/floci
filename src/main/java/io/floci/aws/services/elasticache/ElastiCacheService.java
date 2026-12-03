@@ -1,6 +1,5 @@
 package io.floci.aws.services.elasticache;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -17,6 +16,7 @@ import io.floci.aws.core.storage.AccountAwareStorageBackend.AccountEntry;
 import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.core.storage.StorageJson;
+import io.floci.aws.services.cloudwatch.logs.CloudWatchLogsService;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import io.floci.aws.services.ec2.model.Subnet;
@@ -34,6 +34,7 @@ import io.floci.aws.services.elasticache.model.ElastiCacheSnapshot;
 import io.floci.aws.services.elasticache.model.ElastiCacheUser;
 import io.floci.aws.services.elasticache.model.ElastiCacheUserGroup;
 import io.floci.aws.services.elasticache.model.Endpoint;
+import io.floci.aws.services.elasticache.model.LogDeliveryConfiguration;
 import io.floci.aws.services.elasticache.model.ReplicationGroup;
 import io.floci.aws.services.elasticache.model.ReplicationGroupSettings;
 import io.floci.aws.services.elasticache.model.ReplicationGroupStatus;
@@ -48,6 +49,7 @@ import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -67,9 +69,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
+
+import static io.floci.aws.core.storage.AccountAwareStorageBackend.readInAccount;
 
 /**
  * Core ElastiCache business logic — replication groups and users.
@@ -105,6 +110,7 @@ public class ElastiCacheService implements ResourceProvider {
     private final EmulatorConfig config;
     private final KmsService kmsService;
     private final Ec2Service ec2Service;
+    private final CloudWatchLogsService logsService;
     private final RegionResolver regionResolver;
     private final Set<Integer> usedPorts = ConcurrentHashMap.newKeySet();
     /**
@@ -170,8 +176,10 @@ public class ElastiCacheService implements ResourceProvider {
                               Ec2Service ec2Service,
                               RegionResolver regionResolver,
                               KmsService kmsService,
+                              CloudWatchLogsService logsService,
                               ElastiCacheProvisioningIds provisioningIds) {
         this.kmsService = kmsService;
+        this.logsService = logsService;
         this.provisioningIds = provisioningIds;
         this.containerManager = containerManager;
         this.proxyManager = proxyManager;
@@ -224,7 +232,22 @@ public class ElastiCacheService implements ResourceProvider {
             ReplicationGroupSettings settings,
             Map<String, String> tags,
             List<String> userGroupIds,
-            List<String> securityGroupIds) {
+            List<String> securityGroupIds,
+            List<LogDeliveryConfiguration> logDeliveryConfigurations) {
+
+        public CreateReplicationGroupRequest(String replicationGroupId, String description, AuthMode authMode,
+                                             String authToken, String region, String engine, String engineVersion,
+                                             String cacheNodeType, String cacheParameterGroupName,
+                                             String cacheSubnetGroupName, String clusterMode, Integer numNodeGroups,
+                                             Integer replicasPerNodeGroup, Integer numCacheClusters,
+                                             Boolean automaticFailoverEnabled, Boolean multiAzEnabled, Integer port,
+                                             ReplicationGroupSettings settings, Map<String, String> tags,
+                                             List<String> userGroupIds, List<String> securityGroupIds) {
+            this(replicationGroupId, description, authMode, authToken, region, engine, engineVersion, cacheNodeType,
+                    cacheParameterGroupName, cacheSubnetGroupName, clusterMode, numNodeGroups, replicasPerNodeGroup,
+                    numCacheClusters, automaticFailoverEnabled, multiAzEnabled, port, settings, tags, userGroupIds,
+                    securityGroupIds, List.of());
+        }
     }
 
     public ReplicationGroup createReplicationGroup(String groupId, String description,
@@ -432,21 +455,21 @@ public class ElastiCacheService implements ResourceProvider {
             // derived from configuration and need no Docker, so the group is created and reaches
             // 'available' even when no daemon is reachable. Only connecting to the cache needs
             // the container.
-            // With the shell-less backend the snapshot is placed in the data directory before the
-            // server starts; otherwise it is loaded into the running server below.
-            String startupSeed = seed != null && containerManager.isShellLessBackend() ? seed.rdbBase64() : null;
+            // A snapshot is placed in the data directory before the server starts, so the server
+            // loads it itself and no server version needs DEBUG.
             try {
-                handle = startupSeed == null
+                handle = seed == null
                         ? containerManager.tryStart(groupId, image, request.region())
-                        : containerManager.tryStart(groupId, image, request.region(), startupSeed);
+                        : containerManager.tryStart(groupId, image, request.region(), seed.rdbBase64());
             } catch (ElastiCacheContainerManager.SnapshotRestoreException e) {
                 LOG.warnv(e, "Failed to restore snapshot {0} into replication group {1}",
                         seed.snapshotName(), groupId);
                 throw new AwsException("InvalidSnapshotState", "Failed to restore snapshot " + seed.snapshotName()
                         + " into replication group " + groupId + ": " + e.getMessage(), 400);
             }
-            if (seed != null && (startupSeed == null || handle == null)) {
-                loadSnapshot(groupId, handle, seed);
+            if (seed != null && handle == null) {
+                throw new AwsException("InvalidReplicationGroupState", "Replication group " + groupId
+                        + " has no running backend to restore snapshot " + seed.snapshotName() + " into.", 400);
             }
 
             String endpointHost = resolveEndpointHost();
@@ -602,6 +625,15 @@ public class ElastiCacheService implements ResourceProvider {
         }
     }
 
+    /** AWS settles a configuration naming a CloudWatch Logs group that does not exist to an error. */
+    private LogDeliveryConfiguration settleLogDelivery(LogDeliveryConfiguration configuration, String region) {
+        if ("cloudwatch-logs".equals(configuration.destinationType())
+                && !logsService.logGroupExists(configuration.logGroup(), region)) {
+            return configuration.failed("Destination log group " + configuration.logGroup() + " does not exist.");
+        }
+        return configuration;
+    }
+
     private void applyCommonAttributes(ReplicationGroup group, CreateReplicationGroupRequest request,
                                        ReplicationGroupSettings resolvedSettings) {
         group.setEngine(engineFor(request));
@@ -617,6 +649,8 @@ public class ElastiCacheService implements ResourceProvider {
         group.setCacheParameterGroupName(request.cacheParameterGroupName());
         group.setCacheSubnetGroupName(request.cacheSubnetGroupName());
         group.setSecurityGroupIds(request.securityGroupIds());
+        group.setLogDeliveryConfigurations(request.logDeliveryConfigurations().stream()
+                .map(c -> settleLogDelivery(c, request.region())).toList());
         group.setAutomaticFailoverEnabled(Boolean.TRUE.equals(request.automaticFailoverEnabled()));
         group.setMultiAzEnabled(Boolean.TRUE.equals(request.multiAzEnabled()));
         group.setSnapshotWindow(ReplicationGroupSettings.DEFAULT_SNAPSHOT_WINDOW);
@@ -919,21 +953,6 @@ public class ElastiCacheService implements ResourceProvider {
         }
     }
 
-    /** The region in a restored resource's ARN; one recorded without an ARN counts as the default region's. */
-    private String regionOf(String arn) {
-        return AwsArnUtils.regionOrDefault(arn, regionResolver.getDefaultRegion());
-    }
-
-    /**
-     * Whether a resource belongs to the request's Region. Replication groups, cache clusters (including
-     * Memcached ones, which DescribeCacheClusters lists too), users and user groups are stored per account;
-     * like AWS, the Describe* listings only show the requesting Region's.
-     * The getters stay unscoped: credential lookups, restore and validation run outside a request.
-     */
-    boolean inRequestRegion(String arn) {
-        return regionResolver.getRegion().equals(regionOf(arn));
-    }
-
     /**
      * Restarts the container and auth proxy behind a standalone Redis or Valkey cache cluster,
      * the same pair {@link #provisionCacheCluster} creates. The cache comes back empty, as it
@@ -954,7 +973,8 @@ public class ElastiCacheService implements ResourceProvider {
         String clusterId = cluster.getCacheClusterId();
         String image = config.services().elasticache().defaultImage();
         try {
-            ElastiCacheContainerHandle handle = containerManager.tryStart(clusterId, image, regionOf(cluster.getArn()));
+            ElastiCacheContainerHandle handle = containerManager.tryStart(clusterId, image,
+                    regionResolver.regionOf(cluster.getArn()));
             synchronized (lockFor("cc:" + clusterId)) {
                 if (cacheClusterRestoreTargetLost(accountId, clusterId)) {
                     abandonRestoredCacheClusterContainer(clusterId, handle);
@@ -1083,7 +1103,8 @@ public class ElastiCacheService implements ResourceProvider {
         String groupId = group.getReplicationGroupId();
         String image = config.services().elasticache().defaultImage();
         try {
-            ElastiCacheContainerHandle handle = containerManager.tryStart(groupId, image, regionOf(group.getArn()));
+            ElastiCacheContainerHandle handle = containerManager.tryStart(groupId, image,
+                    regionResolver.regionOf(group.getArn()));
             synchronized (lockFor("rg:" + groupId)) {
                 if (restoreTargetLost(accountId, groupId)) {
                     abandonRestoredContainer(groupId, handle);
@@ -1221,7 +1242,8 @@ public class ElastiCacheService implements ResourceProvider {
                 inFlightMemberId = node.getMemberClusterId();
                 ElastiCacheContainerHandle handle = containerManager.start(
                         node.getMemberClusterId(), image,
-                        clusterNodeFlags(endpointHost, announceIp, node.getProxyPort()), regionOf(group.getArn()));
+                        clusterNodeFlags(endpointHost, announceIp, node.getProxyPort()),
+                        regionResolver.regionOf(group.getArn()));
                 inFlightMemberId = null;
                 handles.add(handle);
                 node.setContainerId(handle.getContainerId());
@@ -1333,12 +1355,12 @@ public class ElastiCacheService implements ResourceProvider {
 
     public Collection<ReplicationGroup> listReplicationGroups(String filterGroupId) {
         if (filterGroupId != null && !filterGroupId.isBlank()) {
-            return groups.get(filterGroupId).filter(g -> inRequestRegion(g.getArn()))
+            return groups.get(filterGroupId).filter(g -> regionResolver.inRequestRegion(g.getArn()))
                     .map(List::of)
                     .orElseThrow(() -> new AwsException("ReplicationGroupNotFoundFault",
                             "Replication group " + filterGroupId + " not found.", 404));
         }
-        return groups.scan(k -> true).stream().filter(g -> inRequestRegion(g.getArn())).toList();
+        return groups.scan(k -> true).stream().filter(g -> regionResolver.inRequestRegion(g.getArn())).toList();
     }
 
     public void deleteReplicationGroup(String groupId) {
@@ -1454,7 +1476,7 @@ public class ElastiCacheService implements ResourceProvider {
         snapshot.setEngineVersion(group.getEngineVersion());
         snapshot.setCacheNodeType(group.getCacheNodeType());
         snapshot.setNumCacheClusters(group.getNumCacheClusters());
-        snapshot.setArn(regionResolver.buildArn("elasticache", regionOf(group.getArn()),
+        snapshot.setArn(regionResolver.buildArn("elasticache", regionResolver.regionOf(group.getArn()),
                 "snapshot:" + snapshotName));
         snapshot.setCreatedAt(Instant.now());
         snapshot.setSizeBytes(archive.length() * 3L / 4L);
@@ -1570,20 +1592,6 @@ public class ElastiCacheService implements ResourceProvider {
                     + " group " + request.replicationGroupId() + ".", 400);
         }
         return createReplicationGroup(request, new SnapshotSeed(snapshotName, archive));
-    }
-
-    private void loadSnapshot(String groupId, ElastiCacheContainerHandle handle, SnapshotSeed seed) {
-        if (handle == null) {
-            throw new AwsException("InvalidReplicationGroupState", "Replication group " + groupId
-                    + " has no running backend to restore snapshot " + seed.snapshotName() + " into.", 400);
-        }
-        try {
-            containerManager.restore(handle.getContainerId(), seed.rdbBase64());
-        } catch (RuntimeException e) {
-            LOG.warnv(e, "Failed to restore snapshot {0} into replication group {1}", seed.snapshotName(), groupId);
-            throw new AwsException("InvalidSnapshotState", "Failed to restore snapshot " + seed.snapshotName()
-                    + " into replication group " + groupId + ": " + e.getMessage(), 400);
-        }
     }
 
     // ── Cache Clusters (single-node Redis/Valkey) ─────────────────────────────
@@ -2129,7 +2137,7 @@ public class ElastiCacheService implements ResourceProvider {
     public List<MemberCacheCluster> listMemberCacheClusters(String filterClusterId) {
         List<MemberCacheCluster> members = new ArrayList<>();
         for (ReplicationGroup group : groups.scan(k -> true)) {
-            if (!inRequestRegion(group.getArn())) {
+            if (!regionResolver.inRequestRegion(group.getArn())) {
                 continue;
             }
             for (MemberCacheCluster member : memberCacheClusters(group)) {
@@ -2475,6 +2483,97 @@ public class ElastiCacheService implements ResourceProvider {
         return user;
     }
 
+    /**
+     * The tags of the user, user group, replication group, cache cluster, snapshot, subnet group or parameter group the
+     * ARN names, in the caller's account, the ones {@code ListTagsForResource} reads, copied under the lock their tag
+     * changes hold; empty for an ARN of another account, of another kind (a serverless cache is {@link
+     * ElastiCacheServerlessService#storedTags}), or naming no resource this service holds. A resource stored with its
+     * ARN is matched on its kind and id ({@link #sameResource}), as the handlers find it; a subnet group, stored by
+     * name alone, only in the request's Region, where {@code ListTagsForResource} reads it; a parameter group in the
+     * ARN's Region. Read in place: the lookups the handlers make move a pre-multi-account entry into the caller's
+     * account, which a read made before the request is allowed must not do. The resource is found before its lock is
+     * taken, so an ARN naming nothing leaves no lock behind, and found again under it, so a delete in between is seen.
+     */
+    public Map<String, String> storedTags(String arn) {
+        AwsArnUtils.Arn parsed;
+        try {
+            parsed = AwsArnUtils.parse(arn);
+        } catch (IllegalArgumentException expected) {
+            // Not an ARN: it names no resource.
+            return Map.of();
+        }
+        String[] resource = parsed.resource().split(":", 2);
+        if (!"elasticache".equals(parsed.service()) || resource.length != 2
+                || !regionResolver.getAccountId().equals(parsed.accountId())) {
+            return Map.of();
+        }
+        String account = parsed.accountId();
+        String region = parsed.region();
+        String id = resource[1];
+        return switch (resource[0]) {
+            case "user" -> heldTags(arn, () -> readInAccount(users, account, id), ElastiCacheUser::getArn,
+                    ElastiCacheUser::getTags, () -> userGroupLock);
+            case "usergroup" -> heldTags(arn, () -> readInAccount(userGroups, account, id.toLowerCase(Locale.ROOT)),
+                    ElastiCacheUserGroup::getArn, ElastiCacheUserGroup::getTags, () -> userGroupLock);
+            case "replicationgroup" -> heldTags(arn, () -> readInAccount(groups, account, id), ReplicationGroup::getArn,
+                    ReplicationGroup::getTags, () -> lockFor("rg:" + id));
+            case "cluster" -> heldTags(arn, () -> readInAccount(cacheClusters, account, id)
+                            .or(() -> readInAccount(memcachedClusters, account, id))
+                            .filter(cluster -> cluster.getServerlessCacheName() == null),
+                    CacheCluster::getArn, CacheCluster::getTags, () -> lockFor("cc:" + id));
+            case "snapshot" -> heldTags(arn, () -> readInAccount(snapshots, account, id), ElastiCacheSnapshot::getArn,
+                    ElastiCacheSnapshot::getTags, () -> lockFor("snapshot:" + id));
+            case "subnetgroup" -> region.equals(regionResolver.getRegion())
+                    ? heldTags(arn, () -> readInAccount(subnetGroups, account, id), group -> arn,
+                            CacheSubnetGroup::getTags, () -> lockFor("sng:" + id))
+                    : Map.of();
+            case "parametergroup" -> heldTags(arn,
+                    () -> readInAccount(parameterGroups, account, parameterGroupKey(region, id)), group -> arn,
+                    CacheParameterGroup::getTags, () -> lockFor(parameterGroupKey(region, id)));
+            default -> Map.of();
+        };
+    }
+
+    /**
+     * Whether {@code stored}, the ARN a resource is stored with, names the resource {@code arn} does as the handlers
+     * find it: by its kind and id, in any case, whatever Region either names. The handlers that change or delete a
+     * user, a user group, a replication group, a cluster or a snapshot find it by its id alone, whatever Region a
+     * request is signed for, so IAM checks the one they act on with its tags.
+     */
+    private static boolean sameResource(String arn, String stored) {
+        if (stored == null) {
+            return false;
+        }
+        try {
+            return AwsArnUtils.parse(arn).resource().equalsIgnoreCase(AwsArnUtils.parse(stored).resource());
+        } catch (IllegalArgumentException expected) {
+            // A stored ARN that is not one names no resource a request can.
+            return false;
+        }
+    }
+
+    /** The locks this service keeps; tests read this to see that a read of a resource it does not hold leaves none. */
+    int heldLocks() {
+        return parameterGroupLocks.size();
+    }
+
+    /**
+     * A copy of the tags of the resource {@code find} gives when its ARN ({@code arnOf}) names the resource {@code arn}
+     * does ({@link #sameResource}), taken under {@code lock}, which is asked for only once the resource is found.
+     */
+    private static <T> Map<String, String> heldTags(String arn, Supplier<Optional<T>> find, Function<T, String> arnOf,
+                                                    Function<T, Map<String, String>> tagsOf, Supplier<Object> lock) {
+        if (find.get().filter(resource -> sameResource(arn, arnOf.apply(resource))).isEmpty()) {
+            return Map.of();
+        }
+        synchronized (lock.get()) {
+            return find.get().filter(resource -> sameResource(arn, arnOf.apply(resource)))
+                    .map(tagsOf)
+                    .<Map<String, String>>map(LinkedHashMap::new)
+                    .orElse(Map.of());
+        }
+    }
+
     public Map<String, String> addTagsToResource(String resourceArn, Map<String, String> tags,
                                                   String region) {
         TagResourceRef ref = ElastiCacheTagResourceArn.parse(resourceArn, region, regionResolver);
@@ -2731,13 +2830,18 @@ public class ElastiCacheService implements ResourceProvider {
     }
 
     /**
-     * {@code user} as the request's Region lists it, or empty when it is another Region's. AWS has the built-in
+     * Replication groups, cache clusters (including Memcached ones, which DescribeCacheClusters lists too), users and
+     * user groups are stored per account; like AWS, the Describe* listings only show the requesting Region's
+     * ({@link RegionResolver#inRequestRegion}). The getters stay unscoped: credential lookups, restore and validation
+     * run outside a request.
+     *
+     * <p>{@code user} as the request's Region lists it, or empty when it is another Region's. AWS has the built-in
      * default user in every Region; Floci seeds one per account, so it is listed in every Region, with that
      * Region's ARN.
      */
     private Optional<ElastiCacheUser> inRequestRegion(ElastiCacheUser user) {
         if (!DEFAULT_USER_ID.equals(user.getUserId())) {
-            return inRequestRegion(user.getArn()) ? Optional.of(user) : Optional.empty();
+            return regionResolver.inRequestRegion(user.getArn()) ? Optional.of(user) : Optional.empty();
         }
         String arn = regionResolver.buildArn("elasticache", regionResolver.getRegion(), "user:" + DEFAULT_USER_ID);
         if (arn.equals(user.getArn())) {
@@ -2911,12 +3015,12 @@ public class ElastiCacheService implements ResourceProvider {
     public Collection<ElastiCacheUserGroup> listUserGroups(String filterUserGroupId) {
         if (filterUserGroupId != null && !filterUserGroupId.isBlank()) {
             ElastiCacheUserGroup userGroup = getUserGroup(filterUserGroupId);
-            if (!inRequestRegion(userGroup.getArn())) {
+            if (!regionResolver.inRequestRegion(userGroup.getArn())) {
                 throw userGroupNotFound(filterUserGroupId);
             }
             return List.of(userGroup);
         }
-        return userGroups.scan(k -> true).stream().filter(g -> inRequestRegion(g.getArn())).toList();
+        return userGroups.scan(k -> true).stream().filter(g -> regionResolver.inRequestRegion(g.getArn())).toList();
     }
 
     public ElastiCacheUserGroup modifyUserGroup(String userGroupId, List<String> userIdsToAdd,
@@ -3026,7 +3130,7 @@ public class ElastiCacheService implements ResourceProvider {
     /** The request Region's user groups the user is a member of, as DescribeUserGroups lists them there. */
     public List<String> userGroupIdsContaining(String userId) {
         return userGroups.scan(k -> true).stream()
-                .filter(g -> inRequestRegion(g.getArn()))
+                .filter(g -> regionResolver.inRequestRegion(g.getArn()))
                 .filter(g -> g.getUserIds().contains(userId))
                 .map(ElastiCacheUserGroup::getUserGroupId)
                 .toList();
@@ -3712,7 +3816,8 @@ public class ElastiCacheService implements ResourceProvider {
     private void recordParameterGroupUse(Map<String, Set<String>> regionsUsing, String accountId, String name,
                                          String arn) {
         if (name != null) {
-            regionsUsing.computeIfAbsent(accountId + "/" + name, ignored -> new LinkedHashSet<>()).add(regionOf(arn));
+            regionsUsing.computeIfAbsent(accountId + "/" + name, ignored -> new LinkedHashSet<>())
+                    .add(regionResolver.regionOf(arn));
         }
     }
 
@@ -3834,10 +3939,10 @@ public class ElastiCacheService implements ResourceProvider {
         return reservedParameterGroups.containsKey(parameterGroupReservationKey(name))
                 || groups.scan(key -> true).stream()
                         .anyMatch(group -> name.equals(group.getCacheParameterGroupName())
-                                && inRequestRegion(group.getArn()))
+                                && regionResolver.inRequestRegion(group.getArn()))
                 || cacheClusters.scan(key -> true).stream()
                         .anyMatch(cluster -> name.equals(cluster.getCacheParameterGroupName())
-                                && inRequestRegion(cluster.getArn()));
+                                && regionResolver.inRequestRegion(cluster.getArn()));
     }
 
     @Override

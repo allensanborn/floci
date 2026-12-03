@@ -1,12 +1,12 @@
 package io.floci.aws.services.emr;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.services.emr.model.EmrCluster;
 import io.floci.aws.services.emr.model.EmrInstanceFleet;
 import io.floci.aws.services.emr.model.EmrInstanceGroup;
 import io.floci.aws.services.emr.model.EmrSession;
 import io.floci.aws.services.emrserverless.EmrServerlessJobRunService;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -273,6 +273,8 @@ final class EmrSessions {
         session.setEndedAt(at);
         session.setUpdatedAt(at);
         session.setIdleSince(null);
+        // Its server has gone, and with it the URL to reach it at.
+        session.setServerUrl(null);
     }
 
     /** Whether the session has ended, TERMINATED or FAILED. */

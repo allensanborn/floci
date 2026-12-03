@@ -1,8 +1,8 @@
 package io.floci.aws.services.emrserverless;
 
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
-import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.SparkConnectEndpoint;
 import io.floci.aws.services.emrserverless.model.Application;
 import io.floci.aws.services.emrserverless.model.ApplicationSummary;
@@ -52,25 +52,22 @@ import java.util.List;
 
 @Path("/_emrserverless/applications")
 @ApplicationScoped
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 @Consumes(MediaType.APPLICATION_JSON)
 public class EmrServerlessController {
 
     private final EmrServerlessService service;
     private final EmrServerlessJobRunService jobRuns;
     private final EmrServerlessSessionService sessions;
-    private final EmrServerlessDashboards dashboards;
-    private final RegionResolver regionResolver;
+    private final EmrServerlessAppUis appUis;
 
     @Inject
     public EmrServerlessController(EmrServerlessService service, EmrServerlessJobRunService jobRuns,
-                                   EmrServerlessSessionService sessions, EmrServerlessDashboards dashboards,
-                                   RegionResolver regionResolver) {
+                                   EmrServerlessSessionService sessions, EmrServerlessAppUis appUis) {
         this.service = service;
         this.jobRuns = jobRuns;
         this.sessions = sessions;
-        this.dashboards = dashboards;
-        this.regionResolver = regionResolver;
+        this.appUis = appUis;
     }
 
     @POST
@@ -116,7 +113,7 @@ public class EmrServerlessController {
     public UpdateApplicationResponse updateApplication(@PathParam("applicationId") String applicationId,
                                                      UpdateApplicationRequest request) {
         UpdateApplicationResponse response = new UpdateApplicationResponse();
-        response.setApplication(service.updateApplication(applicationId, request));
+        response.setApplication(jobRuns.updateApplication(applicationId, request));
         return response;
     }
 
@@ -189,7 +186,7 @@ public class EmrServerlessController {
 
     /**
      * The link to a run's application UI, for the attempt asked for or else the latest, the run and attempt checked as
-     * GetJobRun checks them ({@link EmrServerlessDashboards}). {@code accessSystemProfileLogs} is for jobs on Lake
+     * GetJobRun checks them ({@link EmrServerlessAppUis}). {@code accessSystemProfileLogs} is for jobs on Lake
      * Formation, which Floci runs none of, so it changes nothing.
      */
     @GET
@@ -199,8 +196,7 @@ public class EmrServerlessController {
                                                                @QueryParam("attempt") String attempt) {
         JobRun run = jobRuns.getJobRun(applicationId, jobRunId, EmrServerlessJobRunService.parseAttempt(attempt));
         GetDashboardForJobRunResponse response = new GetDashboardForJobRunResponse();
-        response.setUrl(dashboards.url(regionResolver.getAccountId(), regionResolver.getRegion(), applicationId,
-                jobRunId, run.getAttempt() != null ? run.getAttempt() : 1));
+        response.setUrl(appUis.jobRunUrl(applicationId, jobRunId, run.getAttempt() != null ? run.getAttempt() : 1));
         return response;
     }
 
@@ -221,8 +217,10 @@ public class EmrServerlessController {
     @DELETE
     @Path("/{applicationId}/jobruns/{jobRunId}")
     public CancelJobRunResponse cancelJobRun(@PathParam("applicationId") String applicationId,
-                                             @PathParam("jobRunId") String jobRunId) {
-        JobRun run = jobRuns.cancelJobRun(applicationId, jobRunId);
+                                             @PathParam("jobRunId") String jobRunId,
+                                             @QueryParam("shutdownGracePeriodInSeconds") String gracePeriod) {
+        JobRun run = jobRuns.cancelJobRun(applicationId, jobRunId,
+                EmrServerlessJobRunService.queryInteger(gracePeriod, "shutdownGracePeriodInSeconds"));
         CancelJobRunResponse response = new CancelJobRunResponse();
         response.setApplicationId(run.getApplicationId());
         response.setJobRunId(run.getJobRunId());
@@ -294,7 +292,7 @@ public class EmrServerlessController {
     }
 
     /**
-     * The link to a session's application UI ({@link EmrServerlessDashboards}). {@code accessSystemProfileLogs} is for
+     * The link to a session's application UI ({@link EmrServerlessAppUis}). {@code accessSystemProfileLogs} is for
      * sessions on Lake Formation, which Floci runs none of, so it changes nothing.
      */
     @GET
@@ -304,8 +302,7 @@ public class EmrServerlessController {
                                                              @QueryParam("resourceType") String resourceType) {
         Session session = sessions.dashboardResource(applicationId, resourceId, resourceType);
         GetResourceDashboardResponse response = new GetResourceDashboardResponse();
-        response.setUrl(dashboards.sessionUrl(regionResolver.getAccountId(), regionResolver.getRegion(),
-                applicationId, session.getSessionId()));
+        response.setUrl(appUis.sessionUrl(applicationId, session));
         return response;
     }
 }

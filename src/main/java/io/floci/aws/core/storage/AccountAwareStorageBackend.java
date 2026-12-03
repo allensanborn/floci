@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
@@ -97,12 +98,48 @@ public class AccountAwareStorageBackend<V> implements StorageBackend<String, V> 
         return store.get(key);
     }
 
+    /**
+     * Every account's entries whose key {@code keyFilter} accepts, for a caller outside any request (a background
+     * worker, a cross-account index). A store that is not account-aware holds a single account's entries, which are
+     * reported as {@code defaultAccountId}'s.
+     */
+    public static <V> List<AccountEntry<V>> entriesInEveryAccount(StorageBackend<String, V> store,
+                                                                 String defaultAccountId, Predicate<String> keyFilter) {
+        if (store instanceof AccountAwareStorageBackend<V> aware) {
+            return aware.scanAllAccountEntries(keyFilter);
+        }
+        List<AccountEntry<V>> entries = new ArrayList<>();
+        for (String key : store.keys()) {
+            if (keyFilter.test(key)) {
+                store.get(key).ifPresent(value -> entries.add(new AccountEntry<>(defaultAccountId, key, value)));
+            }
+        }
+        return entries;
+    }
+
+    /** As {@link #entriesInEveryAccount}, the values only, for a caller that does not need their accounts. */
+    public static <V> List<V> valuesInEveryAccount(StorageBackend<String, V> store, Predicate<String> keyFilter) {
+        if (store instanceof AccountAwareStorageBackend<V> aware) {
+            return aware.scanAllAccountEntries(keyFilter).stream().map(AccountEntry::value).toList();
+        }
+        return store.scan(keyFilter);
+    }
+
     /** Writes {@code value} in {@code accountId}; the counterpart of {@link #getInAccount}. */
     public static <V> void putInAccount(StorageBackend<String, V> store, String accountId, String key, V value) {
         if (accountId != null && store instanceof AccountAwareStorageBackend<V> aware) {
             aware.putForAccount(accountId, key, value);
         } else {
             store.put(key, value);
+        }
+    }
+
+    /** Deletes {@code key} in {@code accountId}; the counterpart of {@link #getInAccount}. */
+    public static <V> void deleteInAccount(StorageBackend<String, V> store, String accountId, String key) {
+        if (accountId != null && store instanceof AccountAwareStorageBackend<V> aware) {
+            aware.deleteForAccount(accountId, key);
+        } else {
+            store.delete(key);
         }
     }
 
@@ -246,6 +283,16 @@ public class AccountAwareStorageBackend<V> implements StorageBackend<String, V> 
     }
 
     /**
+     * Passes every account-relative key with the account that owns it, as {@link #scanAllAccountEntries}
+     * resolves them, without reading any value.
+     */
+    public void forEachKeyInAllAccounts(BiConsumer<String, String> accountAndKey) {
+        for (String rawKey : delegate.keys()) {
+            accountAndKey.accept(ownerOf(rawKey), hasAccountPrefix(rawKey) ? rawKey.substring(13) : rawKey);
+        }
+    }
+
+    /**
      * Returns entries across every account while preserving the account that owns each logical key.
      * The filter receives the account-relative key. Keys without a 12-digit ASCII account prefix,
      * including legacy keys that contain slashes, are returned unchanged under the configured
@@ -276,6 +323,15 @@ public class AccountAwareStorageBackend<V> implements StorageBackend<String, V> 
             Predicate<V> legacyOwner) {
         migrateLegacyEntries(accountId, legacyKeyFilter,
                 (ignored, value) -> destinationKey.apply(value), legacyOwner);
+    }
+
+    /**
+     * Moves every entry saved before stores kept accounts apart, one under a key with no account prefix, into the
+     * default account, which owns all of them, under the same key. A service whose keys kept their shape calls this
+     * at load, so no later {@link #get} can move such an entry into whichever account happens to ask.
+     */
+    public synchronized void moveLegacyEntriesToTheDefaultAccount() {
+        migrateLegacyEntries(defaultAccountId, key -> true, (key, value) -> key, value -> true);
     }
 
     /**
@@ -479,22 +535,7 @@ public class AccountAwareStorageBackend<V> implements StorageBackend<String, V> 
             String accountId, String key, List<String> legacyKeys,
             Predicate<V> legacyOwner, boolean includeUnscopedLegacyKeys) {
         String destinationKey = accountId + "/" + key;
-        Set<String> candidates = new LinkedHashSet<>();
-        if (includeUnscopedLegacyKeys) {
-            candidates.add(key);
-        }
-        if (legacyKeys != null) {
-            for (String legacyKey : legacyKeys) {
-                if (legacyKey == null || legacyKey.isBlank()) {
-                    continue;
-                }
-                candidates.add(accountId + "/" + legacyKey);
-                if (includeUnscopedLegacyKeys) {
-                    candidates.add(legacyKey);
-                }
-            }
-        }
-        candidates.remove(destinationKey);
+        Set<String> candidates = legacyCandidates(accountId, key, legacyKeys, includeUnscopedLegacyKeys);
 
         Optional<V> scoped = delegate.get(destinationKey);
         if (scoped.isPresent()) {
@@ -523,6 +564,54 @@ public class AccountAwareStorageBackend<V> implements StorageBackend<String, V> 
             return legacy;
         }
         return Optional.empty();
+    }
+
+    /**
+     * The value {@link #getForAccountMigratingLegacyKeys(String, String, List, Predicate)} returns, read in place: the
+     * same keys, unprefixed ones included, and the same {@code legacyOwner} check, with nothing moved or deleted. For a
+     * read that must leave the store as it is, such as the one IAM makes of a resource a request names before its
+     * handler runs. It holds the monitor the migrating lookups hold, so it never sees a value between its move's write
+     * and its delete.
+     */
+    public synchronized Optional<V> getForAccountWithLegacyKeys(
+            String accountId, String key, List<String> legacyKeys, Predicate<V> legacyOwner) {
+        Optional<V> scoped = delegate.get(accountId + "/" + key);
+        if (scoped.isPresent()) {
+            return scoped.filter(legacyOwner);
+        }
+        for (String candidateKey : legacyCandidates(accountId, key, legacyKeys, true)) {
+            Optional<V> legacy = delegate.get(candidateKey).filter(legacyOwner);
+            if (legacy.isPresent()) {
+                return legacy;
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * The raw keys a value of {@code key} in the account may sit under from before keys carried the account or the
+     * scope {@code key} adds: the account's {@code legacyKeys}, and, when {@code includeUnscopedLegacyKeys},
+     * {@code key} and each legacy key unprefixed. The destination key itself is never one.
+     */
+    private static Set<String> legacyCandidates(String accountId, String key, List<String> legacyKeys,
+                                                boolean includeUnscopedLegacyKeys) {
+        Set<String> candidates = new LinkedHashSet<>();
+        if (includeUnscopedLegacyKeys) {
+            candidates.add(key);
+        }
+        if (legacyKeys != null) {
+            for (String legacyKey : legacyKeys) {
+                if (legacyKey == null || legacyKey.isBlank()) {
+                    continue;
+                }
+                candidates.add(accountId + "/" + legacyKey);
+                if (includeUnscopedLegacyKeys) {
+                    candidates.add(legacyKey);
+                }
+            }
+        }
+        candidates.remove(accountId + "/" + key);
+        return candidates;
     }
 
     public void putForAccount(String accountId, String key, V value) {

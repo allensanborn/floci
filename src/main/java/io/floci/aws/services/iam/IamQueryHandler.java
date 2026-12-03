@@ -5,6 +5,7 @@ import io.floci.aws.core.common.AwsQueryLists;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.SmithyValidationErrors;
+import io.floci.aws.services.iam.IamPolicyEvaluator.SimulatedResourcePolicy;
 import io.floci.aws.services.iam.model.AccessKey;
 import io.floci.aws.services.iam.model.AccountPasswordPolicy;
 import io.floci.aws.services.iam.model.CallerContext;
@@ -37,6 +38,7 @@ import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -88,8 +90,6 @@ public class IamQueryHandler {
     private static final Set<String> SORT_KEYS = Set.of("SERVICE_NAMESPACE_ASCENDING",
             "SERVICE_NAMESPACE_DESCENDING", "LAST_AUTHENTICATED_TIME_ASCENDING",
             "LAST_AUTHENTICATED_TIME_DESCENDING");
-    /** {@code serviceNamespaceListType}: minimum 1 item, maximum 200. */
-    private static final int MAX_SERVICE_NAMESPACES = 200;
     private static final int MAX_TAG_LIST_MEMBERS = 50;
     private static final int MAX_TAG_KEY_LENGTH = 128;
     private static final int MAX_TAG_VALUE_LENGTH = 256;
@@ -108,6 +108,7 @@ public class IamQueryHandler {
     /** The caller this request signed as, which says whether a delegation bounds what it creates. */
     private final RequestContext requestContext;
     private final Instance<ServerCertificateReferenceProvider> serverCertificateReferenceProviders;
+    private final IamCloudTrailEvents cloudTrailEvents;
     /** Signs each page's Marker, so only a marker this handler issued names an item. */
     private final SignedMarkers markers = new SignedMarkers(MARKER_MAX_LENGTH);
 
@@ -120,7 +121,8 @@ public class IamQueryHandler {
                            CentralRootAccess centralRootAccess,
                            RegionResolver regionResolver,
                            RequestContext requestContext,
-                           Instance<ServerCertificateReferenceProvider> serverCertificateReferenceProviders) {
+                           Instance<ServerCertificateReferenceProvider> serverCertificateReferenceProviders,
+                           IamCloudTrailEvents cloudTrailEvents) {
         this.iamService = iamService;
         this.policyEvaluator = policyEvaluator;
         this.accountResolver = accountResolver;
@@ -132,13 +134,23 @@ public class IamQueryHandler {
         this.centralRootAccess = centralRootAccess;
         this.regionResolver = regionResolver;
         this.serverCertificateReferenceProviders = serverCertificateReferenceProviders;
+        this.cloudTrailEvents = cloudTrailEvents;
     }
 
     public Response handle(String action, MultivaluedMap<String, String> params, String authorization) {
         LOG.debugv("IAM action: {0}", action);
+        // The caller is read before the call runs, which may delete the key it was signed with.
+        ObjectNode caller = cloudTrailEvents.caller(authorization);
+        Response response = dispatch(action, params, authorization);
+        cloudTrailEvents.record(action, params, authorization, caller, response);
+        return response;
+    }
 
+    private Response dispatch(String action, MultivaluedMap<String, String> params, String authorization) {
         try {
+            IamArnShapes.checkPolicySourceArn(action, params);
             IamRequestShapes.check(action, params);
+            IamArnShapes.checkPolicyArn(action, params);
             return switch (action) {
             // Users
             case "CreateUser" -> handleCreateUser(params);
@@ -408,8 +420,7 @@ public class IamQueryHandler {
                     "No access key could be determined from the request.", 404);
         }
         return iamService.findUserNameByAccessKeyId(accessKeyId)
-                .orElseThrow(() -> new AwsException("NoSuchEntity",
-                        "The Access Key with id " + accessKeyId + " cannot be found.", 404));
+                .orElseThrow(() -> accessKeyNotFound(accessKeyId));
     }
 
     /**
@@ -640,7 +651,8 @@ public class IamQueryHandler {
      * the CLI reference adds that it "can be called by IAM users only. If this command is called
      * using AWS account (root) credentials, the command returns an InvalidUserType error". A
      * signing key that belongs to no stored user is Floci's stand-in for exactly that caller, so
-     * it answers the same way rather than reporting the key as missing.
+     * it answers the same way rather than reporting the key as missing; an assumed-role session
+     * answers {@code NoSuchEntity}, which {@link #callingIamUser} sets out.
      */
     private Response handleChangePassword(MultivaluedMap<String, String> params,
                                           String authorization) {
@@ -656,16 +668,52 @@ public class IamQueryHandler {
 
     /**
      * The IAM user whose access key signed the request, for the one operation that acts on the
-     * caller and gives no way to name anyone else. Unlike {@link #resolveUserName}, a key with no
-     * user behind it is not a missing entity here: the caller is not an IAM user, which is the
-     * case {@code InvalidUserType} is published for.
+     * caller and gives no way to name anyone else. A key with no user behind it is not one caller
+     * but several, and AWS does not answer them all the same way.
+     *
+     * <p>Credentials that belong to no stored user are Floci's stand-in for account root, and the
+     * CLI reference publishes that case: the operation "can be called by IAM users only. If this
+     * command is called using AWS account (root) credentials, the command returns an
+     * InvalidUserType error". That stays the answer for every caller but the one recorded below,
+     * a session minted for the account root included: the error is published for root, however
+     * root signs, and {@code AssumeRoot} mints a session that acts as the account root.
+     *
+     * <p>An assumed-role session is the recorded exception. Taken against a real account on
+     * 2026-10-29, {@code ChangePassword} under one answers {@code NoSuchEntity} 404, a code this
+     * operation's model declares alongside {@code InvalidUserType}, so the two are not one case
+     * and that session must not be given root's error. The recording names the code and not the
+     * sentence, so the sentence is {@link #accessKeyNotFound}'s, the one this package already
+     * answers wherever a signing key resolves to no user, which keeps one situation to one
+     * wording. What AWS answers the other session kinds is not recorded, so they keep the error
+     * they had.
      */
     private String callingIamUser(String authorization) {
         String accessKeyId = accountResolver.extractAccessKeyId(authorization);
         return iamService.findUserNameByAccessKeyId(accessKeyId)
-                .orElseThrow(() -> new AwsException("InvalidUserType",
-                        "The request was rejected because the type of user for the transaction "
-                                + "was incorrect.", 400));
+                .orElseThrow(() -> signedByAnAssumedRole(accessKeyId)
+                        ? accessKeyNotFound(accessKeyId)
+                        : new AwsException("InvalidUserType",
+                                "The request was rejected because the type of user for the "
+                                        + "transaction was incorrect.", 400));
+    }
+
+    /**
+     * Whether an assumed-role session signed the request, the one caller with no stored user
+     * behind it that is answered a missing key rather than root's error. The principal type is
+     * what separates them rather than the key's own prefix, which every session shares: a
+     * privileged session and a session the root credential minted each report the account,
+     * being the root they act as.
+     */
+    private boolean signedByAnAssumedRole(String accessKeyId) {
+        return iamService.resolveCallerArns(accessKeyId)
+                .filter(caller -> IamService.CallerArns.TYPE_ASSUMED_ROLE.equals(caller.principalType()))
+                .isPresent();
+    }
+
+    /** The error a signing key that resolves to no stored user answers, wherever one is read. */
+    private static AwsException accessKeyNotFound(String accessKeyId) {
+        return new AwsException("NoSuchEntity",
+                "The Access Key with id " + accessKeyId + " cannot be found.", 404);
     }
 
     private String loginProfileXml(LoginProfile profile) {
@@ -753,6 +801,14 @@ public class IamQueryHandler {
     }
 
     private Response handleCreateOpenIDConnectProvider(MultivaluedMap<String, String> params) {
+        // The reference gives IdentityCenterInstanceArn as "The Amazon Resource Name (ARN) of the IAM Identity Center
+        // instance to associate with the OpenID Connect (OIDC) provider": any other ARN is a value IAM does not take,
+        // so no provider is made on it, as none is under the name of a provider it might otherwise name.
+        String identityCenterInstance = getParam(params, "IdentityCenterInstanceArn");
+        if (identityCenterInstance != null && !isIdentityCenterInstance(identityCenterInstance)) {
+            throw new AwsException("InvalidInput",
+                    "IdentityCenterInstanceArn must be the ARN of an IAM Identity Center instance.", 400);
+        }
         OpenIDConnectProvider provider = iamService.createOpenIDConnectProvider(
                 getParam(params, "Url"),
                 getMemberList(params, "ClientIDList"),
@@ -763,6 +819,16 @@ public class IamQueryHandler {
             xml.start("Tags").raw(tagsXml(provider.getTags())).end("Tags");
         }
         return Response.ok(AwsQueryResponse.envelope("CreateOpenIDConnectProvider", AwsNamespaces.IAM, xml.build())).build();
+    }
+
+    /** Whether {@code arn} is an IAM Identity Center instance's ARN, {@code arn:<partition>:sso:::instance/<id>}. */
+    private static boolean isIdentityCenterInstance(String arn) {
+        if (!AwsArnUtils.isArn(arn)) {
+            return false;
+        }
+        AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
+        return "sso".equals(parsed.service()) && parsed.resource().startsWith("instance/")
+                && parsed.resource().length() > "instance/".length();
     }
 
     // The response carries no ARN: AWS echoes back the scheme-less Url, and the caller already
@@ -2189,9 +2255,16 @@ public class IamQueryHandler {
      */
     private Response handleSimulatePrincipalPolicy(MultivaluedMap<String, String> params) {
         String policySourceArn = validatedPolicySourceArn(params);
+        String suppliedCallerArn = getParam(params, "CallerArn");
+        if (suppliedCallerArn != null) {
+            arnOfDeclaredLength(suppliedCallerArn, "callerArn", 1);
+        }
         PolicyExclusions exclusions = PolicyExclusions.from(params);
         SuppliedPolicies inputDocuments = readablePolicyInputList(params);
         String inputBoundary = inputBoundaryDocument(params);
+        // Read for every source and applied to a user's only: the reference says simulation of
+        // resource-based policies "isn't supported for IAM roles" and names no error for one.
+        String suppliedResourcePolicy = readableSinglePolicyDocument(getParam(params, "ResourcePolicy"));
         // SCPs enter a simulation only when the call asks for them, the way the console includes
         // them only when "AWS Organizations SCPs" is ticked, so the levels the call handed in are
         // the whole of the organization the simulation runs against. They are read where the other
@@ -2216,13 +2289,13 @@ public class IamQueryHandler {
         Map<String, List<String>> populated = new HashMap<>();
         Optional<IamService.CallerArns> principal = iamService.simulationPrincipalKeys(policySourceArn);
         principal.ifPresent(arns -> arns.putPrincipalKeys(populated));
+        String userArn = principal.map(IamService.CallerArns::principalArn).orElse(null);
         // The account comes from the identity that was resolved where there is one, and otherwise
         // from the ARN the call wrote, which by here has been resolved to a user or a role. The
         // keys that say which account and which organization a principal is in are answered for
         // either source: they are properties of the account the source names rather than of a
         // credential, which is what the keys above it describe.
-        String sourceAccount = AwsArnUtils.accountOrDefault(
-                principal.map(IamService.CallerArns::principalArn).orElse(policySourceArn), null);
+        String sourceAccount = AwsArnUtils.accountOrDefault(userArn == null ? policySourceArn : userArn, null);
         if (sourceAccount != null) {
             populated.put("aws:PrincipalAccount", List.of(sourceAccount));
             // The same lookup an enforced request takes, so a simulation reads the keys an
@@ -2232,7 +2305,21 @@ public class IamQueryHandler {
                     .ifPresent(organization -> organization.putOrganizationKeys(populated));
         }
         populated.forEach(context::putIfAbsent);
-        return simulationResults("SimulatePrincipalPolicy", params, caller, actionNames, resourceArns, context);
+        SimulatedResourcePolicy resourcePolicy = null;
+        if (suppliedResourcePolicy != null && userArn != null) {
+            // CallerArn simulates calling as that user with the source user's policies. It defaults
+            // to the source user. ResourceOwner supplies the owner when a resource ARN omits it,
+            // and defaults to the caller's account.
+            String callerArn = suppliedCallerArn == null ? userArn : suppliedCallerArn;
+            String callerAccount = AwsArnUtils.accountOrDefault(callerArn, sourceAccount);
+            String resourceOwner = getParam(params, "ResourceOwner");
+            String defaultOwnerAccount = AccountResolver.isAccountId(resourceOwner)
+                    ? resourceOwner : AwsArnUtils.accountOrDefault(resourceOwner, callerAccount);
+            resourcePolicy = new SimulatedResourcePolicy(suppliedResourcePolicy, callerArn, callerAccount,
+                    defaultOwnerAccount);
+        }
+        return simulationResults("SimulatePrincipalPolicy", params, caller,
+                resourcePolicy, actionNames, resourceArns, context);
     }
 
     private Response handleSimulateCustomPolicy(MultivaluedMap<String, String> params) {
@@ -2248,7 +2335,7 @@ public class IamQueryHandler {
         CallerContext caller = CallerContext.named(policyInputList.documents(), policyInputList.sources(),
                         inputBoundaryDocument(params))
                 .withScpLevels(scpLevels);
-        return simulationResults("SimulateCustomPolicy", params, caller, actionNames, resourceArns, context);
+        return simulationResults("SimulateCustomPolicy", params, caller, null, actionNames, resourceArns, context);
     }
 
     /**
@@ -2319,17 +2406,14 @@ public class IamQueryHandler {
      */
     private String inputBoundaryDocument(MultivaluedMap<String, String> params) {
         List<String> boundaryInputList = getMemberList(params, "PermissionsBoundaryPolicyInputList");
-        if (boundaryInputList.isEmpty()) {
-            return null;
-        }
-        String boundary = boundaryInputList.get(0);
-        if (!policyEvaluator.readsAsPolicyDocument(boundary)) {
-            // The member carries one document, so the refusal identifies none: this is the fixed
-            // sentence AWS's own emulator answers for every supplied document but an entry of
-            // PolicyInputList, which is named by its index instead.
+        return readableSinglePolicyDocument(boundaryInputList.isEmpty() ? null : boundaryInputList.getFirst());
+    }
+
+    private String readableSinglePolicyDocument(String document) {
+        if (document != null && !policyEvaluator.readsAsPolicyDocument(document)) {
             throw new AwsException("InvalidInput", "Syntax errors in policy.", 400);
         }
-        return boundary;
+        return document;
     }
 
     /**
@@ -2408,14 +2492,14 @@ public class IamQueryHandler {
      * inputs do not change between the calls that page it.
      */
     private Response simulationResults(String action, MultivaluedMap<String, String> params, CallerContext caller,
-                                       List<String> actionNames, List<String> resourceArns,
-                                       Map<String, List<String>> context) {
+                                       SimulatedResourcePolicy resourcePolicy, List<String> actionNames,
+                                       List<String> resourceArns, Map<String, List<String>> context) {
         List<SimulatedAction> actions = new ArrayList<>();
         for (String actionName : actionNames) {
             actions.add(new SimulatedAction(positionKey(actions.size()), actionName));
         }
         return pagedList(action, actions, SimulatedAction::key, params, (xml, simulated) ->
-                evaluationResult(xml, caller, simulated.name(), resourceArns, context));
+                evaluationResult(xml, caller, resourcePolicy, simulated.name(), resourceArns, context));
     }
 
     /**
@@ -2442,17 +2526,19 @@ public class IamQueryHandler {
      * held to "only statements that contributed to the reported decision", and the top-level keys
      * "the deduplicated set of missing context values across all requested resources".
      *
-     * <p>{@code EvalDecisionDetails} carries nothing, these simulations being within one
-     * account, and the reference distinguishes the two ways of carrying nothing: "if the simulation
-     * evaluates policies within the same account and includes a resource ARN, then the parameter is
-     * present but the response is empty. If the simulation evaluates policies within the same
-     * account and specifies all resources (*), then the parameter is not returned." So a call that
-     * named resources gets the member empty and a call that named none gets no member.
+     * <p>AWS returns a decision per policy type in {@code EvalDecisionDetails} for cross-account
+     * simulations. Floci reports those decisions for each named resource that passes the SCP walk
+     * and the most restrictive decision per policy type at the top level. For same-account
+     * simulations, AWS returns the empty member when the request includes a resource ARN and
+     * omits it when the request specifies all resources ({@code *}). Floci includes the empty
+     * member at the top level when the call names resources, none report details, and at least one
+     * was not denied by an SCP. It omits the member when the call names none or when an SCP denies
+     * every named resource.
      */
-    private void evaluationResult(XmlBuilder xml, CallerContext caller, String actionName,
-                                  List<String> resourceArns, Map<String, List<String>> context) {
+    private void evaluationResult(XmlBuilder xml, CallerContext caller, SimulatedResourcePolicy resourcePolicy,
+                                  String actionName, List<String> resourceArns, Map<String, List<String>> context) {
         List<IamPolicyEvaluator.SimulationReport> reports = resourceArns.stream()
-                .map(resourceArn -> policyEvaluator.simulate(caller, actionName, resourceArn, context))
+                .map(resourceArn -> policyEvaluator.simulate(caller, resourcePolicy, actionName, resourceArn, context))
                 .toList();
         IamPolicyEvaluator.SimulationDecision decision = mostRestrictive(
                 reports.stream().map(IamPolicyEvaluator.SimulationReport::decision).toList());
@@ -2467,7 +2553,9 @@ public class IamQueryHandler {
         decisionDetail(xml, "PermissionsBoundaryDecisionDetail", "AllowedByPermissionsBoundary",
                 aggregateFlag(reports, IamPolicyEvaluator.SimulationReport::allowedByPermissionsBoundary));
         if (!List.of("*").equals(resourceArns)) {
-            xml.start("EvalDecisionDetails").end("EvalDecisionDetails");
+            if (reports.stream().anyMatch(report -> !Boolean.FALSE.equals(report.allowedByOrganizations()))) {
+                evalDecisionDetails(xml, reportedDecisionDetails(reports));
+            }
             xml.start("ResourceSpecificResults");
             for (int resource = 0; resource < resourceArns.size(); resource++) {
                 IamPolicyEvaluator.SimulationReport report = reports.get(resource);
@@ -2478,11 +2566,33 @@ public class IamQueryHandler {
                 missingContextValues(xml, report.missingContextValues());
                 decisionDetail(xml, "PermissionsBoundaryDecisionDetail", "AllowedByPermissionsBoundary",
                         report.allowedByPermissionsBoundary());
+                if (report.decisionDetails() != null) {
+                    evalDecisionDetails(xml, report.decisionDetails());
+                }
                 xml.end("member");
             }
             xml.end("ResourceSpecificResults");
         }
         xml.end("member");
+    }
+
+    private static Map<String, IamPolicyEvaluator.SimulationDecision> reportedDecisionDetails(
+            List<IamPolicyEvaluator.SimulationReport> reports) {
+        Map<String, IamPolicyEvaluator.SimulationDecision> reported = new LinkedHashMap<>();
+        for (IamPolicyEvaluator.SimulationReport report : reports) {
+            if (report.decisionDetails() != null) {
+                report.decisionDetails().forEach((type, decision) -> reported.merge(type, decision,
+                        (previous, current) -> mostRestrictive(List.of(previous, current))));
+            }
+        }
+        return reported;
+    }
+
+    private static void evalDecisionDetails(XmlBuilder xml, Map<String, IamPolicyEvaluator.SimulationDecision> details) {
+        xml.start("EvalDecisionDetails");
+        details.forEach((type, decision) ->
+                xml.start("entry").elem("key", type).elem("value", decision.awsValue()).end("entry"));
+        xml.end("EvalDecisionDetails");
     }
 
     /**
@@ -2494,6 +2604,9 @@ public class IamQueryHandler {
      */
     private static List<IamPolicyEvaluator.MatchedStatement> reportedStatements(
             List<IamPolicyEvaluator.SimulationReport> reports, IamPolicyEvaluator.SimulationDecision decision) {
+        if (decision == IamPolicyEvaluator.SimulationDecision.IMPLICIT_DENY) {
+            return List.of();
+        }
         List<IamPolicyEvaluator.MatchedStatement> reported = new ArrayList<>();
         for (IamPolicyEvaluator.SimulationReport report : reports) {
             if (report.decision() != decision) {
@@ -2809,7 +2922,7 @@ public class IamQueryHandler {
         if (arn == null) {
             return null;
         }
-        return arnOfDeclaredLength(arn, "policySourceArn");
+        return arnOfDeclaredLength(arn, "policySourceArn", ARN_MIN_LENGTH);
     }
 
     /**
@@ -2818,19 +2931,60 @@ public class IamQueryHandler {
      * operations, which have nothing to look it up in.
      */
     private String requiredArn(MultivaluedMap<String, String> params, String name) {
-        return arnOfDeclaredLength(requireParam(params, name), memberPath(name));
+        return arnOfDeclaredLength(requireParam(params, name), memberPath(name), ARN_MIN_LENGTH);
     }
 
-    private static String arnOfDeclaredLength(String arn, String path) {
-        if (arn.length() < ARN_MIN_LENGTH) {
+    private static String arnOfDeclaredLength(String arn, String path, int minLength) {
+        if (arn.length() < minLength) {
             throw SmithyValidationErrors.validationError("Value at '" + path + "' failed to satisfy "
-                    + "constraint: Member must have length greater than or equal to " + ARN_MIN_LENGTH);
+                    + "constraint: Member must have length greater than or equal to " + minLength);
         }
         if (arn.length() > ARN_MAX_LENGTH) {
             throw SmithyValidationErrors.validationError("Value at '" + path + "' failed to satisfy "
                     + "constraint: Member must have length less than or equal to " + ARN_MAX_LENGTH);
         }
         return arn;
+    }
+
+    /**
+     * The namespaces a request names, held to the ones AWS publishes. The member's pattern admits
+     * anything word-shaped, so a value like {@code amazon-s3} satisfies the model and still names
+     * no service, and AWS refuses it rather than reporting that the identity reaches nothing.
+     *
+     * <p>Recorded on {@code ListPoliciesGrantingServiceAccess} on 2026-11-03: {@code InvalidInput}
+     * 400 with a sender fault and {@code Invalid service namespace: [<namespace>]}, the brackets
+     * being AWS's own. The recording covers one bad value; several are rendered inside the one
+     * pair of brackets, which is this emulator's reading of a sentence AWS writes for the plural.
+     */
+    private static void requirePublishedNamespaces(List<String> namespaces) {
+        List<String> unknown = namespaces.stream()
+                .filter(namespace -> !AwsServiceNamespaces.isPublished(namespace))
+                .toList();
+        if (!unknown.isEmpty()) {
+            throw new AwsException("InvalidInput",
+                    "Invalid service namespace: [" + String.join(", ", unknown) + "]", 400);
+        }
+    }
+
+    /**
+     * The same rule for the member that takes one namespace, which AWS words differently and
+     * spells {@code namepace}, recorded on {@code GetServiceLastAccessedDetailsWithEntities} on
+     * 2026-11-03. The misspelling is AWS's and is kept, a client matching the message having to
+     * match what the service sends.
+     *
+     * <p>A namespace the job itself reports is readable whether the catalog publishes it or not.
+     * The catalog is vendored, so it is as new as the last regeneration, where a policy may grant
+     * a service published after it: the report would list that namespace and a request for its
+     * entities would then be refused, which is this emulator disagreeing with itself. The job is
+     * what decides, which is why it is read first. Nothing else is exempt: a namespace the job
+     * does not report and the catalog does not publish is still refused.
+     */
+    private static void requireReadableNamespace(String namespace, ServiceLastAccessedJob job) {
+        if (AwsServiceNamespaces.isPublished(namespace) || job.getServiceNamespaces().contains(namespace)) {
+            return;
+        }
+        throw new AwsException("InvalidInput",
+                "Service namepace " + namespace + " is either invalid or unsupported.", 400);
     }
 
     /**
@@ -2881,6 +3035,7 @@ public class IamQueryHandler {
         validatePagingInputs("GetServiceLastAccessedDetailsWithEntities", params);
         ServiceLastAccessedJob job = serviceLastAccessedService.get(
                 accountResolver.resolve(authorization), jobId);
+        requireReadableNamespace(namespace, job);
         // The report named the services it covers, so an entity is only reported for one of those.
         List<ServiceLastAccessedEntity> reported = job.getServiceNamespaces().contains(namespace)
                 ? job.getEntities() : List.of();
@@ -2915,12 +3070,12 @@ public class IamQueryHandler {
                                                              String authorization) {
         String accountId = accountResolver.resolve(authorization);
         String arn = requireParam(params, "Arn");
+        // The vendored request shape carries the member now, so the declared constraints are read
+        // ahead of this method: an absent list is the required member it declares, a list over 200
+        // is its own bound, and a value breaking the published pattern is that pattern. What is
+        // left here is the one rule the model cannot state, which services AWS publishes.
         List<String> namespaces = getMemberList(params, "ServiceNamespaces");
-        if (namespaces.isEmpty()) {
-            throw new AwsException("InvalidInput",
-                    "The request must include at least one service namespace.", 400);
-        }
-        checkListLength(namespaces.size(), "serviceNamespaces", MAX_SERVICE_NAMESPACES);
+        requirePublishedNamespaces(namespaces);
         List<GrantingPolicy> candidates = policiesForIdentity(accountId, arn);
         // The response list carries one entry per requested namespace, so that is what a Marker
         // walks through. The request models no MaxItems, so the table gives it no limit and the

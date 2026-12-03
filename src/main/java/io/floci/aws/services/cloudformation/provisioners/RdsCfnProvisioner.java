@@ -1,11 +1,9 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.BackupWindows;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.rds.RdsService;
@@ -22,6 +20,11 @@ import io.floci.aws.services.rds.model.DbSubnetGroup;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -53,17 +56,17 @@ import java.util.function.Function;
 public class RdsCfnProvisioner implements CfnResourceProvisioner {
 
     private static final Logger LOG = Logger.getLogger(RdsCfnProvisioner.class);
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     /**
      * The createOnlyProperties of {@code AWS::RDS::DBCluster} that nothing on the cluster on file
      * records. {@code DBClusterIdentifier} is the physical id, {@code EngineMode},
      * {@code StorageEncrypted} and {@code DatabaseName} are fields of the cluster, but Floci does not
-     * emulate a KMS key, public access, a subnet group placement chosen by the template or a
-     * restore source on a cluster, so a change to one of these can only be seen against what the
-     * template said last time. The values the last successful provision resolved are kept on the
-     * resource under {@link #DB_CLUSTER_CREATE_ONLY}, which is how CloudFormation decides too:
-     * on the template's change, not on the live entity.
+     * emulate a KMS key, public access or a restore source on a cluster, and the subnet group the
+     * template names is compared as the template spelled it, so a change to one of these can only
+     * be seen against what the template said last time. The values the last successful provision
+     * resolved are kept on the resource under {@link #DB_CLUSTER_CREATE_ONLY}, which is how
+     * CloudFormation decides too: on the template's change, not on the live entity.
      */
     static final List<String> DB_CLUSTER_RECORDED_CREATE_ONLY = List.of(
             "ClusterScalabilityType", "DBSubnetGroupName", "DBSystemId", "KmsKeyId",
@@ -107,16 +110,15 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
      * The change is read against this record, as CloudFormation reads the template's change, and not
      * against the instance: one a stack created before Floci applied the property is unencrypted
      * whatever its template said. Such a resource has no record, so its first update reads the
-     * previous template's value instead, resolved as well as it still can be, and replaces the
-     * instance only when that changed. As in {@link Ec2Tags#ownedKeys}, that template resolves on this
-     * update, so a value taken from a parameter, or from anything else the update changes, reads as the
-     * new one, and a change made only that way is not seen.
+     * previous template's value instead, resolved with the previous deployment's parameters (see
+     * {@link ProvisionContext}), and replaces the instance only when that changed, a change made only
+     * through a parameter included.
      */
     private static final CreateOnlyInputs DB_INSTANCE_STORAGE_ENCRYPTED = new CreateOnlyInputs(
             "__FlociDbInstanceStorageEncrypted", "__FlociDbInstanceStorageEncryptedPrior");
     /**
-     * What an update that kept a DB instance needs for {@link #rollbackUpdate}: the region, the VPC
-     * security groups the instance had when the update changed them, and whether it changed anything
+     * What an update that kept a DB instance or cluster needs for {@link #rollbackUpdate}: the region,
+     * the VPC security groups it had when the update changed them, and whether it changed anything
      * else, which has no rollback here.
      */
     static final String DB_INSTANCE_PRIOR_IN_PLACE_ATTR = "__FlociDbInstancePriorInPlaceUpdate";
@@ -246,7 +248,8 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
     /**
      * Puts back the VPC security groups an update that kept the instance changed, and answers whether
      * that undid the whole update. The saved record is dropped only once the groups are back, so an
-     * instance gone since the update fails the rollback, and a retried one tries again.
+     * instance gone since the update fails the rollback, and a retried one tries again. A record
+     * carrying the {@code cluster} flag puts back a DB cluster's groups the same way.
      */
     private boolean restoreDbInstanceInPlaceUpdate(StackResource resource) {
         String saved = resource.getAttributes().get(DB_INSTANCE_PRIOR_IN_PLACE_ATTR);
@@ -256,19 +259,24 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         JsonNode prior;
         try {
             prior = MAPPER.readTree(saved);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Could not read the saved in-place update of "
                     + resource.getLogicalId(), e);
         }
         JsonNode groups = prior.path("vpcSecurityGroups");
         if (groups.isArray()) {
             List<String> groupIds = new ArrayList<>();
-            groups.forEach(group -> groupIds.add(group.asText()));
-            rdsService.setDbInstanceVpcSecurityGroups(prior.path("region").asText(), resource.getPhysicalId(),
-                    groupIds);
+            groups.forEach(group -> groupIds.add(JsonNodes.asText(group)));
+            if (JsonNodes.asBoolean(prior.path("cluster"), false)) {
+                rdsService.setDbClusterRequestSettings(resource.getPhysicalId(), JsonNodes.asText(prior.path("region")),
+                        groupIds, null, null);
+            } else {
+                rdsService.setDbInstanceVpcSecurityGroups(JsonNodes.asText(prior.path("region")),
+                        resource.getPhysicalId(), groupIds);
+            }
         }
         resource.getAttributes().remove(DB_INSTANCE_PRIOR_IN_PLACE_ATTR);
-        return !prior.path("otherChanges").asBoolean(true);
+        return !JsonNodes.asBoolean(prior.path("otherChanges"), true);
     }
 
     private void provisionDbSubnetGroup(StackResource r, JsonNode props, CloudFormationTemplateEngine engine,
@@ -303,7 +311,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             group = rdsService.modifyDbSubnetGroup(name, subnetIds, region);
         } else {
             group = rdsService.createDbSubnetGroup(name, description, subnetIds, region);
-            deleteRenamedResource(priorPhysicalId, name, id -> rdsService.deleteDbSubnetGroup(id), "DB subnet group");
+            deleteRenamedResource(priorPhysicalId, name, id -> rdsService.deleteDbSubnetGroup(id, region), "DB subnet group");
         }
         r.setPhysicalId(group.getDbSubnetGroupName());
         r.getAttributes().put("DBSubnetGroupName", group.getDbSubnetGroupName());
@@ -419,10 +427,12 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         Boolean storageEncrypted = parseOptionalStrictBoolProp(props, "StorageEncrypted", engine);
         String encryptionRecord = String.valueOf(Boolean.TRUE.equals(storageEncrypted));
         List<String> vpcSecurityGroups = resolveStringList(props, "VPCSecurityGroups", engine);
-        DbInstance instance = sameNameExistingResource(priorPhysicalId, id, rdsService::getDbInstance);
+        DbInstance instance = sameNameExistingResource(priorPhysicalId, id,
+                name -> rdsService.getDbInstance(name, region));
         String recordedEncryption = DB_INSTANCE_STORAGE_ENCRYPTED.read(attributesBefore);
         if (recordedEncryption == null && instance != null && ctx.priorProperties() != null) {
-            recordedEncryption = String.valueOf(parseBoolProp(ctx.priorProperties(), "StorageEncrypted", engine));
+            recordedEncryption = String.valueOf(
+                    parseBoolProp(ctx.priorProperties(), "StorageEncrypted", ctx.priorEngine()));
         }
         boolean replacing = instance != null && recordedEncryption != null
                 && !recordedEncryption.equals(encryptionRecord);
@@ -448,12 +458,11 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             rdsService.requireVpcSecurityGroupsFit(ctx.region(), id, subnetGroupName, desiredGroups);
         }
         if (instance != null) {
-            // A null region keeps the default-region lookup sameNameExistingResource made.
             instance = rdsService.modifyDbInstance(
                     id,
                     resolveDynamicReferences(resolveOptionalWithoutDynamicReferences(props, "MasterUserPassword", engine), region, true),
                     parseBoolProp(props, "EnableIAMDatabaseAuthentication", engine),
-                    subnetGroupName, null, null, null, null,
+                    subnetGroupName, null, null, region, null,
                     DbInstanceSettings.unchanged().withCaCertificateIdentifier(caCertificate));
         } else {
             instance = rdsService.createDbInstance(
@@ -479,7 +488,8 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         instance = reconcileInstanceRoles(r, instance, roles, created, region);
         ASSOCIATED_ROLES.record(r, ctx, attributesBefore, associatedRolesRecord(roles));
         if (created && !replacing) {
-            deleteRenamedResource(priorPhysicalId, id, rdsService::deleteDbInstance, "DB instance");
+            deleteRenamedResource(priorPhysicalId, id, oldId -> rdsService.deleteDbInstance(oldId, region),
+                    "DB instance");
         }
         r.setPhysicalId(instance.getDbInstanceIdentifier());
         r.getAttributes().put("DBInstanceIdentifier", instance.getDbInstanceIdentifier());
@@ -513,8 +523,10 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
      * The VPC security groups a kept instance should have, or null to leave them as they are. A
      * declared list is the groups, but a cluster member's groups are its cluster's: a template that
      * changes a member's list fails the update, as on AWS, where the handler sends the change to
-     * ModifyDBInstance and RDS refuses it for a member. The change is read from the template, as
-     * there, so a member a stack created before Floci applied the list still takes it. A list the
+     * ModifyDBInstance and RDS refuses it for a member. The change is read from the templates, each
+     * resolved with its own deployment's parameters and resources (see {@link ProvisionContext}), as
+     * there: a change made only through a parameter, or a group this update replaced, is one, and a
+     * member a stack created before Floci applied the list still takes it. A list the
      * previous template declared and this one drops puts a standalone instance on the default security
      * group of the VPC {@code subnetGroupName} leaves it in, as AWS's handler does, and leaves them
      * when there is no such group, as there; a
@@ -526,7 +538,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         boolean member = clusterMember != null && !clusterMember.isBlank();
         if (!declared.isEmpty()) {
             if (member && ctx.priorProperties() != null && !Set.copyOf(declared).equals(
-                    Set.copyOf(resolveStringList(ctx.priorProperties(), "VPCSecurityGroups", ctx.engine())))) {
+                    Set.copyOf(resolveStringList(ctx.priorProperties(), "VPCSecurityGroups", ctx.priorEngine())))) {
                 throw new AwsException("InvalidParameterCombination", "The specified DB Instance is a member of a"
                         + " cluster. Modify vpc security group for the DB Cluster using the ModifyDbCluster API", 400);
             }
@@ -628,7 +640,8 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
 
         // Same re-invocation rationale as provisionDbInstance above; modifyDbCluster reconciles the
         // password, IAM auth and the Serverless v2 scaling.
-        DbCluster cluster = sameNameExistingResource(priorPhysicalId, id, rdsService::getDbCluster);
+        DbCluster cluster = sameNameExistingResource(priorPhysicalId, id,
+                name -> rdsService.getDbCluster(name, region));
         String engineMode = resolveOptional(props, "EngineMode", engine);
         boolean storageEncrypted = parseBoolProp(props, "StorageEncrypted", engine);
         String databaseName = resolveOptional(props, "DatabaseName", engine);
@@ -653,7 +666,23 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             // Refused before a new cluster exists, rather than leaving one behind.
             RdsService.requireDataApiEngine(resolveOptional(props, "Engine", engine));
         }
+        // null when the template drops it: an update then keeps the stored value, as AWS's null does
+        Boolean requestedDeletionProtection = parseOptionalStrictBoolProp(props, "DeletionProtection", engine);
+        boolean deletionProtection = Boolean.TRUE.equals(requestedDeletionProtection);
         boolean created = cluster == null;
+        String backupWindow = resolveOptional(props, "PreferredBackupWindow", engine);
+        String maintenanceWindow = resolveOptional(props, "PreferredMaintenanceWindow", engine);
+        if (created) {
+            // validated before the cluster exists, so a bad window leaves none behind
+            String[] windows = BackupWindows.effectiveWindows(true, backupWindow, maintenanceWindow, null, null);
+            backupWindow = windows[0];
+            maintenanceWindow = windows[1];
+        } else {
+            // validated against the stored windows before the modify, so a bad window changes nothing
+            BackupWindows.effectiveWindows(false, backupWindow, maintenanceWindow,
+                    cluster.getPreferredBackupWindow(), cluster.getPreferredMaintenanceWindow());
+        }
+        List<String> securityGroupIds = resolveStringList(props, "VpcSecurityGroupIds", engine);
         if (cluster != null) {
             cluster = rdsService.modifyDbCluster(
                     id,
@@ -675,16 +704,41 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                     resolveOptionalWithoutDynamicReferences(props, "MasterUserPassword", engine), region, true);
             boolean iamEnabled = parseBoolProp(props, "EnableIAMDatabaseAuthentication", engine);
             String parameterGroup = resolveOptional(props, "DBClusterParameterGroupName", engine);
+            String subnetGroup = resolveOptional(props, "DBSubnetGroupName", engine);
             cluster = rdsService.createDbCluster(id, engineName, engineVersion, masterUsername,
-                    masterPassword, databaseName, iamEnabled, parameterGroup, null, null, false, region,
+                    masterPassword, databaseName, iamEnabled, parameterGroup, subnetGroup, null, false, region,
                     serverlessV2MinCapacity, serverlessV2MaxCapacity, serverlessV2SecondsUntilAutoPause,
-                    false, null, engineMode, storageEncrypted);
+                    false, null, engineMode, storageEncrypted, null, deletionProtection);
         }
+        if (securityGroupIds.isEmpty()) {
+            // A list the previous template declared and this one drops puts the cluster on its VPC's
+            // default group, as AWS's handler does, and leaves them when there is none. Groups the
+            // stack never declared, and the other settings, keep what is stored.
+            List<String> defaultGroup = !created && ctx.previouslyDeclared("VpcSecurityGroupIds")
+                    ? rdsService.defaultClusterVpcSecurityGroupIds(region, cluster.getDbClusterIdentifier())
+                    : List.of();
+            securityGroupIds = defaultGroup.isEmpty() ? null : defaultGroup;
+        }
+        // The groups an in-place update changes are saved, for rollbackUpdate, as an instance's are.
+        r.getAttributes().remove(DB_INSTANCE_PRIOR_IN_PLACE_ATTR);
+        if (!created && securityGroupIds != null
+                && !Set.copyOf(securityGroupIds).equals(Set.copyOf(cluster.getVpcSecurityGroupIds()))) {
+            ObjectNode saved = MAPPER.createObjectNode().put("region", region).put("cluster", true)
+                    .put("otherChanges", true);
+            ArrayNode priorGroups = saved.putArray("vpcSecurityGroups");
+            cluster.getVpcSecurityGroupIds().forEach(priorGroups::add);
+            r.getAttributes().put(DB_INSTANCE_PRIOR_IN_PLACE_ATTR, saved.toString());
+        }
+        rdsService.setDbClusterRequestSettings(cluster.getDbClusterIdentifier(), region,
+                securityGroupIds, backupWindow, maintenanceWindow);
         cluster = reconcileClusterRoles(r, cluster, roles, created, region);
         ASSOCIATED_ROLES.record(r, ctx, attributesBefore, associatedRolesRecord(roles));
         // EnableHttpEndpoint updates with no interruption; a template that leaves it out wants it off.
         if (httpEndpoint != cluster.isHttpEndpointEnabled()) {
             cluster = rdsService.setHttpEndpoint(region, cluster.getDbClusterIdentifier(), httpEndpoint);
+        }
+        if (requestedDeletionProtection != null && deletionProtection != cluster.isDeletionProtection()) {
+            cluster = rdsService.setDeletionProtection(region, cluster.getDbClusterIdentifier(), deletionProtection);
         }
         r.setPhysicalId(cluster.getDbClusterIdentifier());
         r.getAttributes().put("DBClusterIdentifier", cluster.getDbClusterIdentifier());
@@ -739,7 +793,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
     }
 
     private static String textOrNull(JsonNode node) {
-        return node == null || node.isNull() || node.isMissingNode() ? null : node.asText();
+        return node == null || node.isNull() || node.isMissingNode() ? null : JsonNodes.asText(node);
     }
 
     /**
@@ -756,8 +810,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                 try {
                     cluster = rdsService.addRolesToNewDbCluster(region, id, roles);
                 } catch (AwsException e) {
-                    CfnDeletes.safeDelete("DB cluster", id, () -> rdsService.deleteDbCluster(id, region),
-                            "DBClusterNotFoundFault");
+                    rdsService.discardCreatedCluster(region, id, cluster.isDeletionProtection(), e);
                     throw e;
                 }
             }
@@ -927,10 +980,10 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         }
         try {
             for (JsonNode entry : MAPPER.readTree(raw)) {
-                roles.add(new DbRoleAssociation(entry.path("RoleArn").asText(null),
-                        entry.path("FeatureName").asText(null)));
+                roles.add(new DbRoleAssociation(JsonNodes.asText(entry.path("RoleArn"), null),
+                        JsonNodes.asText(entry.path("FeatureName"), null)));
             }
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             LOG.warnv("Ignoring unreadable AssociatedRoles record: {0}", raw);
         }
         return roles;
@@ -1026,7 +1079,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                 return null;
             }
             Map<String, String> values = new LinkedHashMap<>();
-            node.fields().forEachRemaining(e -> values.put(e.getKey(), e.getValue().asText()));
+            node.properties().iterator().forEachRemaining(e -> values.put(e.getKey(), JsonNodes.asText(e.getValue())));
             return values;
         } catch (Exception e) {
             LOG.warnv("Ignoring unreadable DB cluster createOnly record: {0}", raw);
@@ -1295,7 +1348,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         if (value.isBoolean()) {
             return value.booleanValue();
         }
-        String text = value.asText();
+        String text = JsonNodes.asText(value);
         if ("true".equalsIgnoreCase(text) || "false".equalsIgnoreCase(text)) {
             return Boolean.parseBoolean(text);
         }
@@ -1348,8 +1401,8 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         }
         for (JsonNode entry : tagsNode) {
             JsonNode resolved = engine.resolveNode(entry);
-            String key = resolved.path("Key").asText(null);
-            String value = resolved.path("Value").asText("");
+            String key = JsonNodes.asText(resolved.path("Key"), null);
+            String value = JsonNodes.asText(resolved.path("Value"), "");
             if (key != null) {
                 out.put(key, value);
             }

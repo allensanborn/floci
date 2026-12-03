@@ -1,8 +1,8 @@
 package io.floci.aws.services.iot;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.IotMqttTlsProfile;
+import io.floci.aws.testing.IotWebSocketSigV4;
 import io.floci.aws.testing.PartitionCleanup;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
@@ -21,6 +21,8 @@ import org.eclipse.paho.mqttv5.common.packet.MqttProperties;
 import org.jboss.logging.Logger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -60,7 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class IotMqttWebSocketContractIntegrationTest {
 
     private static final Logger LOG = Logger.getLogger(IotMqttWebSocketContractIntegrationTest.class);
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final ObjectMapper OBJECT_MAPPER = JacksonConfig.jsonMapper();
     private static final int PLAIN_PORT = IotMqttTlsProfile.PLAIN_PORT;
 
     @ConfigProperty(name = "quarkus.http.test-ssl-port", defaultValue = "0")
@@ -300,8 +302,8 @@ class IotMqttWebSocketContractIntegrationTest {
             cleanup.register(() -> given().when().delete("/things/" + thing + "/shadow").then().statusCode(200));
 
             JsonNode accepted = OBJECT_MAPPER.readTree(client.take());
-            assertEquals("on", accepted.path("state").path("desired").path("led").asText());
-            assertEquals("ws-token", accepted.path("clientToken").asText());
+            assertEquals("on", accepted.path("state").path("desired").path("led").asString());
+            assertEquals("ws-token", accepted.path("clientToken").asString());
         }
     }
 
@@ -405,11 +407,11 @@ class IotMqttWebSocketContractIntegrationTest {
     // ==================== helpers ====================
 
     private String ws() {
-        return "ws://127.0.0.1:" + testHttpPort + "/mqtt";
+        return "ws://127.0.0.1:" + testHttpPort + "/mqtt" + IotWebSocketSigV4.QUERY;
     }
 
     private String wss() {
-        return "wss://127.0.0.1:" + testSslPort + "/mqtt";
+        return "wss://127.0.0.1:" + testSslPort + "/mqtt" + IotWebSocketSigV4.QUERY;
     }
 
     /**

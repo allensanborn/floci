@@ -1,10 +1,7 @@
 package io.floci.aws.services.iot;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.iot.model.IotRetainedMessage;
 import jakarta.inject.Inject;
@@ -20,13 +17,17 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Instant;
 import java.util.Base64;
 import java.util.UUID;
 
 @Path("/")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 public class IotDataController {
 
     private final IotService iotService;
@@ -109,10 +110,12 @@ public class IotDataController {
 
     @GET
     @Path("/connections/{clientId: .+}/subscriptions")
-    public Response listSubscriptions(@PathParam("clientId") String clientId,
+    public Response listSubscriptions(@Context HttpHeaders headers,
+                                      @PathParam("clientId") String clientId,
                                       @QueryParam("maxResults") Integer maxResults,
                                       @QueryParam("nextToken") String nextToken) {
-        IotService.Page<String> page = iotService.listSubscriptions(clientId, maxResults, nextToken);
+        IotService.Page<String> page = iotService.listSubscriptions(clientId, maxResults, nextToken,
+                regionResolver.resolveRegion(headers));
         ObjectNode response = objectMapper.createObjectNode();
         ArrayNode subscriptions = response.putArray("subscriptions");
         for (String topicFilter : page.items()) {

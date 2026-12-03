@@ -1,7 +1,7 @@
 package io.floci.aws.services.timestreaminfluxdb.model;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -16,7 +16,7 @@ public class DbParameterGroup {
     private JsonNode parameters;
     private String engineType;
     private Instant createdAt;
-    private Map<String, String> tags = new LinkedHashMap<>();
+    private volatile Map<String, String> tags = new LinkedHashMap<>();
 
     public DbParameterGroup() {
     }

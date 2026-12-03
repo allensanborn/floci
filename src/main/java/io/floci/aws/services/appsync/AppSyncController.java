@@ -1,17 +1,16 @@
 package io.floci.aws.services.appsync;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.appsync.model.*;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.*;
-import jakarta.ws.rs.core.Context;
-import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -20,7 +19,7 @@ import java.util.List;
 import java.util.Map;
 
 @Path("/")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 @Consumes(MediaType.APPLICATION_JSON)
 public class AppSyncController {
     private static final Logger LOG = Logger.getLogger(AppSyncController.class);
@@ -42,8 +41,8 @@ public class AppSyncController {
 
     @POST
     @Path("/v1/apis")
-    public Response createGraphqlApi(@Context HttpHeaders headers, String body) throws IOException {
-        String region = regionResolver.resolveRegion(headers);
+    public Response createGraphqlApi(String body) throws IOException {
+        String region = regionResolver.getRegion();
         @SuppressWarnings("unchecked")
         Map<String, Object> request = objectMapper.readValue(body, Map.class);
         GraphqlApi api = service.createGraphqlApi(request, region);
@@ -63,10 +62,9 @@ public class AppSyncController {
 
     @POST
     @Path("/v1/apis/{apiId}")
-    public Response updateGraphqlApi(@Context HttpHeaders headers,
-                                      @PathParam("apiId") String apiId,
+    public Response updateGraphqlApi(@PathParam("apiId") String apiId,
                                       String body) throws IOException {
-        String region = regionResolver.resolveRegion(headers);
+        String region = regionResolver.getRegion();
         @SuppressWarnings("unchecked")
         Map<String, Object> request = objectMapper.readValue(body, Map.class);
         GraphqlApi api = service.updateGraphqlApi(apiId, request, region);
@@ -137,10 +135,9 @@ public class AppSyncController {
 
     @POST
     @Path("/v1/apis/{apiId}/datasources")
-    public Response createDataSource(@Context HttpHeaders headers,
-                                      @PathParam("apiId") String apiId,
+    public Response createDataSource(@PathParam("apiId") String apiId,
                                       String body) throws IOException {
-        String region = regionResolver.resolveRegion(headers);
+        String region = regionResolver.getRegion();
         @SuppressWarnings("unchecked")
         Map<String, Object> request = objectMapper.readValue(body, Map.class);
         DataSource ds = service.createDataSource(apiId, request, region);
@@ -200,11 +197,10 @@ public class AppSyncController {
 
     @POST
     @Path("/v1/apis/{apiId}/types/{typeName}/resolvers")
-    public Response createResolver(@Context HttpHeaders headers,
-                                    @PathParam("apiId") String apiId,
+    public Response createResolver(@PathParam("apiId") String apiId,
                                     @PathParam("typeName") String typeName,
                                     String body) throws IOException {
-        String region = regionResolver.resolveRegion(headers);
+        String region = regionResolver.getRegion();
         @SuppressWarnings("unchecked")
         Map<String, Object> request = objectMapper.readValue(body, Map.class);
         request.put("typeName", typeName);
@@ -288,9 +284,8 @@ public class AppSyncController {
 
     @POST
     @Path("/v1/apis/{apiId}/functions")
-    public Response createFunction(@Context HttpHeaders headers,
-                                   @PathParam("apiId") String apiId, String body) throws IOException {
-        String region = regionResolver.resolveRegion(headers);
+    public Response createFunction(@PathParam("apiId") String apiId, String body) throws IOException {
+        String region = regionResolver.getRegion();
         @SuppressWarnings("unchecked")
         Map<String, Object> request = objectMapper.readValue(body, Map.class);
         FunctionConfiguration fn = service.createFunction(apiId, request, region);
@@ -637,10 +632,9 @@ public class AppSyncController {
 
     @POST
     @Path("/v1/sourceApis/{sourceApiIdentifier}/mergedApiAssociations")
-    public Response associateMergedGraphqlApi(@Context HttpHeaders headers,
-                                                @PathParam("sourceApiIdentifier") String sourceApiIdentifier,
+    public Response associateMergedGraphqlApi(@PathParam("sourceApiIdentifier") String sourceApiIdentifier,
                                                 String body) throws IOException {
-        String region = regionResolver.resolveRegion(headers);
+        String region = regionResolver.getRegion();
         @SuppressWarnings("unchecked")
         Map<String, Object> request = objectMapper.readValue(body, Map.class);
         SourceApiAssociation assoc = service.createMergedApiAssociation(sourceApiIdentifier, request, region);
@@ -651,10 +645,9 @@ public class AppSyncController {
 
     @POST
     @Path("/v1/mergedApis/{mergedApiIdentifier}/sourceApiAssociations")
-    public Response associateSourceGraphqlApi(@Context HttpHeaders headers,
-                                                @PathParam("mergedApiIdentifier") String mergedApiIdentifier,
+    public Response associateSourceGraphqlApi(@PathParam("mergedApiIdentifier") String mergedApiIdentifier,
                                                 String body) throws IOException {
-        String region = regionResolver.resolveRegion(headers);
+        String region = regionResolver.getRegion();
         @SuppressWarnings("unchecked")
         Map<String, Object> request = objectMapper.readValue(body, Map.class);
         SourceApiAssociation assoc = service.createSourceApiAssociation(mergedApiIdentifier, request, region);

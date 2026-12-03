@@ -1,12 +1,19 @@
 package io.floci.aws.services.redshift.proxy;
 
+import io.floci.aws.core.common.SqlParameterParser;
+
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.StringJoiner;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Rewrites Redshift-specific table DDL so a plain PostgreSQL backend accepts it.
+ * Rewrites Redshift-specific table DDL so a plain PostgreSQL backend accepts it, and reads of
+ * {@code pg_attrdef.adsrc}, which Redshift keeps and PostgreSQL 12 removed.
  *
  * <p>The rewrite is deliberately narrow so the "fail-open" contract stays honest:
  * we must never silently drop a column or clause from a statement we do not
@@ -45,10 +52,6 @@ public final class RedshiftSqlInterceptor {
             "(?is)^\\s*(?:(?:--[^\\n]*\\n)|(?:/\\*.*?\\*/)|\\s)*(?:CREATE|ALTER)\\s+(?:(?:GLOBAL|LOCAL)\\s+)?"
                     + "(?:(?:TEMP|TEMPORARY|UNLOGGED)\\s+)?TABLE\\b");
 
-    /** Single-quoted string literal (doubled '' is escaped quote) and PostgreSQL dollar-quoted string literal ($tag$...$tag$). */
-    private static final Pattern STRING_LITERAL_PATTERN = Pattern.compile(
-            "'(?:[^']|'')*'|(?s)\\$([^$\\s]*)\\$.*?\\$\\1\\$");
-
     private static final Pattern DISTSTYLE_PATTERN = Pattern.compile("(?i)\\bDISTSTYLE\\s+(ALL|EVEN|KEY|AUTO)\\b");
     private static final Pattern DISTKEY_PAREN_PATTERN = Pattern.compile("(?i)\\bDISTKEY\\s*\\([^)]*\\)");
     private static final Pattern SORTKEY_PAREN_PATTERN = Pattern.compile("(?i)\\b(?:COMPOUND|INTERLEAVED)?\\s*SORTKEY\\s*\\([^)]*\\)");
@@ -85,6 +88,36 @@ public final class RedshiftSqlInterceptor {
     private static final Pattern TABLE_FROM_QUERY_PATTERN = Pattern.compile("(?is)\\bAS\\s*\\(?\\s*(?:SELECT|WITH)\\b");
     private static final Pattern DOUBLE_COMMA_PATTERN = Pattern.compile(",(?:\\s*,)+");
     private static final Pattern COMMA_CLOSE_PAREN_PATTERN = Pattern.compile(",\\s*\\)");
+    /** A query of the default-value catalog, which still has {@code adsrc} on Redshift. */
+    private static final Pattern PG_ATTRDEF_PROBE = Pattern.compile("(?i)\\bpg_attrdef\\b");
+    /** An identifier, quoted (with {@code ""} for a quote inside it) or not. */
+    private static final String IDENT = "(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][\\w$]*)";
+    private static final Pattern IDENT_PATTERN = Pattern.compile(IDENT);
+    /**
+     * {@code pg_attrdef.adsrc}, qualified or bare. PostgreSQL 12 removed the column, and
+     * {@code pg_get_expr(adbin, adrelid)} returns the same text.
+     */
+    private static final Pattern ADSRC_PATTERN = Pattern.compile(
+            "(?i)(?<![\\w$.\"])((?:" + IDENT + "\\.){1,2})?adsrc\\b(?![\\w$\"])");
+    /** A use of {@code pg_attrdef} as a table, with the alias it is given, if any, in group 1. */
+    private static final Pattern ATTRDEF_TABLE_PATTERN = Pattern.compile(
+            "(?is)(?<![\\w$.\"])(?:(?:pg_catalog|(?-i:\"pg_catalog\"))\\.)?(?:pg_attrdef|(?-i:\"pg_attrdef\"))"
+                    + "(?![\\w$\".])(?:" + GAP + "+(?:AS(?![\\w$])" + GAP + "*)?(" + IDENT + "))?");
+    /** What precedes a bare {@code adsrc} that names an output column instead of reading one. */
+    private static final Pattern ALIAS_LEAD_PATTERN = Pattern.compile(
+            "(?is)(?:(?<![\\w$\"])AS|\\))" + GAP + "*$");
+    /** What precedes a whole select-list item: the list's start or the comma before it. */
+    private static final Pattern SELECT_ITEM_LEAD_PATTERN = Pattern.compile(
+            "(?is)(?:,|(?<![\\w$\"])(?:SELECT|DISTINCT|ALL))" + GAP + "*$");
+    /** What follows a whole select-list item: the next item, the list's end, or the statement's end. */
+    private static final Pattern SELECT_ITEM_TAIL_PATTERN = Pattern.compile(
+            "(?is)^" + GAP + "*(?:[,)]|FROM(?![\\w$])|$)");
+    /** Comments, which are skipped, then quoted identifiers, parentheses and words. */
+    private static final Pattern CLAUSE_TOKEN_PATTERN = Pattern.compile(
+            "(?s)/\\*.*?\\*/|--[^\\n]*|\"[^\"]*\"|[()]|[A-Za-z_][\\w$]*");
+    private static final Set<String> CLAUSE_KEYWORDS = Set.of(
+            "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "HAVING", "ON", "JOIN", "USING", "VALUES",
+            "RETURNING", "WINDOW", "PARTITION", "LIMIT", "OFFSET", "SET", "INTO", "UNION", "INTERSECT", "EXCEPT");
 
     /** Non-word, non-whitespace control char that cannot occur in a PostgreSQL statement. */
     private static final String MASK_SENTINEL = String.valueOf((char) 1);
@@ -105,12 +138,15 @@ public final class RedshiftSqlInterceptor {
         String[] statements = masked.split(";", -1);
         boolean anyRewritten = false;
         for (int i = 0; i < statements.length; i++) {
-            if (TABLE_DDL_PROBE.matcher(statements[i]).find()) {
-                String rewritten = rewriteTableDdl(statements[i]);
-                if (!rewritten.equals(statements[i])) {
-                    statements[i] = rewritten;
-                    anyRewritten = true;
-                }
+            String rewritten = statements[i];
+            if (TABLE_DDL_PROBE.matcher(rewritten).find()) {
+                rewritten = rewriteTableDdl(rewritten);
+            } else if (PG_ATTRDEF_PROBE.matcher(rewritten).find()) {
+                rewritten = rewriteDefaultSource(rewritten);
+            }
+            if (!rewritten.equals(statements[i])) {
+                statements[i] = rewritten;
+                anyRewritten = true;
             }
         }
 
@@ -118,7 +154,7 @@ public final class RedshiftSqlInterceptor {
             return sql; // nothing matched: hand back the original instance
         }
         String joined = String.join(";", statements);
-        return unmaskStringLiterals(joined.trim(), literals);
+        return unmaskStringLiterals(joined, literals).trim();
     }
 
     private static String rewriteTableDdl(String maskedDdl) {
@@ -136,14 +172,106 @@ public final class RedshiftSqlInterceptor {
         return s;
     }
 
-    private static String maskStringLiterals(String sql, List<String> out) {
-        Matcher m = STRING_LITERAL_PATTERN.matcher(sql);
-        StringBuilder sb = new StringBuilder(sql.length());
+    private static String rewriteDefaultSource(String masked) {
+        Set<String> attrdefNames = attrdefQualifiers(masked);
+        Matcher m = ADSRC_PATTERN.matcher(masked);
+        StringBuilder sb = new StringBuilder(masked.length());
         while (m.find()) {
-            out.add(m.group());
-            m.appendReplacement(sb, Matcher.quoteReplacement(MASK_SENTINEL + (out.size() - 1) + MASK_SENTINEL));
+            String before = masked.substring(0, m.start());
+            if (m.group(1) == null && ALIAS_LEAD_PATTERN.matcher(before).find()) {
+                continue;
+            }
+            if (m.group(1) != null && !attrdefNames.contains(normalizeName(m.group(1)))) {
+                continue;
+            }
+            String qualifier = m.group(1) == null ? "" : m.group(1);
+            String replacement = "pg_catalog.pg_get_expr(" + qualifier + "adbin, " + qualifier + "adrelid)";
+            if (isWholeSelectItem(before, masked.substring(m.end()))) {
+                replacement += " AS adsrc";
+            }
+            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
         }
         m.appendTail(sb);
+        return sb.toString();
+    }
+
+    /**
+     * The qualifiers, as {@link #normalizeName} gives them, that a column of {@code pg_attrdef} can be read through
+     * in this statement: the alias a use of the table gives it, or its own names where a use has none.
+     */
+    private static Set<String> attrdefQualifiers(String masked) {
+        Set<String> names = new HashSet<>();
+        Matcher m = ATTRDEF_TABLE_PATTERN.matcher(masked);
+        while (m.find()) {
+            String alias = m.group(1);
+            if (alias != null && (alias.startsWith("\"") || !TableAliasKeywords.isKeyword(alias))) {
+                names.add(normalizeName(alias));
+            } else {
+                names.add("pg_attrdef");
+                names.add("pg_catalog.pg_attrdef");
+            }
+        }
+        return names;
+    }
+
+    /**
+     * A dotted name as PostgreSQL resolves it: a quoted part keeps its case without the quotes, an unquoted part
+     * folds to lower case.
+     */
+    private static String normalizeName(String name) {
+        Matcher part = IDENT_PATTERN.matcher(name);
+        StringJoiner joined = new StringJoiner(".");
+        while (part.find()) {
+            String text = part.group();
+            joined.add(text.startsWith("\"")
+                    ? text.substring(1, text.length() - 1).replace("\"\"", "\"")
+                    : text.toLowerCase(Locale.ROOT));
+        }
+        return joined.toString();
+    }
+
+    /**
+     * Whether the text between {@code before} and {@code after} is a select-list item on its own, so
+     * replacing it would otherwise rename the output column a client reads by name.
+     */
+    private static boolean isWholeSelectItem(String before, String after) {
+        if (!SELECT_ITEM_LEAD_PATTERN.matcher(before).find() || !SELECT_ITEM_TAIL_PATTERN.matcher(after).find()) {
+            return false;
+        }
+        Matcher tokens = CLAUSE_TOKEN_PATTERN.matcher(before);
+        List<String> found = new ArrayList<>();
+        while (tokens.find()) {
+            if (!tokens.group().startsWith("/*") && !tokens.group().startsWith("--")) {
+                found.add(tokens.group());
+            }
+        }
+        int depth = 0;
+        for (int i = found.size() - 1; i >= 0; i--) {
+            String token = found.get(i);
+            if (token.equals(")")) {
+                depth++;
+            } else if (token.equals("(")) {
+                if (depth == 0) {
+                    return false;
+                }
+                depth--;
+            } else if (depth == 0 && CLAUSE_KEYWORDS.contains(token.toUpperCase(Locale.ROOT))) {
+                return token.equalsIgnoreCase("SELECT");
+            }
+        }
+        return false;
+    }
+
+    private static String maskStringLiterals(String sql, List<String> out) {
+        StringBuilder sb = new StringBuilder(sql.length());
+        int copied = 0;
+        for (int[] span : SqlParameterParser.literalSpans(sql, SqlParameterParser.Options.REDSHIFT)) {
+            sb.append(sql, copied, span[0]);
+            out.add(sql.substring(span[0], span[1]));
+            sb.append(MASK_SENTINEL).append(out.size() - 1).append(MASK_SENTINEL);
+            copied = span[1];
+        }
+        sb.append(sql, copied, sql.length());
         return sb.toString();
     }
 

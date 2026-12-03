@@ -1,13 +1,11 @@
 package io.floci.aws.services.controltower;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.UuidShapes;
+import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.controltower.model.EnabledBaseline;
@@ -15,6 +13,10 @@ import io.floci.aws.services.controltower.model.LandingZone;
 import io.floci.aws.services.organizations.OrganizationsService;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -201,6 +203,20 @@ public class ControlTowerService {
         String operationIdentifier = UUID.randomUUID().toString();
         recordOperation(accountId, region, operationIdentifier, OP_TYPE_CREATE);
         return new CreateLandingZoneResult(arn, operationIdentifier);
+    }
+
+    /**
+     * The tags of the landing zone whose ARN is {@code arn}, held for {@code accountId} in {@code region}: read in
+     * place, a landing zone stored before storage was account-aware included, and matched on the whole ARN. Nothing is
+     * seeded here, so a Region whose landing zone was never read holds no tags. {@link ControlTowerStoredResourceArns}
+     * asks it.
+     */
+    public Map<String, String> storedLandingZoneTags(String accountId, String region, String arn) {
+        return AccountAwareStorageBackend.readInAccount(landingZoneStore, accountId, region)
+                .filter(landingZone -> arn.equals(landingZone.getArn()))
+                .map(LandingZone::getTags)
+                .<Map<String, String>>map(LinkedHashMap::new)
+                .orElse(Map.of());
     }
 
     public synchronized Map<String, String> listLandingZoneTags(String accountId, String region, String arn) {
@@ -611,7 +627,7 @@ public class ControlTowerService {
         JsonNode manifest = seedLandingZone
                 ? getOrSeedLandingZone(accountId, region).getManifest()
                 : landingZoneStore.get(region).map(LandingZone::getManifest).orElse(null);
-        return manifest != null && manifest.path("accessManagement").path("enabled").asBoolean(false);
+        return manifest != null && JsonNodes.asBoolean(manifest.path("accessManagement").path("enabled"), false);
     }
 
     private EnabledBaseline syntheticIdentityCenterBaseline(String accountId, String region) {
@@ -647,14 +663,14 @@ public class ControlTowerService {
         }
         Set<String> result = new HashSet<>();
         for (JsonNode item : value) {
-            if (!item.isTextual() || item.textValue().isBlank()) {
+            if (!item.isString() || item.stringValue(null).isBlank()) {
                 throw validation(field + " must contain strings.");
             }
             if ((field.endsWith("Identifiers") || "baselineIdentifiers".equals(field))
-                    && !isArn(item.textValue())) {
+                    && !isArn(item.stringValue(null))) {
                 throw validation(field + " must contain ARN values.");
             }
-            result.add(item.textValue());
+            result.add(item.stringValue(null));
         }
         return result;
     }
@@ -667,7 +683,7 @@ public class ControlTowerService {
         if (!value.isBoolean()) {
             throw validation(field + " must be a boolean.");
         }
-        return value.booleanValue();
+        return value.booleanValue(false);
     }
 
     private static void validateEnumValues(Set<String> values, Set<String> allowed, String field) {
@@ -681,10 +697,10 @@ public class ControlTowerService {
         if (value == null || value.isNull()) {
             return 100;
         }
-        if (!value.isIntegralNumber() || value.intValue() < 5 || value.intValue() > 100) {
+        if (!value.isIntegralNumber() || JsonNodes.intValue(value) < 5 || JsonNodes.intValue(value) > 100) {
             throw validation("maxResults must be between 5 and 100.");
         }
-        return value.intValue();
+        return JsonNodes.intValue(value);
     }
 
     private static int readLandingZoneOperationsMaxResults(JsonNode request) {
@@ -692,10 +708,10 @@ public class ControlTowerService {
         if (value == null || value.isNull()) {
             return 100;
         }
-        if (!value.isIntegralNumber() || value.intValue() < 1 || value.intValue() > 100) {
+        if (!value.isIntegralNumber() || JsonNodes.intValue(value) < 1 || JsonNodes.intValue(value) > 100) {
             throw validation("maxResults must be between 1 and 100.");
         }
-        return value.intValue();
+        return JsonNodes.intValue(value);
     }
 
     private static Set<String> readLandingZoneOperationFilter(
@@ -704,11 +720,11 @@ public class ControlTowerService {
         if (value == null || value.isNull()) {
             return Set.of();
         }
-        if (!value.isArray() || value.size() != 1 || !value.get(0).isTextual()
-                || !allowed.contains(value.get(0).textValue())) {
+        if (!value.isArray() || value.size() != 1 || !value.get(0).isString()
+                || !allowed.contains(value.get(0).stringValue(null))) {
             throw validation(field + " must contain exactly one valid value.");
         }
-        return Set.of(value.get(0).textValue());
+        return Set.of(value.get(0).stringValue(null));
     }
 
     private void recordOperation(
@@ -772,11 +788,11 @@ public class ControlTowerService {
         if (value == null || value.isNull()) {
             return 0;
         }
-        if (!value.isTextual() || value.textValue().isBlank()) {
+        if (!value.isString() || value.stringValue(null).isBlank()) {
             throw validation("nextToken must be a non-empty string.");
         }
         try {
-            int offset = Integer.parseInt(value.textValue());
+            int offset = Integer.parseInt(value.stringValue(null));
             if (offset < 0) {
                 throw validation("nextToken is invalid.");
             }
@@ -814,12 +830,12 @@ public class ControlTowerService {
         }
         // The model pins the list to exactly one element (min 1 / max 1) whose only
         // valid value is INHERITANCE_DRIFT.
-        if (array.size() != 1 || !"INHERITANCE_DRIFT".equals(array.get(0).asText())) {
+        if (array.size() != 1 || !"INHERITANCE_DRIFT".equals(JsonNodes.asText(array.get(0)))) {
             throw validation("remediationTypes must contain exactly one value: INHERITANCE_DRIFT.");
         }
         List<String> values = new ArrayList<>(array.size());
         for (JsonNode value : array) {
-            values.add(value.asText());
+            values.add(JsonNodes.asText(value));
         }
         return values;
     }
@@ -848,10 +864,10 @@ public class ControlTowerService {
 
     private static String requireText(JsonNode parent, String field) {
         JsonNode value = parent.get(field);
-        if (value == null || !value.isTextual()) {
+        if (value == null || !value.isString()) {
             throw validation(field + " must be a string.");
         }
-        return value.textValue();
+        return value.stringValue(null);
     }
 
     private static AwsException validation(String message) {

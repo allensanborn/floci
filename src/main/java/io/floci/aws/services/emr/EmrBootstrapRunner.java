@@ -15,8 +15,8 @@ import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
-import io.floci.aws.core.common.docker.LaunchedContainerAwsEnv;
 import io.floci.aws.core.common.docker.RetryingTarCopier;
+import io.floci.aws.services.common.container.LaunchedContainerAwsEnv;
 import io.floci.aws.services.emrserverless.EmrServerlessSparkRunner;
 import io.floci.aws.services.iam.model.SessionCreds;
 import io.floci.aws.services.lambda.launcher.LambdaExecutionRoleCredentials;
@@ -216,8 +216,9 @@ public class EmrBootstrapRunner implements BootstrapRunner, ContainerTeardown {
         ContainerExec.Result result;
         try (ActionOutput stdout = new ActionOutput(prefix, logged);
              ActionOutput stderr = new ActionOutput(prefix, logged)) {
-            result = ContainerExec.run(lifecycleManager.getDockerClient(), containerId,
-                    command.toArray(String[]::new), env, NO_TIMEOUT, stdout, stderr);
+            // A user's script with no timeout: its output streams on the streaming pool for as long as it runs.
+            result = ContainerExec.run(lifecycleManager.getDockerClient(), lifecycleManager.getStreamingDockerClient(),
+                    containerId, command.toArray(String[]::new), env, NO_TIMEOUT, stdout, stderr);
             if (logged) {
                 writeLogs(bootstrap, number, stdout, stderr);
             }

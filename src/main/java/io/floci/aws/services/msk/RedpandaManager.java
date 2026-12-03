@@ -1,8 +1,5 @@
 package io.floci.aws.services.msk;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -20,6 +17,9 @@ import io.floci.aws.services.msk.model.MskCluster;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -124,13 +124,7 @@ public class RedpandaManager {
      * container that failed for its own reasons.
      */
     public boolean isDockerReachable() {
-        try {
-            lifecycleManager.getDockerClient().pingCmd().exec();
-            return true;
-        } catch (Exception e) {
-            LOG.debugv("Docker daemon is not reachable: {0}", e.getMessage());
-            return false;
-        }
+        return lifecycleManager.isDockerReachable();
     }
 
     public void startContainer(MskCluster cluster) {
@@ -204,10 +198,10 @@ public class RedpandaManager {
                 : info.containerId();
         String logGroup = "/aws/msk/cluster/" + cluster.getClusterName();
         String logStream = logStreamer.generateLogStreamName(shortId);
-        String region = AwsArnUtils.regionOrDefault(cluster.getClusterArn(), regionResolver.getDefaultRegion());
+        String region = regionResolver.regionOf(cluster.getClusterArn());
 
         String account = AwsArnUtils.accountOrDefault(cluster.getClusterArn(), regionResolver.getDefaultAccountId());
-        Closeable logHandle = logStreamer.attachForAccount(
+        Closeable logHandle = logStreamer.attachPolledForAccount(
                 account, info.containerId(), logGroup, logStream, region, "msk:" + cluster.getClusterName());
         if (logHandle != null) {
             logStreams.put(clusterIdentityKey(cluster), logHandle);
@@ -244,10 +238,11 @@ public class RedpandaManager {
                 .withName(containerName)
                 .withDockerNetwork(config.services().dockerNetwork())
                 .withLogRotation()
+                .withPushedLogs()
                 .withLabels(ContainerStorageHelper.resourceIdentityLabels(
                         "msk", cluster.getClusterName(),
                         AwsArnUtils.accountOrDefault(cluster.getClusterArn(), regionResolver.getAccountId()),
-                        AwsArnUtils.regionOrDefault(cluster.getClusterArn(), regionResolver.getDefaultRegion())));
+                        regionResolver.regionOf(cluster.getClusterArn())));
 
         if (!inContainer) {
             specBuilder.withPortBinding(KAFKA_PORT, kafkaHostPort).withDynamicPort(ADMIN_PORT);
@@ -366,7 +361,7 @@ public class RedpandaManager {
 
     private String clusterStorageId(MskCluster cluster) {
         String account = AwsArnUtils.accountOrDefault(cluster.getClusterArn(), regionResolver.getDefaultAccountId());
-        String region = AwsArnUtils.regionOrDefault(cluster.getClusterArn(), regionResolver.getDefaultRegion());
+        String region = regionResolver.regionOf(cluster.getClusterArn());
         return ContainerStorageHelper.dockerName(config,
                 "msk-" + account + "-" + region + "-" + cluster.getClusterName());
     }
@@ -399,7 +394,7 @@ public class RedpandaManager {
             // Amazon MSK supports only SCRAM-SHA-512 for SCRAM authentication
             payload = objectMapper.writeValueAsBytes(Map.of(
                 "username", username, "password", password, "algorithm", "SCRAM-SHA-512"));
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new AwsException("InternalServerErrorException", "Failed to serialize SCRAM credentials.", 500);
         }
         String encodedUsername = URLEncoder.encode(username, StandardCharsets.UTF_8).replace("+", "%20");
@@ -432,7 +427,7 @@ public class RedpandaManager {
         JsonNode users;
         try {
             users = objectMapper.readTree(response.body());
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new AwsException("InternalServerErrorException", "Invalid Kafka user list response.", 500);
         }
         if (users == null || !users.isArray()) {
@@ -440,8 +435,8 @@ public class RedpandaManager {
         }
         Set<String> result = new LinkedHashSet<>();
         for (JsonNode user : users) {
-            if (user.isTextual()) {
-                result.add(user.textValue());
+            if (user.isString()) {
+                result.add(user.stringValue(null));
             }
         }
         return result;

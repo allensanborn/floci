@@ -1,13 +1,14 @@
 package io.floci.aws.services.paymentcryptography;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.paymentcryptography.crypto.DukptCrypto;
 import io.floci.aws.services.paymentcryptography.crypto.PinBlockFormat;
 import io.floci.aws.services.paymentcryptography.crypto.PinCrypto;
 import io.floci.aws.services.paymentcryptography.model.PaymentCryptographyKey;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.databind.JsonNode;
 
 import java.security.SecureRandom;
 import java.util.LinkedHashMap;
@@ -17,10 +18,10 @@ import java.util.Map;
 import static io.floci.aws.services.paymentcryptography.PaymentCryptographyAttributes.soleVariant;
 import static io.floci.aws.services.paymentcryptography.PaymentCryptographyAttributes.text;
 import static io.floci.aws.services.paymentcryptography.PaymentCryptographyKeyRules.materialHex;
-import static io.floci.aws.services.paymentcryptography.PaymentCryptographyKeyRules.requireEnabled;
 import static io.floci.aws.services.paymentcryptography.PaymentCryptographyKeyRules.requireFamily;
 import static io.floci.aws.services.paymentcryptography.PaymentCryptographyKeyRules.requireMode;
 import static io.floci.aws.services.paymentcryptography.PaymentCryptographyKeyRules.requireUsage;
+import static io.floci.aws.services.paymentcryptography.PaymentCryptographyKeyRules.requiredKey;
 
 /**
  * The PIN operations, over the Visa PVV path.
@@ -105,7 +106,7 @@ public class PaymentCryptographyPinOperations {
         String encryptionKeyIdentifier = text(request, "EncryptionKeyIdentifier");
         String verificationKeyIdentifier = text(request, "VerificationKeyIdentifier");
         refuseWrappedKey(request, "EncryptionWrappedKey");
-        PinBlockFormat format = format(text(request, "PinBlockFormat"));
+        PinBlockFormat format = verificationFormat(text(request, "PinBlockFormat"));
         String pan = requirePan(text(request, "PrimaryAccountNumber"),
                 "PrimaryAccountNumber is required for Visa PVV verification");
         requireVisaPinLength(request);
@@ -131,7 +132,7 @@ public class PaymentCryptographyPinOperations {
         requireNoDukptForAes(format, request.get("DukptAttributes"));
         requireKeyMatchesFormat(pek, format, "EncryptionKeyIdentifier");
 
-        PaymentCryptographyKey pvk = requiredKey(verificationKeyIdentifier, region);
+        PaymentCryptographyKey pvk = requiredKey(service, verificationKeyIdentifier, region);
         requireMode(pvk, "Verify", "verifying a PIN");
         requireUsage(pvk, VISA_VERIFICATION_USAGES, "verifying a PIN");
         // The Visa PVV is defined over Triple DES, so the key is one.
@@ -202,7 +203,7 @@ public class PaymentCryptographyPinOperations {
 
         PinLeg pek = resolvePinLeg(encryptionKeyIdentifier, null, region,
                 "Encrypt", "encrypting a PIN block");
-        PaymentCryptographyKey pvk = requiredKey(generationKeyIdentifier, region);
+        PaymentCryptographyKey pvk = requiredKey(service, generationKeyIdentifier, region);
         requireMode(pvk, "Generate", "generating a PIN verification value");
         requireUsage(pvk, VISA_VERIFICATION_USAGES, "generating a PIN verification value");
         // The Visa PVV is defined over Triple DES, so the key is one.
@@ -376,11 +377,7 @@ public class PaymentCryptographyPinOperations {
      */
     private PinLeg resolvePinLeg(String identifier, JsonNode dukptAttributes, String region,
                                   String mode, String what) {
-        PaymentCryptographyKey key = service.findKey(region, identifier);
-        if (key == null) {
-            throw notFound(identifier);
-        }
-        requireEnabled(key);
+        PaymentCryptographyKey key = requiredKey(service, identifier, region);
         if (dukptAttributes == null) {
             requireMode(key, mode, what);
             requireUsage(key, PIN_ENCRYPTION_USAGES, what);
@@ -452,15 +449,6 @@ public class PaymentCryptographyPinOperations {
 
     // ---- the helpers ---------------------------------------------------------
 
-    private PaymentCryptographyKey requiredKey(String identifier, String region) {
-        PaymentCryptographyKey key = service.findKey(region, identifier);
-        if (key == null) {
-            throw notFound(identifier);
-        }
-        requireEnabled(key);
-        return key;
-    }
-
     private static PaymentCryptographyKeyAlgorithm algorithmOf(PaymentCryptographyKey key) {
         PaymentCryptographyKeyAlgorithm algorithm =
                 PaymentCryptographyKeyAlgorithm.from(key.getKeyAlgorithm());
@@ -491,7 +479,7 @@ public class PaymentCryptographyPinOperations {
         if (declared == null || declared.isNull()) {
             return;
         }
-        if (!declared.isIntegralNumber() || declared.asInt() != VISA_PIN_LENGTH) {
+        if (!declared.isIntegralNumber() || JsonNodes.asInt(declared, 0) != VISA_PIN_LENGTH) {
             throw validation("Visa PVV requires a 4-digit PIN (PinDataLength 4)");
         }
     }
@@ -517,6 +505,27 @@ public class PaymentCryptographyPinOperations {
     }
 
     /**
+     * The PIN block format a verification reads.
+     *
+     * <p>The reference names the formats it supports for this operation: "AWS Payment
+     * Cryptography supports {@code ISO_Format_0} and {@code ISO_Format_3}". The format 4
+     * block is an AES block, and the reference's verification reads the Triple DES blocks, so
+     * a request that names the format 4 is refused rather than answered as if the reference
+     * read it.
+     *
+     * @param wireName the name the request carries
+     * @return the format the block is in
+     */
+    private static PinBlockFormat verificationFormat(String wireName) {
+        PinBlockFormat format = PinBlockFormat.from(wireName);
+        if (format != PinBlockFormat.ISO_FORMAT_0 && format != PinBlockFormat.ISO_FORMAT_3) {
+            throw validation("PinBlockFormat '" + wireName + "' is not a format the reference "
+                    + "verifies (ISO_FORMAT_0, ISO_FORMAT_3)");
+        }
+        return format;
+    }
+
+    /**
      * The verification key index the attributes name.
      *
      * <p>The model states that the attributes carry the index and the range it holds, and the
@@ -526,7 +535,7 @@ public class PaymentCryptographyPinOperations {
      * @return the index of the verification key
      */
     private static int pvki(JsonNode visa) {
-        return visa.path("PinVerificationKeyIndex").asInt();
+        return JsonNodes.asInt(visa.path("PinVerificationKeyIndex"), 0);
     }
 
     /**
@@ -592,10 +601,6 @@ public class PaymentCryptographyPinOperations {
 
     private static AwsException validation(String message) {
         return new AwsException("ValidationException", message, 400);
-    }
-
-    private static AwsException notFound(String identifier) {
-        return new AwsException("ResourceNotFoundException", "Key not found: " + identifier, 404);
     }
 
     /**

@@ -1,13 +1,11 @@
 package io.floci.aws.services.dms;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
+import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.dms.model.DmsResource;
 import io.floci.aws.services.dms.model.ReplicationSubnetGroup;
@@ -16,11 +14,17 @@ import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.model.Subnet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -43,7 +47,7 @@ class DmsServiceTest {
     private static final String ACCOUNT_ID = "123456789012";
     private static final String VPC_ID = "vpc-0dms";
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private DmsService service;
     private Ec2Service ec2Service;
     /** What an unfiltered DescribeSubnets returns; empty means the region has no default VPC. */
@@ -70,6 +74,9 @@ class DmsServiceTest {
         });
         RegionResolver regionResolver = mock(RegionResolver.class);
         when(regionResolver.getAccountId()).thenReturn(ACCOUNT_ID);
+        when(regionResolver.buildArn(anyString(), anyString(), anyString())).thenAnswer(invocation ->
+                "arn:aws:" + invocation.getArgument(0) + ":" + invocation.getArgument(1) + ":" + ACCOUNT_ID + ":"
+                        + invocation.getArgument(2));
         service = new DmsService(storageFactory, ec2Service, regionResolver);
     }
 
@@ -218,7 +225,7 @@ class DmsServiceTest {
         DmsResource instance = service.createReplicationInstance(instanceRequest("Default"), REGION);
 
         assertEquals("default", instance.getAttributes()
-                .path("ReplicationSubnetGroup").path("ReplicationSubnetGroupIdentifier").asText());
+                .path("ReplicationSubnetGroup").path("ReplicationSubnetGroupIdentifier").asString());
         List<ReplicationSubnetGroup> described =
                 service.describeReplicationSubnetGroups(filterRequest("default"), REGION).items();
         assertEquals(1, described.size());
@@ -715,5 +722,85 @@ class DmsServiceTest {
         subnet.setAvailabilityZone(availabilityZone);
         subnet.setRegion(REGION);
         return subnet;
+    }
+
+    /**
+     * IAM finds the DMS resource a request names by its identifier or its ARN, read in place: an endpoint's ARN, which
+     * ends in the id DMS minted, from its identifier or its ARN; a subnet group's, which ends in its identifier, from
+     * the identifier in any case. Another type, another Region or a value naming none finds nothing.
+     */
+    @Test
+    void storedArnFindsAResourceByItsIdentifierOrItsArn() {
+        ObjectNode endpoint = mapper.createObjectNode().put("EndpointIdentifier", "src-1")
+                .put("EndpointType", "source").put("EngineName", "mysql");
+        String arn = service.createEndpoint(endpoint, REGION).getAttributes().path("EndpointArn").asString();
+        service.createReplicationSubnetGroup(createRequest("Group-1", "group", "subnet-a", "subnet-b"), REGION);
+
+        assertEquals(Optional.of(arn), service.storedArn("Endpoint", "src-1", REGION));
+        assertEquals(Optional.of(arn), service.storedArn("Endpoint", arn, REGION));
+        assertEquals(Optional.of("arn:aws:dms:" + REGION + ":" + ACCOUNT_ID + ":subgrp:group-1"),
+                service.storedArn("ReplicationSubnetGroup", "GROUP-1", REGION));
+        assertEquals(Optional.empty(), service.storedArn("Endpoint", "src-2", REGION));
+        assertEquals(Optional.empty(), service.storedArn("Endpoint", "src-1", "eu-west-1"));
+        assertEquals(Optional.empty(), service.storedArn("ReplicationTask", "src-1", REGION));
+        assertEquals(Optional.empty(), service.storedArn("Certificate", "src-1", REGION));
+    }
+
+    /**
+     * IAM reads the tags DMS keeps on a resource by its ARN, in the ARN's account and Region, as a copy; an ARN of
+     * another account or Region, of a kind DMS holds none of, or naming nothing it holds has none.
+     */
+    @Test
+    void storedTagsReadTheResourceTheArnNames() {
+        ObjectNode request = createRequest("tagged", "tagged", "subnet-a", "subnet-b");
+        request.putArray("Tags").addObject().put("Key", "team").put("Value", "blue");
+        service.createReplicationSubnetGroup(request, REGION);
+        ObjectNode endpoint = mapper.createObjectNode().put("EndpointIdentifier", "tagged-endpoint")
+                .put("EndpointType", "source").put("EngineName", "mysql");
+        endpoint.putArray("Tags").addObject().put("Key", "team").put("Value", "red");
+        String endpointArn = service.createEndpoint(endpoint, REGION).getAttributes().path("EndpointArn").asString();
+        String arn = "arn:aws:dms:" + REGION + ":" + ACCOUNT_ID + ":subgrp:tagged";
+
+        assertEquals(Map.of("team", "blue"), service.storedTags(arn));
+        assertEquals(Map.of("team", "red"), service.storedTags(endpointArn));
+        service.storedTags(arn).put("forged", "yes");
+        assertEquals(Map.of("team", "blue"), service.storedTags(arn));
+        assertEquals(Map.of(), service.storedTags(arn.replace(REGION, "eu-west-1")));
+        assertEquals(Map.of(), service.storedTags(arn.replace(ACCOUNT_ID, "999999999999")));
+        assertEquals(Map.of(), service.storedTags(arn.replace(":subgrp:", ":cert:")));
+        assertEquals(Map.of(), service.storedTags(arn + "-missing"));
+        assertEquals(Map.of(), service.storedTags("not-an-arn"));
+    }
+
+    /**
+     * An endpoint stored before keys carried the account is the default account's: IAM finds it under its identifier,
+     * as the handlers load it, and leaves it under its key.
+     */
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void storedArnFindsALegacyEndpointInPlace() {
+        InMemoryStorage<String, DmsResource> raw = new InMemoryStorage<>();
+        StorageFactory legacyStorage = mock(StorageFactory.class);
+        when(legacyStorage.create(eq("dms"), anyString(), any(TypeReference.class)))
+                .thenAnswer(invocation -> AccountAwareStorageBackend.inMemory(ACCOUNT_ID));
+        AccountAwareStorageBackend<DmsResource> endpointStore = new AccountAwareStorageBackend<>(raw, null, ACCOUNT_ID);
+        when(legacyStorage.create(eq("dms"), eq("dms-endpoints.json"), any(TypeReference.class)))
+                .thenReturn((AccountAwareStorageBackend) endpointStore);
+        RegionResolver resolver = mock(RegionResolver.class);
+        when(resolver.getAccountId()).thenReturn(ACCOUNT_ID);
+        when(resolver.buildArn(anyString(), anyString(), anyString())).thenAnswer(invocation ->
+                "arn:aws:" + invocation.getArgument(0) + ":" + invocation.getArgument(1) + ":" + ACCOUNT_ID + ":"
+                        + invocation.getArgument(2));
+        DmsService withLegacy = new DmsService(legacyStorage, ec2Service, resolver);
+        String arn = withLegacy.createEndpoint(mapper.createObjectNode().put("EndpointIdentifier", "legacy-1")
+                .put("EndpointType", "source").put("EngineName", "mysql"), REGION)
+                .getAttributes().path("EndpointArn").asString();
+        String prefixed = raw.keys().iterator().next();
+        raw.put(prefixed.substring(ACCOUNT_ID.length() + 1), raw.get(prefixed).orElseThrow());
+        raw.delete(prefixed);
+        Set<String> before = Set.copyOf(raw.keys());
+
+        assertEquals(Optional.of(arn), withLegacy.storedArn("Endpoint", "legacy-1", REGION));
+        assertEquals(before, Set.copyOf(raw.keys()));
     }
 }

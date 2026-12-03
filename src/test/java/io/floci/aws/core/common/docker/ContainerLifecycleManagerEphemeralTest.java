@@ -6,7 +6,6 @@ import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.RemoveContainerCmd;
 import com.github.dockerjava.api.exception.NotFoundException;
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.services.lambda.launcher.ImageCacheService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -30,7 +29,7 @@ class ContainerLifecycleManagerEphemeralTest {
         images = mock(ImageCacheService.class);
         when(images.ensureImageExists(spec.image())).thenReturn("image-id");
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
-        manager = spy(new ContainerLifecycleManager(docker, images, mock(ContainerDetector.class), config));
+        manager = spy(new ContainerLifecycleManager(docker, docker, images, mock(ContainerDetector.class), config));
         create = mock(CreateContainerCmd.class, RETURNS_SELF);
         CreateContainerResponse response = new CreateContainerResponse();
         response.setId("owned-id");

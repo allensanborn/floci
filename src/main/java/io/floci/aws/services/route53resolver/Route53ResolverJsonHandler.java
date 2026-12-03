@@ -1,15 +1,16 @@
 package io.floci.aws.services.route53resolver;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsErrorResponse;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.Optional;
 
@@ -62,7 +63,7 @@ public class Route53ResolverJsonHandler {
                         service.deleteResolverRule(text(request, "ResolverRuleId"), region));
                 case "GetResolverRule" -> resolverRuleResponse(
                         service.getResolverRule(text(request, "ResolverRuleId"), region));
-                case "ListResolverRules" -> handleListResolverRules(region);
+                case "ListResolverRules" -> handleListResolverRules(request, region);
                 case "UpdateResolverRule" -> resolverRuleResponse(
                         service.updateResolverRule(text(request, "ResolverRuleId"), request.path("Config"), region));
 
@@ -73,6 +74,14 @@ public class Route53ResolverJsonHandler {
                 case "GetResolverRuleAssociation" -> resolverRuleAssociationResponse(
                         service.getResolverRuleAssociation(text(request, "ResolverRuleAssociationId"), region));
                 case "ListResolverRuleAssociations" -> handleListResolverRuleAssociations(region);
+
+                case "UpdateResolverDnssecConfig" -> dnssecConfigResponse(service.updateResolverDnssecConfig(
+                        request, region, accountId));
+                case "GetResolverDnssecConfig" -> dnssecConfigResponse(service.getResolverDnssecConfig(
+                        text(request, "ResourceId"), region));
+                case "ListResolverDnssecConfigs" -> Response.ok(service.listResolverDnssecConfigs(
+                        request.get("Filters"), request.get("MaxResults"), text(request, "NextToken"),
+                        region)).build();
 
                 case "TagResource" -> {
                     service.tagResource(text(request, "ResourceArn"), request.get("Tags"), region, accountId);
@@ -99,7 +108,7 @@ public class Route53ResolverJsonHandler {
 
     private String text(JsonNode request, String field) {
         JsonNode value = request == null ? null : request.get(field);
-        return value == null || value.isNull() ? null : value.asText();
+        return value == null || value.isNull() ? null : JsonNodes.asText(value);
     }
 
     // ---------- Firewall domain lists ----------
@@ -171,10 +180,10 @@ public class Route53ResolverJsonHandler {
         return Response.ok(objectMapper.createObjectNode().set("ResolverRule", rule)).build();
     }
 
-    private Response handleListResolverRules(String region) {
+    private Response handleListResolverRules(JsonNode request, String region) {
         ObjectNode result = objectMapper.createObjectNode();
         ArrayNode rules = result.putArray("ResolverRules");
-        for (ObjectNode rule : service.listResolverRules(region)) {
+        for (ObjectNode rule : service.listResolverRules(request.get("Filters"), region)) {
             rules.add(rule);
         }
         return Response.ok(result).build();
@@ -194,5 +203,9 @@ public class Route53ResolverJsonHandler {
             associations.add(association);
         }
         return Response.ok(result).build();
+    }
+
+    private Response dnssecConfigResponse(ObjectNode config) {
+        return Response.ok(objectMapper.createObjectNode().set("ResolverDNSSECConfig", config)).build();
     }
 }

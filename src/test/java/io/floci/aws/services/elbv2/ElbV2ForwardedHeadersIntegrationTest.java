@@ -4,7 +4,7 @@ import io.floci.aws.services.acm.AcmService;
 import io.floci.aws.services.acm.CertificateGenerator;
 import io.floci.aws.services.acm.model.Certificate;
 import io.floci.aws.services.acm.model.KeyAlgorithm;
-import io.floci.aws.testing.RealElbV2DataPlaneProfile;
+import io.floci.aws.testing.RdsMockProfile;
 import io.floci.aws.testutil.FreePorts;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
@@ -20,6 +20,7 @@ import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.RequestOptions;
 import io.vertx.core.http.WebSocket;
+import io.vertx.core.http.WebSocketClient;
 import io.vertx.core.http.WebSocketConnectOptions;
 import io.vertx.core.net.SocketAddress;
 import jakarta.inject.Inject;
@@ -40,6 +41,7 @@ import static io.floci.aws.testing.AlbFixtures.deleteListener;
 import static io.floci.aws.testing.AlbFixtures.deleteLoadBalancer;
 import static io.floci.aws.testing.AlbFixtures.deleteTargetGroup;
 import static io.floci.aws.testing.AlbFixtures.registerTarget;
+import static io.floci.aws.testing.AlbFixtures.withHealthCheck;
 import static io.restassured.RestAssured.given;
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.Matchers.containsString;
@@ -48,7 +50,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** What a target receives through a real listener socket, against the header tables in the ALB guide. */
 @QuarkusTest
-@TestProfile(RealElbV2DataPlaneProfile.class)
+@TestProfile(RdsMockProfile.class)
 class ElbV2ForwardedHeadersIntegrationTest {
 
     private static final String AUTH =
@@ -73,7 +75,7 @@ class ElbV2ForwardedHeadersIntegrationTest {
     @BeforeEach
     void startBackend() throws Exception {
         backend = vertx.createHttpServer()
-                .requestHandler(request -> {
+                .requestHandler(withHealthCheck(request -> {
                     if ("websocket".equalsIgnoreCase(request.getHeader("Upgrade"))) {
                         handshake.complete(MultiMap.caseInsensitiveMultiMap().addAll(request.headers()));
                         request.toWebSocket();
@@ -85,7 +87,7 @@ class ElbV2ForwardedHeadersIntegrationTest {
                             .putHeader("X-Seen-Proto", String.valueOf(request.getHeader("X-Forwarded-Proto")))
                             .putHeader("X-Seen-Port", String.valueOf(request.getHeader("X-Forwarded-Port")))
                             .end("ok");
-                })
+                }))
                 .listen(0, "127.0.0.1")
                 .toCompletionStage()
                 .toCompletableFuture()
@@ -227,9 +229,9 @@ class ElbV2ForwardedHeadersIntegrationTest {
     @Test
     void webSocketHandshakeCarriesTheForwardedHeaders() throws Exception {
         startHttpListener();
-        HttpClient client = vertx.createHttpClient();
+        WebSocketClient client = vertx.createWebSocketClient();
         try {
-            WebSocket socket = client.webSocket(new WebSocketConnectOptions()
+            WebSocket socket = client.connect(new WebSocketConnectOptions()
                             .setHost("127.0.0.1")
                             .setPort(listenerPort)
                             .setURI("/socket")

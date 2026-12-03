@@ -1,8 +1,7 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.dynamodb.DynamoDbStreamService.Settings;
@@ -16,6 +15,8 @@ import io.floci.aws.services.dynamodb.model.KeySchemaElement;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -46,7 +47,7 @@ class DynamoDbStreamLifecycleTest {
     private static final Settings EXPIRY = new Settings(1, null, true, false);
     private static final Settings RETENTION = new Settings(1, null, false, true);
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private final MovableClock clock = new MovableClock(Instant.parse("2026-11-17T12:00:00Z"));
     private final TableDefinition table = new TableDefinition("Orders",
             List.of(new KeySchemaElement("pk", "HASH")), List.of(new AttributeDefinition("pk", "S")), REGION, ACCOUNT);
@@ -346,6 +347,58 @@ class DynamoDbStreamLifecycleTest {
     }
 
     @Test
+    void aConfiguredRecordCapReplacesTheDefault() {
+        DynamoDbStreamService streams = streams(new Settings(1, null, false, false, 1500));
+        String streamArn = enable(streams);
+        String horizon = streams.getShardIterator(streamArn, DynamoDbStreamService.SHARD_ID, "TRIM_HORIZON", null);
+
+        for (int i = 0; i < 1200; i++) {
+            put(streams, "item-" + i);
+        }
+        assertEquals(1200, readAll(streams, streamArn, DynamoDbStreamService.SHARD_ID).size());
+        assertEquals(10, streams.getRecords(horizon, 10).records().size(), "nothing was trimmed under the cap");
+
+        for (int i = 1200; i < 1501; i++) {
+            put(streams, "item-" + i);
+        }
+        List<String> kept = keys(readAll(streams, streamArn, DynamoDbStreamService.SHARD_ID));
+        assertEquals(1500, kept.size());
+        assertEquals("item-1", kept.getFirst());
+        AwsException trimmed = assertThrows(AwsException.class, () -> streams.getRecords(horizon, 10));
+        assertEquals("TrimmedDataAccessException", trimmed.getErrorCode());
+    }
+
+    @Test
+    void aPageStartsAtTheCursorWhereverItSitsInTheShard() {
+        DynamoDbStreamService streams = streams(Settings.DEFAULTS);
+        String streamArn = enable(streams);
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            put(streams, "item-" + i);
+            expected.add("item-" + i);
+        }
+        List<DynamoDbStreamRecord> held = readAll(streams, streamArn, DynamoDbStreamService.SHARD_ID);
+        assertEquals(expected, keys(held));
+
+        for (int i = 0; i < held.size(); i++) {
+            String sequence = held.get(i).getSequenceNumber();
+            String at = streams.getShardIterator(streamArn, DynamoDbStreamService.SHARD_ID, "AT_SEQUENCE_NUMBER",
+                    sequence);
+            assertEquals(expected.subList(i, Math.min(i + 3, expected.size())),
+                    keys(streams.getRecords(at, 3).records()), "at record " + i);
+            String after = streams.getShardIterator(streamArn, DynamoDbStreamService.SHARD_ID,
+                    "AFTER_SEQUENCE_NUMBER", sequence);
+            assertEquals(expected.subList(i + 1, Math.min(i + 4, expected.size())),
+                    keys(streams.getRecords(after, 3).records()), "after record " + i);
+        }
+    }
+
+    @Test
+    void aStreamMustKeepAtLeastOneRecord() {
+        assertThrows(IllegalArgumentException.class, () -> new Settings(1, null, false, false, 0));
+    }
+
+    @Test
     void theRecordCapTrimsTheStreamsOldestRecordWhicheverShardHoldsIt() {
         DynamoDbStreamService streams = streams(new Settings(2, null, false, false));
         String streamArn = enable(streams);
@@ -460,7 +513,7 @@ class DynamoDbStreamLifecycleTest {
     }
 
     private static List<String> keys(List<DynamoDbStreamRecord> records) {
-        return records.stream().map(record -> record.getKeys().path("pk").path("S").asText()).toList();
+        return records.stream().map(record -> record.getKeys().path("pk").path("S").asString()).toList();
     }
 
     /** A clock the test moves by hand. */

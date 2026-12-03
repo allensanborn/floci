@@ -1,6 +1,5 @@
 package io.floci.aws.services.glue;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.EpochSeconds;
 import io.floci.aws.core.common.RegionResolver;
@@ -18,6 +17,7 @@ import io.floci.aws.services.glue.model.WorkflowRun;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -617,6 +617,9 @@ public class GlueTriggerService {
                             entry.put("StartedOn", EpochSeconds.fromInstant(crawl.startedOn()));
                             if (crawl.completedOn() != null) {
                                 entry.put("CompletedOn", EpochSeconds.fromInstant(crawl.completedOn()));
+                            }
+                            if (crawl.errorMessage() != null) {
+                                entry.put("ErrorMessage", crawl.errorMessage());
                             }
                             entry.put("LogGroup", "/aws-glue/crawlers");
                             entry.put("LogStream", name);

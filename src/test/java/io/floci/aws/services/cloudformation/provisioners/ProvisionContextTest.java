@@ -1,19 +1,23 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.lang.reflect.RecordComponent;
+import java.math.BigInteger;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -32,7 +36,7 @@ import static org.mockito.Mockito.when;
 /** The shared helpers on {@link ProvisionContext} that extracted provisioners build on. */
 class ProvisionContextTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private CloudFormationTemplateEngine engine;
 
@@ -44,7 +48,7 @@ class ProvisionContextTest {
         when(engine.resolveNode(any())).thenAnswer(i -> i.getArgument(0));
         when(engine.resolve(any())).thenAnswer(i -> {
             JsonNode node = i.getArgument(0);
-            return node == null || node.isMissingNode() || node.isNull() ? null : node.asText();
+            return node == null || node.isMissingNode() || node.isNull() ? null : JsonNodes.asText(node);
         });
     }
 
@@ -70,7 +74,8 @@ class ProvisionContextTest {
         PropertyChanges changes = PropertyChanges.between("AWS::SQS::Queue", true,
                 props("{\"A\":1}"), props("{\"A\":2}"));
         ProvisionContext original = new ProvisionContext(engine, "eu-west-1", "123456789012", "stack",
-                "old-id", event -> {}, props("{\"A\":1}"), changes);
+                "old-id", event -> {}, props("{\"A\":1}"), changes, "boundary-arn",
+                mock(CloudFormationTemplateEngine.class));
 
         for (String replacement : new String[] {"new-id", null}) {
             ProvisionContext copy = original.withPriorPhysicalId(replacement);
@@ -85,6 +90,11 @@ class ProvisionContextTest {
     }
 
     @Test
+    void aContextWithoutThePreviousDeploymentsEngineResolvesThePreviousPropertiesWithItsOwn() {
+        assertSame(engine, contextWithPriorProperties("{}").priorEngine());
+    }
+
+    @Test
     void previouslyDeclaredReadsThePreviousTemplatesProperties() {
         ProvisionContext ctx = contextWithPriorProperties("""
                 {"Declared": {"Fn::GetAtt": ["Other", "Arn"]}, "ExplicitNull": null}
@@ -96,19 +106,19 @@ class ProvisionContextTest {
     }
 
     @Test
-    void droppedPropertiesAreTheOnesThePreviousTemplateDeclaredAndThisOneLacks() {
+    void droppedChangesAreTheOnesThePreviousTemplateDeclaredAndThisOneLacks() {
         ProvisionContext ctx = contextWithPriorProperties("""
                 {"Kept": "a", "Dropped": "b", "DroppedIf": {"Fn::If": ["C", "x", "y"]}, "ExplicitNull": null}
                 """);
 
         assertEquals(Set.of("Dropped", "DroppedIf"),
-                ctx.droppedProperties(props("{\"Kept\": \"a\", \"NewOne\": \"c\"}")),
+                ctx.changes("AWS::SQS::Queue", props("{\"Kept\": \"a\", \"NewOne\": \"c\"}")).dropped(),
                 "a property the stack never declared, or declared as null, is not dropped");
-        assertEquals(Set.of("Kept", "Dropped", "DroppedIf"), ctx.droppedProperties(props("{}")));
-        assertEquals(Set.of("Kept", "Dropped", "DroppedIf"), ctx.droppedProperties(null));
+        assertEquals(Set.of("Kept", "Dropped", "DroppedIf"), ctx.changes("AWS::SQS::Queue", props("{}")).dropped());
+        assertEquals(Set.of("Kept", "Dropped", "DroppedIf"), ctx.changes("AWS::SQS::Queue", null).dropped());
     }
 
-    /** One prior/current pair for the rule that {@code changes(...).dropped()} is {@code droppedProperties}. */
+    /** One prior/current pair for the rule that {@code changes(...).dropped()} states. */
     private record DroppedCase(String label, String priorPhysicalId, String prior, String props,
                                List<String> expected) {
         @Override
@@ -121,7 +131,7 @@ class ProvisionContextTest {
         return new DroppedCase(label, "prior-id", prior, props, List.of(expected));
     }
 
-    /** Expected lists are the result of today's droppedProperties, worked out by hand from its definition. */
+    /** Expected lists are the result of the engine's dropped statement, worked out by hand from its definition. */
     static Stream<DroppedCase> droppedCases() {
         return Stream.of(
                 dropped("one name removed", "{\"A\":1,\"B\":2}", "{\"A\":1}", "B"),
@@ -144,7 +154,7 @@ class ProvisionContextTest {
 
     @ParameterizedTest
     @MethodSource("droppedCases")
-    void changesDroppedEqualsDroppedPropertiesAndTheHandWrittenSet(DroppedCase c) {
+    void changesDroppedIsTheHandWrittenSet(DroppedCase c) {
         ProvisionContext ctx = new ProvisionContext(engine, "us-east-1", "000000000000", "my-stack",
                 c.priorPhysicalId(), event -> { }, c.prior() == null ? null : props(c.prior()));
         JsonNode current = c.props() == null ? null : props(c.props());
@@ -153,8 +163,6 @@ class ProvisionContextTest {
 
         assertEquals(c.expected(), List.copyOf(viaChanges), c.label());
         assertEquals(Set.copyOf(c.expected()), viaChanges, c.label());
-        assertEquals(ctx.droppedProperties(current), viaChanges, c.label());
-        assertEquals(List.copyOf(ctx.droppedProperties(current)), List.copyOf(viaChanges), c.label());
     }
 
     @Test
@@ -217,9 +225,9 @@ class ProvisionContextTest {
         ProvisionContext create = new ProvisionContext(engine, "us-east-1", "000000000000", "my-stack", null,
                 event -> { }, props("{\"Declared\": \"value\"}"));
 
-        assertTrue(create.droppedProperties(props("{}")).isEmpty());
-        assertTrue(contextWithPriorProperties(null).droppedProperties(props("{}")).isEmpty());
-        assertTrue(context("prior-id").droppedProperties(props("{}")).isEmpty());
+        assertTrue(create.changes("AWS::SQS::Queue", props("{}")).dropped().isEmpty());
+        assertTrue(contextWithPriorProperties(null).changes("AWS::SQS::Queue", props("{}")).dropped().isEmpty());
+        assertTrue(context("prior-id").changes("AWS::SQS::Queue", props("{}")).dropped().isEmpty());
     }
 
     /** A resource the previous deployment never provisioned, such as one its Condition kept out, declared nothing. */
@@ -283,9 +291,49 @@ class ProvisionContextTest {
         assertNull(ctx.resolveOptionalInt(null, "Port"), "no properties at all");
         assertNull(ctx.resolveOptionalInt(props("{\"Port\": {\"Ref\": \"AWS::NoValue\"}}"), "Port"),
                 "an intrinsic that resolves to blank, as AWS::NoValue does");
-        for (String literal : List.of("\"\"", "\"ten\"", "\"4.5\"", "4.5", "true")) {
+        for (String literal : List.of("\"\"", "\"ten\"", "\"4.5\"", "4.5", "true", "99999999999")) {
             AwsException e = assertThrows(AwsException.class,
                     () -> ctx.resolveOptionalInt(props("{\"Port\": " + literal + "}"), "Port"), literal);
+            assertEquals("ValidationError", e.getErrorCode(), literal);
+            assertEquals("Value of property Port must be an integer.", e.getMessage(), literal);
+        }
+    }
+
+    @Test
+    void resolveOptionalWrittenKeepsALiteralBlankButNotOneAnIntrinsicResolvesTo() {
+        ProvisionContext ctx = context(null);
+        JsonNode blankParameter = props("{\"Ref\": \"Empty\"}");
+        when(engine.resolve(blankParameter)).thenReturn("");
+
+        assertEquals("Lambda", ctx.resolveOptionalWritten(props("{\"P\": \"Lambda\"}"), "P"), "a value");
+        assertEquals("", ctx.resolveOptionalWritten(props("{\"P\": \"\"}"), "P"), "a blank written into the template");
+        assertNull(ctx.resolveOptionalWritten(props("{}"), "P"), "absent");
+        assertNull(ctx.resolveOptionalWritten(props("{\"P\": null}"), "P"), "explicitly null");
+        assertNull(ctx.resolveOptionalWritten(null, "P"), "no properties at all");
+        assertNull(ctx.resolveOptionalWritten(props("{\"P\": {\"Ref\": \"AWS::NoValue\"}}"), "P"),
+                "an intrinsic that resolves to blank, as AWS::NoValue does");
+        assertNull(ctx.resolveOptionalWritten(props("{\"P\": {\"Ref\": \"Empty\"}}"), "P"),
+                "a Ref to a blank parameter, which cannot be told apart from AWS::NoValue");
+    }
+
+    @Test
+    void resolveOptionalBigIntegerReadsAnyWidthAndTakesTheAbsentRuleOfResolveOptionalInt() {
+        ProvisionContext ctx = context(null);
+        JsonNode size = props("{\"Ref\": \"Size\"}");
+        when(engine.resolve(size)).thenReturn("3");
+        Function<String, BigInteger> read = json -> ctx.resolveOptionalBigInteger(props(json), "Port");
+
+        assertEquals(BigInteger.valueOf(42), read.apply("{\"Port\": 42}"), "a number");
+        assertEquals(new BigInteger("99999999999999999999"), read.apply("{\"Port\": \" 99999999999999999999 \"}"),
+                "any width, trimmed");
+        assertEquals(BigInteger.valueOf(3), read.apply("{\"Port\": {\"Ref\": \"Size\"}}"), "an intrinsic's result");
+        assertNull(read.apply("{}"), "absent");
+        assertNull(read.apply("{\"Port\": null}"), "explicitly null");
+        assertNull(ctx.resolveOptionalBigInteger(null, "Port"), "no properties at all");
+        assertNull(read.apply("{\"Port\": {\"Ref\": \"AWS::NoValue\"}}"),
+                "an intrinsic that resolves to blank, as AWS::NoValue does");
+        for (String literal : List.of("\"\"", "\"ten\"", "\"4.5\"", "4.5", "true")) {
+            AwsException e = assertThrows(AwsException.class, () -> read.apply("{\"Port\": " + literal + "}"), literal);
             assertEquals("ValidationError", e.getErrorCode(), literal);
             assertEquals("Value of property Port must be an integer.", e.getMessage(), literal);
         }

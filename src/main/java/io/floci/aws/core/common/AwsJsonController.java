@@ -1,10 +1,5 @@
 package io.floci.aws.core.common;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
 import io.floci.aws.services.bcmpricingcalculator.BcmPricingCalculatorJsonHandler;
 import io.floci.aws.services.cloudcontrol.CloudControlJsonHandler;
 import io.floci.aws.services.cloudwatch.metrics.CloudWatchMetricsJsonHandler;
@@ -24,11 +19,20 @@ import io.floci.aws.services.timestreaminfluxdb.TimestreamInfluxDbJsonHandler;
 import io.floci.aws.services.verifiedpermissions.VerifiedPermissionsJsonHandler;
 import io.smallrye.common.annotation.RunOnVirtualThread;
 import jakarta.inject.Inject;
-import jakarta.ws.rs.*;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.HeaderParam;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectReader;
 
 /**
  * Generic dispatcher for all AWS services that use the application/x-amz-json-1.0 protocol.
@@ -115,7 +119,7 @@ public class AwsJsonController {
      */
     @POST
     @Consumes("application/json")
-    @Produces("application/json")
+    @Produces(MediaTypes.APPLICATION_JSON_UTF8)
     @RunOnVirtualThread
     public Response handlePlainJsonRequest(
             @HeaderParam("X-Amz-Target") String target,
@@ -160,7 +164,7 @@ public class AwsJsonController {
             request = body == null || body.isBlank()
                     ? objectMapper.createObjectNode()
                     : strictBodyReader.readTree(body);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             return JsonErrorResponseUtils.createSerializationErrorResponse();
         }
         // Input is always a structure: a bare null, array or scalar parses but is still a
@@ -173,39 +177,7 @@ public class AwsJsonController {
         try {
             String region = regionResolver.resolveRegion(httpHeaders);
 
-            response = switch (serviceKey) {
-                case "dynamodb" -> {
-                    if (targetMatch.prefix().startsWith("DynamoDBStreams_")) {
-                        yield dynamoDbStreamsJsonHandler.handle(action, request, region);
-                    }
-                    if (targetMatch.jsonOnly()) {
-                        yield dynamoDbJsonHandler.handleLegacy(action, request, region);
-                    }
-                    DynamoDbRequestShapes.check(action, request, body);
-                    yield dynamoDbJsonHandler.handle(action, request, region);
-                }
-                case "sqs" -> sqsJsonHandler.handle(action, request, region);
-                case "sns" -> snsJsonHandler.handle(action, request, region);
-                case "states" -> sfnJsonHandler.handle(action, request, region);
-                case "swf" -> swfJsonHandler.handle(action, request, region);
-                case "monitoring" -> targetMatch.jsonOnly()
-                        ? cloudWatchMetricsJsonHandler.handleLegacy(action, request, region)
-                        : cloudWatchMetricsJsonHandler.handle(action, request, region);
-                case "cloudcontrol" -> cloudControlJsonHandler.handle(
-                                        action, request, region, regionResolver.getAccountId());
-                case "network-firewall" -> networkFirewallJsonHandler.handle(
-                        action, request, region, regionResolver.getAccountId());
-                // The control plane of Payment Cryptography is an awsJson 1.0 service: the
-                // AWS SDK sends application/x-amz-json-1.0 and targets
-                // PaymentCryptographyControlPlane.<Operation>.
-                case "paymentcryptography" -> paymentCryptographyJsonHandler.handle(action, request, region);
-                case "marketplace" -> marketplaceJsonHandler.handle(action, request, region);
-                case "verifiedpermissions" -> verifiedPermissionsJsonHandler.handle(action, request, region);
-                case "bcm-pricing-calculator" -> bcmPricingCalculatorJsonHandler.handle(action, request, region);
-                case "timestream-influxdb" -> timestreamInfluxDbJsonHandler.handle(action, request, region);
-                case "kms" -> kmsJsonHandler.handle(action, request, region);
-                default -> null;
-            };
+            response = dispatch(targetMatch, request, region, body);
             // catalog.matchTarget is protocol-agnostic: a JSON 1.1 target
             // (e.g. AmazonSSM.*) can match here under @Consumes json-1.0.
             // Return the AWS-style unknown-operation error rather than null.
@@ -244,4 +216,43 @@ public class AwsJsonController {
         }
         return response;
     }
+    /** Dispatches an already-decoded request before HTTP-specific response encoding. */
+    Response dispatch(ServiceCatalog.TargetMatch targetMatch, JsonNode request, String region, String body) throws Exception {
+        String serviceKey = targetMatch.descriptor().externalKey();
+        String action = targetMatch.action();
+        return switch (serviceKey) {
+            case "dynamodb" -> {
+                if (targetMatch.prefix().startsWith("DynamoDBStreams_")) {
+                    yield dynamoDbStreamsJsonHandler.handle(action, request, region);
+                }
+                if (targetMatch.jsonOnly()) {
+                    yield dynamoDbJsonHandler.handleLegacy(action, request, region);
+                }
+                DynamoDbRequestShapes.check(action, request, body);
+                yield dynamoDbJsonHandler.handle(action, request, region);
+            }
+            case "sqs" -> sqsJsonHandler.handle(action, request, region);
+            case "sns" -> snsJsonHandler.handle(action, request, region);
+            case "states" -> sfnJsonHandler.handle(action, request, region);
+            case "swf" -> swfJsonHandler.handle(action, request, region);
+            case "monitoring" -> targetMatch.jsonOnly()
+                    ? cloudWatchMetricsJsonHandler.handleLegacy(action, request, region)
+                    : cloudWatchMetricsJsonHandler.handle(action, request, region);
+            case "cloudcontrol" -> cloudControlJsonHandler.handle(
+                                    action, request, region, regionResolver.getAccountId());
+            case "network-firewall" -> networkFirewallJsonHandler.handle(
+                    action, request, region, regionResolver.getAccountId());
+            // The control plane of Payment Cryptography is an awsJson 1.0 service: the
+            // AWS SDK sends application/x-amz-json-1.0 and targets
+            // PaymentCryptographyControlPlane.<Operation>.
+            case "paymentcryptography" -> paymentCryptographyJsonHandler.handle(action, request, region);
+            case "marketplace" -> marketplaceJsonHandler.handle(action, request, region);
+            case "verifiedpermissions" -> verifiedPermissionsJsonHandler.handle(action, request, region);
+            case "bcm-pricing-calculator" -> bcmPricingCalculatorJsonHandler.handle(action, request, region);
+            case "timestream-influxdb" -> timestreamInfluxDbJsonHandler.handle(action, request, region);
+            case "kms" -> kmsJsonHandler.handle(action, request, region);
+            default -> null;
+        };
+    }
+
 }

@@ -1,15 +1,16 @@
 package io.floci.aws.services.paymentcryptography;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.paymentcryptography.crypto.CvvCrypto;
 import io.floci.aws.services.paymentcryptography.model.PaymentCryptographyKey;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.Map;
 
@@ -34,7 +35,7 @@ class PaymentCryptographyCardValidationOperationsTest {
 
     private PaymentCryptographyService service;
     private PaymentCryptographyCardValidationOperations cardValidation;
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     @BeforeEach
     void setUp() {
@@ -47,7 +48,7 @@ class PaymentCryptographyCardValidationOperationsTest {
 
     /** The attributes of a card verification value: the expiry and the service code. */
     private static JsonNode cardVerificationValue1(String expiry, String serviceCode) {
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         ObjectNode value = mapper.createObjectNode();
         value.put("CardExpiryDate", expiry);
         value.put("ServiceCode", serviceCode);
@@ -91,11 +92,17 @@ class PaymentCryptographyCardValidationOperationsTest {
         PaymentCryptographyKey cvk = PaymentCryptographyTestFixtures.createKey(service, "TDES_2KEY", "TR31_C0_CARD_VERIFICATION_KEY",
                 "Generate", "Verify");
 
+        Map<String, Object> generated = cardValidation.generate(PaymentCryptographyTestFixtures.request(Map.of(
+                "KeyIdentifier", cvk.getArn(), "PrimaryAccountNumber", PAN,
+                "GenerationAttributes", cardVerificationValue1(EXPIRY, "201"))), "us-east-1");
+        String value = (String) generated.get("ValidationData");
+        String wrongValue = (value.charAt(0) - '0' + 1) % 10 + value.substring(1);
+
         AwsException refused = assertThrows(AwsException.class, () -> cardValidation.verify(
                 PaymentCryptographyTestFixtures.request(Map.of(
                         "KeyIdentifier", cvk.getArn(),
                         "PrimaryAccountNumber", PAN,
-                        "ValidationData", "999",
+                        "ValidationData", wrongValue,
                         "VerificationAttributes", cardVerificationValue1(EXPIRY, "201"))),
                 "us-east-1"));
 
@@ -270,7 +277,7 @@ class PaymentCryptographyCardValidationOperationsTest {
      * sequence number, over the given track data.
      */
     private static JsonNode dynamicCardVerificationCode(String psn, String trackData) {
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         ObjectNode value = mapper.createObjectNode();
         value.put("UnpredictableNumber", "12345678");
         value.put("PanSequenceNumber", psn);

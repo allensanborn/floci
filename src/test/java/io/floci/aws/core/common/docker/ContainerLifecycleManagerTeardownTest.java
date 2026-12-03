@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -38,7 +39,7 @@ class ContainerLifecycleManagerTeardownTest {
     void strictRemovalRetainsLogStreamForRetryWithOptionalAnonymousVolumeCleanup(boolean removeAnonymousVolumes)
             throws Exception {
         DockerClient docker = mock(DockerClient.class);
-        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, null, null, null);
+        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, docker, null, null, null);
         StopContainerCmd stop = mock(StopContainerCmd.class);
         when(docker.stopContainerCmd("retry")).thenReturn(stop);
         when(stop.withTimeout(5)).thenReturn(stop);
@@ -62,11 +63,76 @@ class ContainerLifecycleManagerTeardownTest {
         verify(logStream).close();
     }
 
+    @Test
+    void confirmedRemovalAnswersWhetherTheContainerIsGoneAndKeepsTheLogStreamUntilItIs() throws Exception {
+        DockerClient docker = mock(DockerClient.class);
+        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, docker, null, null, null);
+        StopContainerCmd stop = mock(StopContainerCmd.class);
+        when(docker.stopContainerCmd("held")).thenReturn(stop);
+        when(stop.withTimeout(5)).thenReturn(stop);
+        RemoveContainerCmd remove = mock(RemoveContainerCmd.class);
+        when(docker.removeContainerCmd("held")).thenReturn(remove);
+        when(remove.withForce(true)).thenReturn(remove);
+        doThrow(new IllegalStateException("daemon refused removal")).doNothing().when(remove).exec();
+        Closeable logStream = mock(Closeable.class);
+
+        assertFalse(manager.stopAndConfirmRemoved("held", logStream, 5, true));
+        verify(logStream, never()).close();
+        verify(remove).withRemoveVolumes(true);
+
+        assertTrue(manager.stopAndConfirmRemoved("held", logStream, 5, true));
+        verify(logStream).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"success", "stopped", "missing", "failed-stop", "failed-both", "failed-remove"})
+    void stopNotificationPrecedesRemovalAndRequiresConfirmedTermination(String outcome) throws Exception {
+        DockerClient docker = mock(DockerClient.class);
+        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, docker, null, null, null);
+        StopContainerCmd stop = mock(StopContainerCmd.class);
+        when(docker.stopContainerCmd("owned")).thenReturn(stop);
+        when(stop.withTimeout(5)).thenReturn(stop);
+        RemoveContainerCmd remove = mock(RemoveContainerCmd.class);
+        when(docker.removeContainerCmd("owned")).thenReturn(remove);
+        when(remove.withForce(true)).thenReturn(remove);
+        AtomicInteger notifications = new AtomicInteger();
+        AtomicInteger notificationsBeforeRemoval = new AtomicInteger(-1);
+        AtomicInteger notificationsBeforeClose = new AtomicInteger(-1);
+        Closeable stream = () -> notificationsBeforeClose.set(notifications.get());
+        if ("stopped".equals(outcome)) {
+            doThrow(new NotModifiedException("already stopped")).when(stop).exec();
+        } else if ("missing".equals(outcome)) {
+            doThrow(new NotFoundException("already removed")).when(stop).exec();
+        } else if ("failed-stop".equals(outcome) || "failed-both".equals(outcome)) {
+            doThrow(new IllegalStateException("stop failed")).when(stop).exec();
+        }
+        doAnswer(invocation -> {
+            notificationsBeforeRemoval.set(notifications.get());
+            if ("failed-both".equals(outcome) || "failed-remove".equals(outcome)) {
+                throw new IllegalStateException("remove failed");
+            }
+            return null;
+        }).when(remove).exec();
+
+        boolean removed = manager.stopAndConfirmRemoved("owned", stream, 5, true, notifications::incrementAndGet);
+
+        boolean removalFailed = "failed-both".equals(outcome) || "failed-remove".equals(outcome);
+        assertEquals(!removalFailed, removed);
+        assertEquals("failed-both".equals(outcome) ? 0 : 1, notifications.get());
+        int beforeRemoval = switch (outcome) {
+            case "missing" -> -1;
+            case "failed-stop", "failed-both" -> 0;
+            default -> 1;
+        };
+        assertEquals(beforeRemoval, notificationsBeforeRemoval.get());
+        assertEquals(removalFailed ? -1 : 1, notificationsBeforeClose.get());
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"strict", "strict-volumes", "best-effort", "stop-only"})
     void laterOwnedStopsReachDockerWhileEarlierRemovalsAreBlocked(String mode) throws Exception {
         DockerClient docker = mock(DockerClient.class);
-        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, null, null, null);
+        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, docker, null, null, null);
         StopContainerCmd stop = mock(StopContainerCmd.class);
         CountDownLatch ninthStop = new CountDownLatch(1);
         when(docker.stopContainerCmd(anyString())).thenReturn(stop);
@@ -139,7 +205,7 @@ class ContainerLifecycleManagerTeardownTest {
     @Test
     void aContainerThatHadAlreadyExitedCountsAsStopped() throws Exception {
         DockerClient docker = mock(DockerClient.class);
-        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, null, null, null);
+        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, docker, null, null, null);
         StopContainerCmd stop = mock(StopContainerCmd.class);
         when(docker.stopContainerCmd(anyString())).thenReturn(stop);
         when(stop.withTimeout(anyInt())).thenReturn(stop);
@@ -162,7 +228,7 @@ class ContainerLifecycleManagerTeardownTest {
     @Test
     void aStopLeavesTheContainerInPlaceAndCountsAnExitedOrMissingOneAsStopped() {
         DockerClient docker = mock(DockerClient.class);
-        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, null, null, null);
+        ContainerLifecycleManager manager = new ContainerLifecycleManager(docker, docker, null, null, null);
         StopContainerCmd stop = mock(StopContainerCmd.class);
         when(docker.stopContainerCmd(anyString())).thenReturn(stop);
         when(stop.withTimeout(anyInt())).thenReturn(stop);

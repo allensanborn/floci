@@ -13,7 +13,6 @@ import com.github.dockerjava.api.model.Capability;
 import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.core.command.WaitContainerResultCallback;
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.services.lambda.launcher.ImageCacheService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -99,6 +98,22 @@ class ContainerLifecycleManagerLabelsTest {
         assertEquals(
                 Map.of("floci", "true", "floci_emulator", "floci-aws", "floci_service", "lambda"),
                 capturedLabels(createCmd));
+    }
+
+    // Catches: a container created without being recorded, so every stream that follows it is
+    // reported as unattributed in the Docker pool line.
+    @Test
+    void createRecordsTheServiceTheContainerIsLabelledWith() {
+        stubCreateContainer();
+
+        try {
+            manager().create(specWithLabels(
+                    ContainerStorageHelper.resourceIdentityLabels("rds", "db-1", "000000000000", "us-east-1")));
+
+            assertEquals("rds", DockerContainerServices.serviceOf("container-id"));
+        } finally {
+            DockerContainerServices.forget("container-id");
+        }
     }
 
     @Test
@@ -289,7 +304,7 @@ class ContainerLifecycleManagerLabelsTest {
 
     private ContainerLifecycleManager manager() {
         return new ContainerLifecycleManager(
-                dockerClient, imageCacheService, containerDetector, config);
+                dockerClient, dockerClient, imageCacheService, containerDetector, config);
     }
 
     private static ContainerSpec specWithLabels(Map<String, String> labels) {

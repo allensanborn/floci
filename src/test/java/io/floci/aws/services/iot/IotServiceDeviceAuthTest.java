@@ -1,7 +1,7 @@
 package io.floci.aws.services.iot;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.FlociCertificateAuthority;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.Pem;
 import io.floci.aws.services.acm.CertificateGenerator;
 import io.floci.aws.services.acm.model.KeyAlgorithm;
@@ -362,7 +362,7 @@ class IotServiceDeviceAuthTest {
     @Test
     void thingTypeAndAttributesResolveForTheAttachedThing() {
         RegisteredDevice device = registeredDevice(true);
-        service.createThingType("gateway", new ObjectMapper().createObjectNode(), REGION);
+        service.createThingType("gateway", JacksonConfig.jsonMapper().createObjectNode(), REGION);
         service.createThing("gw-prod", Map.of("envType", "prod"), "gateway", REGION);
         service.createThing("gw-test", Map.of("envType", "prod"), "gateway", REGION);
         service.attachThingPrincipal("gw-prod", device.certificate().getCertificateArn(), REGION);
@@ -494,6 +494,44 @@ class IotServiceDeviceAuthTest {
         assertTrue(service.isConnectAllowedBy(List.of(policy), "sensor-1", "10.1.2.3", "iot.example.com"));
         assertFalse(service.isConnectAllowedBy(List.of(policy), "sensor-1", "127.0.0.1", "iot.example.com"));
         assertFalse(service.isConnectAllowedBy(List.of(policy), "sensor-1", "10.1.2.3", null));
+    }
+
+    @Test
+    void topicActionsAreDecidedOnTheTopicAndTopicFilterArnsWithTheThingName() {
+        RegisteredDevice device = registeredDevice(true);
+        service.createThing("sensor-1", Map.of(), REGION);
+        service.attachThingPrincipal("sensor-1", device.certificate().getCertificateArn(), REGION);
+        createAndAttach("p", "{\"Version\":\"2012-10-17\",\"Statement\":["
+                + "{\"Effect\":\"Allow\",\"Action\":[\"iot:Publish\",\"iot:Receive\"],"
+                + "\"Resource\":\"arn:aws:iot:*:*:topic/devices/${iot:Connection.Thing.ThingName}/*\"},"
+                + "{\"Effect\":\"Allow\",\"Action\":\"iot:Subscribe\","
+                + "\"Resource\":\"arn:aws:iot:*:*:topicfilter/devices/${iot:Connection.Thing.ThingName}/*\"}]}", device);
+
+        IotService.ConnectionPolicies policies = service.devicePolicies(device, "sensor-1", "127.0.0.1", null);
+
+        assertTrue(service.isAllowed(policies, "iot:Publish", "topic/devices/sensor-1/telemetry"));
+        assertTrue(service.isAllowed(policies, "iot:Receive", "topic/devices/sensor-1/telemetry"));
+        assertTrue(service.isAllowed(policies, "iot:Subscribe", "topicfilter/devices/sensor-1/#"));
+        assertFalse(service.isAllowed(policies, "iot:Publish", "topic/devices/sensor-2/telemetry"));
+        assertFalse(service.isAllowed(policies, "iot:Receive", "topic/devices/sensor-2/telemetry"));
+        assertFalse(service.isAllowed(policies, "iot:Subscribe", "topicfilter/devices/sensor-2/#"));
+        assertFalse(service.isAllowed(policies, "iot:Subscribe", "topicfilter/other/sensor-1/telemetry"));
+        assertFalse(service.isAllowed(service.devicePolicies(device, "sensor-2", "127.0.0.1", null),
+                "iot:Publish", "topic/devices/sensor-2/telemetry"), "the thing variable resolves only for the attached thing");
+    }
+
+    @Test
+    void customAuthorizerPoliciesDecideTopicActionsWithTheClientId() {
+        String policy = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\","
+                + "\"Action\":[\"iot:Publish\",\"iot:Receive\"],\"Resource\":\"arn:aws:iot:*:*:topic/clients/${iot:ClientId}/*\"}]}";
+
+        IotService.ConnectionPolicies policies = service.authorizerPolicies(List.of(policy), "browser-1", "127.0.0.1", null);
+
+        assertTrue(service.isAllowed(policies, "iot:Receive", "topic/clients/browser-1/events"));
+        assertFalse(service.isAllowed(policies, "iot:Receive", "topic/clients/browser-2/events"));
+        assertFalse(service.isAllowed(policies, "iot:Subscribe", "topicfilter/clients/browser-1/events"));
+        assertFalse(service.isAllowed(service.authorizerPolicies(List.of(), "browser-1", null, null),
+                "iot:Publish", "topic/clients/browser-1/events"), "no policy means deny");
     }
 
     private RegisteredDevice registeredDevice(boolean active) {

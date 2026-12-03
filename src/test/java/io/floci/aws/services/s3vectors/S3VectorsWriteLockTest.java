@@ -1,7 +1,7 @@
 package io.floci.aws.services.s3vectors;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.InMemoryStorage;
@@ -11,6 +11,7 @@ import io.floci.aws.services.s3vectors.model.VectorData;
 import io.floci.aws.testing.ThreadStates;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
 import java.util.Map;
@@ -178,6 +179,20 @@ class S3VectorsWriteLockTest {
         assertThrows(AwsException.class, () -> service.getVectorBucketPolicy("bucket", null, REGION));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void resourceTagMergesPreserveConcurrentTagsAndVectors(boolean copyOnAccess) throws Exception {
+        setUp(copyOnAccess);
+        createIndex();
+        String arn = service.getIndex("bucket", "index", REGION).getIndexArn();
+        overlap(() -> service.tagResource(arn, Map.of("first", "value"), REGION),
+                () -> service.tagResource(arn, Map.of("second", "value"), REGION));
+        assertEquals(Map.of("first", "value", "second", "value"), service.listTagsForResource(arn, REGION));
+        overlap(() -> service.untagResource(arn, List.of("first"), REGION), () -> putVector("stored"));
+        assertEquals(Map.of("second", "value"), service.listTagsForResource(arn, REGION));
+        assertEquals(1, service.getVectors("bucket", "index", List.of("stored"), REGION).size());
+    }
+
     private void putVector(String key) {
         service.putVectors("bucket", "index", List.of(new VectorData(key, List.of(1.0f), Map.of())), REGION);
     }
@@ -227,7 +242,9 @@ class S3VectorsWriteLockTest {
     }
 
     private static final class ParkingStorage extends InMemoryStorage<String, VectorBucket> {
-        private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        private final ObjectMapper mapper = JacksonConfig.jsonMapperBuilder()
+                .findAndAddModules()
+                .build();
         private final boolean copyOnAccess;
         private final AtomicReference<Gate> nextWrite = new AtomicReference<>();
 

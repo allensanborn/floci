@@ -1,7 +1,7 @@
 package io.floci.aws.services.datasync.model;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -24,7 +24,7 @@ public class DataSyncTask implements DataSyncTaggable {
     private JsonNode manifestConfig;
     private JsonNode taskReportConfig;
     private Instant creationTime;
-    private Map<String, String> tags = new LinkedHashMap<>();
+    private volatile Map<String, String> tags = new LinkedHashMap<>();
 
     public String getTaskArn() {
         return taskArn;

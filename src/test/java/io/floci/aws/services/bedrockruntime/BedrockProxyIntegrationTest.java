@@ -1,12 +1,8 @@
 package io.floci.aws.services.bedrockruntime;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
-import io.floci.aws.testing.BedrockProxyBackendProfile;
+import io.floci.aws.testing.SidecarContainersProfile;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import jakarta.inject.Inject;
@@ -16,6 +12,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -23,8 +23,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static io.floci.aws.testing.BedrockProxyBackendProfile.MAPPED_MODEL_ID;
-import static io.floci.aws.testing.BedrockProxyBackendProfile.PORT;
+import static io.floci.aws.testing.SidecarContainersProfile.BEDROCK_PROXY_MAPPED_MODEL_ID;
+import static io.floci.aws.testing.SidecarContainersProfile.BEDROCK_PROXY_PORT;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
@@ -41,13 +41,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * against a real (mock) OpenAI-compatible backend.
  *
  * <p>The backend, its URL, the API key and the model mapping come from
- * {@link BedrockProxyBackendProfile}, which this class shares with the other proxy classes that
+ * {@link SidecarContainersProfile}, which this class shares with the other proxy classes that
  * talk to a stand-in. That profile also turns passthrough on, which no test here reaches, since
  * every call names the mapped model id. The case with no mapping, no default model and no
  * passthrough is in {@code BedrockProxyTimeoutIntegrationTest}, where passthrough stays off.
  */
 @QuarkusTest
-@TestProfile(BedrockProxyBackendProfile.class)
+@TestProfile(SidecarContainersProfile.class)
 class BedrockProxyIntegrationTest {
 
     private static final String AUTH_HEADER =
@@ -65,7 +65,7 @@ class BedrockProxyIntegrationTest {
 
     @BeforeEach
     void setUp() throws IOException {
-        backend = HttpServer.create(new InetSocketAddress("127.0.0.1", PORT), 0);
+        backend = HttpServer.create(new InetSocketAddress("127.0.0.1", BEDROCK_PROXY_PORT), 0);
         backend.createContext("/v1/chat/completions", exchange -> {
             byte[] reqBody = exchange.getRequestBody().readAllBytes();
             received.set(new RecordedRequest(exchange.getRequestURI().getPath(), exchange.getRequestHeaders(), reqBody));
@@ -103,7 +103,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200)
             .body("output.message.role", equalTo("assistant"))
@@ -141,11 +141,11 @@ class BedrockProxyIntegrationTest {
                     .header("Authorization", AUTH_HEADER)
                     .body(request.toString())
                 .when()
-                    .post("/model/" + MAPPED_MODEL_ID + "/" + operation)
+                    .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/" + operation)
                 .then()
                     .statusCode(200);
                 JsonNode sent = objectMapper.readTree(received.get().body());
-                assertEquals(effort, sent.path("reasoning_effort").asText());
+                assertEquals(effort, sent.path("reasoning_effort").asString());
                 assertEquals(withTextFormat, sent.has("response_format"));
                 assertFalse(sent.has("outputConfig"));
                 assertFalse(sent.has("effort"));
@@ -184,15 +184,15 @@ class BedrockProxyIntegrationTest {
             .header("Authorization", AUTH_HEADER)
             .body(request.toString())
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/" + operation)
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/" + operation)
         .then()
             .statusCode(200);
 
         JsonNode responseFormat = objectMapper.readTree(received.get().body()).path("response_format");
-        assertEquals("json_schema", responseFormat.path("type").asText());
+        assertEquals("json_schema", responseFormat.path("type").asString());
         JsonNode forwarded = responseFormat.path("json_schema");
-        assertEquals("label_response", forwarded.path("name").asText());
-        assertEquals("A readiness label", forwarded.path("description").asText());
+        assertEquals("label_response", forwarded.path("name").asString());
+        assertEquals("A readiness label", forwarded.path("description").asString());
         assertFalse(forwarded.has("strict"), "Bedrock schemas must not acquire OpenAI-only strict restrictions");
         assertEquals(schema, forwarded.path("schema"));
     }
@@ -215,13 +215,13 @@ class BedrockProxyIntegrationTest {
             .header("Authorization", AUTH_HEADER)
             .body(request.toString())
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
         JsonNode sent = objectMapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
                 .readTree(received.get().body());
         assertEquals("0.1234567890123456789", sent.path("response_format").path("json_schema")
-                .path("schema").path("properties").path("value").path("const").asText());
+                .path("schema").path("properties").path("value").path("const").asString());
     }
 
     @Test
@@ -238,13 +238,13 @@ class BedrockProxyIntegrationTest {
                     "jsonSchema":{"schema":"{\\"type\\":\\"object\\"}"}}}}}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
         JsonNode format = objectMapper.readTree(received.get().body()).path("response_format").path("json_schema");
-        assertEquals("response", format.path("name").asText());
+        assertEquals("response", format.path("name").asString());
         assertFalse(format.has("description"));
-        assertEquals("object", format.path("schema").path("type").asText());
+        assertEquals("object", format.path("schema").path("type").asString());
     }
 
     @ParameterizedTest
@@ -262,7 +262,7 @@ class BedrockProxyIntegrationTest {
             .header("Authorization", AUTH_HEADER)
             .body(request.toString())
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
         JsonNode sent = objectMapper.readTree(received.get().body());
@@ -298,7 +298,7 @@ class BedrockProxyIntegrationTest {
                     {"messages":[{"role":"user","content":[{"text":"hi"}]}],"outputConfig":%s}
                     """.formatted(outputConfig))
             .when()
-                .post("/model/" + MAPPED_MODEL_ID + "/" + operation)
+                .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/" + operation)
             .then()
                 .statusCode(400)
                 .body("__type", equalTo("ValidationException"));
@@ -332,7 +332,7 @@ class BedrockProxyIntegrationTest {
                 ]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/" + operation)
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/" + operation)
         .then()
             .statusCode(200);
 
@@ -362,14 +362,14 @@ class BedrockProxyIntegrationTest {
                 ]}]}
                 """.formatted(format))
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
         JsonNode messages = objectMapper.readTree(received.get().body()).path("messages");
         assertEquals(1, messages.size());
         assertEquals("data:image/" + format + ";base64,AQID",
-                messages.get(0).path("content").get(0).path("image_url").path("url").asText());
+                messages.get(0).path("content").get(0).path("image_url").path("url").asString());
     }
 
     @ParameterizedTest
@@ -388,11 +388,11 @@ class BedrockProxyIntegrationTest {
                 ]}]}
                 """.formatted(encoded))
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
         assertEquals("data:image/png;base64," + encoded, objectMapper.readTree(received.get().body())
-                .path("messages").get(0).path("content").get(0).path("image_url").path("url").asText());
+                .path("messages").get(0).path("content").get(0).path("image_url").path("url").asString());
     }
 
     @Test
@@ -410,7 +410,7 @@ class BedrockProxyIntegrationTest {
                 ]}]}
                 """.formatted(encoded))
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(400)
             .body("__type", equalTo("ValidationException"));
@@ -440,7 +440,7 @@ class BedrockProxyIntegrationTest {
                     {"messages":[{"role":"user","content":[{"text":"Describe"},{"image":%s}]}]}
                     """.formatted(image))
             .when()
-                .post("/model/" + MAPPED_MODEL_ID + "/" + operation)
+                .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/" + operation)
             .then()
                 .statusCode(400)
                 .body("__type", equalTo("ValidationException"));
@@ -476,7 +476,7 @@ class BedrockProxyIntegrationTest {
                     ]}
                     """.formatted(content))
             .when()
-                .post("/model/" + MAPPED_MODEL_ID + "/" + operation)
+                .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/" + operation)
             .then()
                 .statusCode(400)
                 .body("__type", equalTo("ValidationException"))
@@ -509,13 +509,13 @@ class BedrockProxyIntegrationTest {
                 ]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/" + operation)
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/" + operation)
         .then()
             .statusCode(200);
         JsonNode toolMessage = objectMapper.readTree(received.get().body()).path("messages").get(1);
-        assertEquals("tool", toolMessage.path("role").asText());
-        assertEquals("call_1", toolMessage.path("tool_call_id").asText());
-        assertEquals("result\n{\"ok\":true}\ndone", toolMessage.path("content").asText());
+        assertEquals("tool", toolMessage.path("role").asString());
+        assertEquals("call_1", toolMessage.path("tool_call_id").asString());
+        assertEquals("result\n{\"ok\":true}\ndone", toolMessage.path("content").asString());
     }
 
     @Test
@@ -558,7 +558,7 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200)
             .body("output.message.role", equalTo("assistant"))
@@ -573,9 +573,9 @@ class BedrockProxyIntegrationTest {
         assertNotNull(r);
         assertEquals("Bearer test-key", r.headers().getFirst("Authorization"));
         JsonNode sentRequest = objectMapper.readTree(r.body());
-        assertEquals("claude-3-haiku", sentRequest.path("model").asText());
-        assertEquals("get_weather", sentRequest.path("tools").get(0).path("function").path("name").asText());
-        assertEquals("object", sentRequest.path("tools").get(0).path("function").path("parameters").path("type").asText());
+        assertEquals("claude-3-haiku", sentRequest.path("model").asString());
+        assertEquals("get_weather", sentRequest.path("tools").get(0).path("function").path("name").asString());
+        assertEquals("object", sentRequest.path("tools").get(0).path("function").path("parameters").path("type").asString());
     }
 
     @Test
@@ -619,7 +619,7 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200)
             .body("output.message.content[0].text", equalTo("Let me check the weather for you."))
@@ -648,7 +648,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200)
             .body("stopReason", equalTo("end_turn"))
@@ -674,7 +674,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200)
             .body("output.message.content[0].text", equalTo("array-shaped reply"));
@@ -705,7 +705,7 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
@@ -713,12 +713,12 @@ class BedrockProxyIntegrationTest {
         boolean hasAssistantToolCall = false;
         boolean hasToolResultMessage = false;
         for (JsonNode m : sentMessages) {
-            if ("assistant".equals(m.path("role").asText()) && m.path("tool_calls").isArray()
-                    && "get_weather".equals(m.path("tool_calls").get(0).path("function").path("name").asText())) {
+            if ("assistant".equals(m.path("role").asString()) && m.path("tool_calls").isArray()
+                    && "get_weather".equals(m.path("tool_calls").get(0).path("function").path("name").asString())) {
                 hasAssistantToolCall = true;
             }
-            if ("tool".equals(m.path("role").asText()) && "call_1".equals(m.path("tool_call_id").asText())
-                    && m.path("content").asText().contains("18C sunny")) {
+            if ("tool".equals(m.path("role").asString()) && "call_1".equals(m.path("tool_call_id").asString())
+                    && m.path("content").asString().contains("18C sunny")) {
                 hasToolResultMessage = true;
             }
         }
@@ -750,14 +750,14 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
         JsonNode sentMessages = objectMapper.readTree(received.get().body()).path("messages");
         JsonNode assistantMessage = null;
         for (JsonNode m : sentMessages) {
-            if ("assistant".equals(m.path("role").asText())) {
+            if ("assistant".equals(m.path("role").asString())) {
                 assistantMessage = m;
             }
         }
@@ -778,7 +778,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(424)
             .body("message", Matchers.allOf(
@@ -801,7 +801,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(424)
             .body("__type", equalTo("ModelErrorException"));
@@ -826,7 +826,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
@@ -871,13 +871,13 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
         JsonNode sentRequest = objectMapper.readTree(received.get().body());
-        assertEquals("function", sentRequest.path("tool_choice").path("type").asText());
-        assertEquals("get_weather", sentRequest.path("tool_choice").path("function").path("name").asText());
+        assertEquals("function", sentRequest.path("tool_choice").path("type").asString());
+        assertEquals("get_weather", sentRequest.path("tool_choice").path("function").path("name").asString());
     }
 
     @Test
@@ -910,12 +910,12 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
         JsonNode sentRequest = objectMapper.readTree(received.get().body());
-        assertEquals("required", sentRequest.path("tool_choice").asText());
+        assertEquals("required", sentRequest.path("tool_choice").asString());
     }
 
     @Test
@@ -947,7 +947,7 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
@@ -977,7 +977,7 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
@@ -1006,7 +1006,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
@@ -1038,7 +1038,7 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
@@ -1070,13 +1070,13 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
         JsonNode sentRequest = objectMapper.readTree(received.get().body());
-        assertEquals("</tool>", sentRequest.path("stop").get(0).asText());
-        assertEquals("STOP", sentRequest.path("stop").get(1).asText());
+        assertEquals("</tool>", sentRequest.path("stop").get(0).asString());
+        assertEquals("STOP", sentRequest.path("stop").get(1).asString());
     }
 
     @Test
@@ -1109,7 +1109,7 @@ class BedrockProxyIntegrationTest {
                 }
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse")
         .then()
             .statusCode(200);
 
@@ -1138,7 +1138,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse-stream")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse-stream")
         .then()
             .statusCode(200)
             .header("Content-Type", containsString("application/vnd.amazon.eventstream"))
@@ -1154,7 +1154,7 @@ class BedrockProxyIntegrationTest {
 
         JsonNode sentRequest = objectMapper.readTree(received.get().body());
         assertTrue(sentRequest.path("stream").asBoolean());
-        assertEquals("claude-3-haiku", sentRequest.path("model").asText());
+        assertEquals("claude-3-haiku", sentRequest.path("model").asString());
     }
 
     @Test
@@ -1178,7 +1178,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "weather in Berlin?"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse-stream")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse-stream")
         .then()
             .statusCode(200)
             .extract().body().asString();
@@ -1207,7 +1207,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse-stream")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse-stream")
         .then()
             .statusCode(200)
             .header("Content-Type", containsString("application/vnd.amazon.eventstream"))
@@ -1238,7 +1238,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse-stream")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse-stream")
         .then()
             .statusCode(200)
             .extract().body().asString();
@@ -1270,7 +1270,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse-stream")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse-stream")
         .then()
             .statusCode(200)
             .extract().body().asString();
@@ -1304,7 +1304,7 @@ class BedrockProxyIntegrationTest {
                 {"messages": [{"role": "user", "content": [{"text": "weather?"}]}]}
                 """)
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/converse-stream")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/converse-stream")
         .then()
             .statusCode(200)
             .extract().body().asString();
@@ -1323,7 +1323,7 @@ class BedrockProxyIntegrationTest {
             .header("Authorization", AUTH_HEADER)
             .body("{}")
         .when()
-            .post("/model/" + MAPPED_MODEL_ID + "/invoke")
+            .post("/model/" + BEDROCK_PROXY_MAPPED_MODEL_ID + "/invoke")
         .then()
             .statusCode(400)
             .body("__type", equalTo("ValidationException"));

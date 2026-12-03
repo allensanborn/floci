@@ -1,6 +1,4 @@
 package io.floci.aws.services.emrserverless;
-
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.CopyArchiveToContainerCmd;
@@ -10,29 +8,33 @@ import com.github.dockerjava.api.model.Container;
 import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.StreamType;
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.config.EmulatorConfig.EcsServiceConfig.ImagePullBehavior;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerExecStubs;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
-import io.floci.aws.core.common.docker.LaunchedContainerAwsEnv;
+import io.floci.aws.core.common.docker.ImagePullPolicy;
+import io.floci.aws.core.common.docker.LaunchImage;
+import io.floci.aws.services.common.container.LaunchedContainerAwsEnv;
 import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.lambda.launcher.BootstrapProcess;
-import io.floci.aws.services.lambda.launcher.ImageCacheService.LaunchImage;
 import io.floci.aws.services.lambda.launcher.LambdaExecutionRoleCredentials;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3Object;
 import io.floci.aws.testing.MutableClock;
+import io.floci.aws.testing.ParallelLocks;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatcher;
 import org.mockito.InOrder;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
@@ -46,6 +48,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -80,6 +83,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -87,9 +91,13 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(ParallelLocks.PORTS)
 class EmrServerlessSparkRunnerTest {
 
     private static final String ENDPOINT = "http://floci:4566";
+    // Where Floci reaches the driver's Spark UI once its container runs.
+    private static final ContainerLifecycleManager.EndpointInfo DRIVER_UI =
+            new ContainerLifecycleManager.EndpointInfo("127.0.0.1", 41040);
     // A cluster's storage, its HDFS running on its primary node.
     private static final SparkJobRunner.Storage STORAGE = new SparkJobRunner.Storage(
             "floci-aws-emr-j-2AXXXXXXGAPLF-home", "floci-aws-emr-j-2AXXXXXXGAPLF-mnt")
@@ -107,8 +115,21 @@ class EmrServerlessSparkRunnerTest {
     private final DockerClient docker = mock(DockerClient.class, RETURNS_DEEP_STUBS);
     private final SparkJobRunner.Progress progress = mock(SparkJobRunner.Progress.class);
     private final S3Service s3 = mock(S3Service.class);
+    // What the runner put in S3 by bucket and key, read during each put.
+    private final Map<String, byte[]> put = new HashMap<>();
     private final ContainerLogStreamer logStreamer = mock(ContainerLogStreamer.class);
     private final EcrRegistryManager ecr = mock(EcrRegistryManager.class);
+
+    EmrServerlessSparkRunnerTest() {
+        when(s3.putObjectFromStream(any(), any(), any(), any(), any())).thenAnswer(putting -> {
+            // Null as a test stubs the put over again, which calls it with its matchers.
+            InputStream body = putting.getArgument(2);
+            if (body != null) {
+                put.put(putting.getArgument(0) + "/" + putting.getArgument(1), body.readAllBytes());
+            }
+            return null;
+        });
+    }
 
     @Test
     void sparkSubmitRunsLocallyOnFlocisS3ThenTheRunsOwnSettings() {
@@ -130,6 +151,8 @@ class EmrServerlessSparkRunnerTest {
                 "--conf", "spark.hadoop.aws.glue.endpoint=http://floci:4566",
                 "--conf", "spark.hadoop.hive.metastore.glue.catalogid=123456789012",
                 "--conf", "spark.hadoop.aws.region=eu-west-1",
+                "--conf", "spark.ui.enabled=true",
+                "--conf", "spark.ui.killEnabled=false",
                 "--conf", "spark.executor.cores=4",
                 "--conf", "spark.sql.shuffle.partitions=8",
                 "--conf", "spark.executor.cores=2",
@@ -156,7 +179,7 @@ class EmrServerlessSparkRunnerTest {
                 job(List.of("s3://bucket/jobs/app.jar"), Map.of()), ENDPOINT);
 
         assertEquals("--conf", arguments.get(arguments.size() - 3));
-        assertEquals("spark.hadoop.aws.region=eu-west-1", arguments.get(arguments.size() - 2));
+        assertEquals("spark.ui.killEnabled=false", arguments.get(arguments.size() - 2));
         assertEquals("s3://bucket/jobs/app.jar", arguments.get(arguments.size() - 1));
     }
 
@@ -358,6 +381,8 @@ class EmrServerlessSparkRunnerTest {
         ContainerBuilder builder = mock(ContainerBuilder.class);
         ContainerBuilder.Builder spec = mock(ContainerBuilder.Builder.class, RETURNS_SELF);
         when(builder.newContainer(anyString())).thenReturn(spec);
+        // A network the job names is the one it resolves to.
+        when(builder.resolveDockerNetwork(Optional.of("floci-network"))).thenReturn(Optional.of("floci-network"));
 
         runner(builder).run(job(Duration.ZERO), progress);
 
@@ -408,6 +433,73 @@ class EmrServerlessSparkRunnerTest {
         assertTrue(on > 0 && arguments.indexOf("spark.ui.enabled=false") > on);
         // Its kill links, which any container on the network reaches, the driver's container turns off.
         assertFalse(arguments.contains("spark.ui.killEnabled=false"));
+    }
+
+    @Test
+    void aServerlessSparkRunsDriverHasItsUiOnAndAStepsDoesNot() {
+        List<String> arguments = EmrServerlessSparkRunner.sparkSubmitArguments(job(List.of("s3://bucket/jobs/app.jar"),
+                Map.of("spark.ui.enabled", "false")), ENDPOINT);
+
+        // Floci's comes before the run's own, which wins: the release's image turns it off.
+        int on = arguments.indexOf("spark.ui.enabled=true");
+        assertTrue(on > 0 && arguments.indexOf("spark.ui.enabled=false") > on);
+        // Its kill links, which any container on the network reaches, are off unless the run turns them on.
+        assertTrue(arguments.indexOf("spark.ui.killEnabled=false") > on);
+        assertFalse(EmrServerlessSparkRunner.sparkSubmitArguments(stepJob(Map.of()), ENDPOINT)
+                .contains("spark.ui.enabled=true"));
+        assertFalse(EmrServerlessSparkRunner.servesDriverUi(stepJob(Map.of())));
+    }
+
+    @Test
+    void aRunThatKeepsItsEventLogsHasThemInAVolumeOfItsOwnAndAStepDoesNot() {
+        ContainerBuilder builder = mock(ContainerBuilder.class);
+        ContainerBuilder.Builder spec = mock(ContainerBuilder.Builder.class, RETURNS_SELF);
+        when(builder.newContainer(anyString())).thenReturn(spec);
+        EmrServerlessSparkRunner runner = runner(builder);
+        String volume = EmrServerlessHistories.volume(config, "00f0000000000001");
+
+        runner.run(job(List.of("s3://bucket/jobs/app.jar"), Map.of()).keepingEventLogs(), progress);
+        runner.run(stepJob(Map.of()).keepingEventLogs(), progress);
+
+        // Where the release's image writes them, which its Spark History Server reads once it has ended.
+        verify(lifecycle).ensureVolume(eq(volume), argThat(labels ->
+                "00f0000000000001".equals(labels.get(ContainerStorageHelper.RESOURCE_ID_LABEL))
+                        && EmrServerlessHistories.VOLUME_COMPONENT.equals(
+                                labels.get(ContainerStorageHelper.COMPONENT_LABEL))
+                        && ContainerStorageHelper.ownerIdentity(config).equals(
+                                labels.get(ContainerStorageHelper.OWNER_LABEL))));
+        verify(spec).withNamedVolume(volume, EmrServerlessHistories.EVENT_LOGS);
+        verify(lifecycle, never()).ensureVolume(eq(EmrServerlessHistories.volume(config, "s-1A2B3C4D5E6F7")),
+                any());
+    }
+
+    @Test
+    void onTheHostsNetworkADriverServesNoUiForFloci() {
+        SparkJobRunner.Job job = job(List.of("s3://bucket/jobs/app.jar"), Map.of());
+
+        // Every driver's UI would be on the host's port, another run's among them.
+        assertFalse(EmrServerlessSparkRunner.servesDriverUi(job.onNetwork("host")));
+        assertFalse(EmrServerlessSparkRunner.servesDriverUi(job.onNetwork("container:floci")));
+        assertTrue(EmrServerlessSparkRunner.servesDriverUi(job.onNetwork(null)));
+        assertFalse(EmrServerlessSparkRunner.sparkSubmitArguments(job.onNetwork("host"), ENDPOINT)
+                .contains("spark.ui.enabled=true"));
+    }
+
+    @Test
+    void aServerlessSparkRunsDriverPublishesItsUiOnTheLoopbackInterfaceFoundWhileItRuns() {
+        ContainerBuilder builder = mock(ContainerBuilder.class);
+        ContainerBuilder.Builder spec = mock(ContainerBuilder.Builder.class, RETURNS_SELF);
+        when(builder.newContainer(anyString())).thenReturn(spec);
+        EmrServerlessSparkRunner runner = runner(builder);
+        SparkJobRunner.Job job = job(List.of("s3://bucket/jobs/app.jar"), Map.of());
+        List<Optional<ContainerLifecycleManager.EndpointInfo>> seen = new ArrayList<>();
+        doAnswer(started -> seen.add(runner.driverUi(job.runId()))).when(progress).started();
+
+        runner.run(job, progress);
+
+        verify(spec).withLoopbackPortBinding(SparkExecutors.DRIVER_UI_PORT, 0);
+        assertEquals(List.of(Optional.of(DRIVER_UI)), seen);
+        assertEquals(Optional.empty(), runner.driverUi(job.runId()));
     }
 
     @Test
@@ -593,7 +685,7 @@ class EmrServerlessSparkRunnerTest {
         // Not while the run waits for its executors, where a pull would hold up a cancel and the run's timeout.
         InOrder order = inOrder(lifecycle);
         order.verify(lifecycle).resolveImageForLaunch("public.ecr.aws/emr-serverless/spark/emr-7.5.0:latest",
-                ImagePullBehavior.PREFER_CACHED, null);
+                ImagePullPolicy.PREFER_CACHED, null);
         order.verify(lifecycle).create(any());
     }
 
@@ -604,7 +696,7 @@ class EmrServerlessSparkRunnerTest {
         when(builder.newContainer(anyString())).thenReturn(spec);
         EmrServerlessSparkRunner runner = runner(builder);
         when(lifecycle.create(any(), eq("linux/arm64"))).thenReturn("driver");
-        when(lifecycle.resolveImageForLaunch(anyString(), eq(ImagePullBehavior.PREFER_CACHED), eq("linux/arm64")))
+        when(lifecycle.resolveImageForLaunch(anyString(), eq(ImagePullPolicy.PREFER_CACHED), eq("linux/arm64")))
                 .thenAnswer(pull -> new LaunchImage(pull.getArgument(0), null));
         ContainerExecStubs.completeEveryExec(docker, "driver", 7L, "", "");
 
@@ -615,7 +707,7 @@ class EmrServerlessSparkRunnerTest {
         verify(lifecycle).create(any(), eq("linux/arm64"));
         verify(lifecycle, never()).create(any());
         verify(lifecycle).resolveImageForLaunch("public.ecr.aws/emr-serverless/spark/emr-7.5.0:latest",
-                ImagePullBehavior.PREFER_CACHED, "linux/arm64");
+                ImagePullPolicy.PREFER_CACHED, "linux/arm64");
     }
 
     @Test
@@ -628,7 +720,7 @@ class EmrServerlessSparkRunnerTest {
         when(builder.newContainer(anyString())).thenReturn(spec);
         when(builder.resolveImage(inFlocisRegistry)).thenReturn(inFlocisRegistry);
         when(ecr.rewriteImageUri(custom)).thenReturn(inFlocisRegistry);
-        when(lifecycle.resolveImageForLaunch(inFlocisRegistry, ImagePullBehavior.DEFAULT, "linux/arm64"))
+        when(lifecycle.resolveImageForLaunch(inFlocisRegistry, ImagePullPolicy.DEFAULT, "linux/arm64"))
                 .thenReturn(new LaunchImage(pulled, null));
         EmrServerlessSparkRunner runner = runner(builder);
         when(lifecycle.create(any(), eq("linux/arm64"))).thenReturn("driver");
@@ -638,7 +730,7 @@ class EmrServerlessSparkRunnerTest {
         runner.run(customImageJob(custom).withExecutors(new SparkJobRunner.Executors(2, custom, 0, 0, 0, null))
                 .withPlatform("linux/arm64"), progress);
 
-        verify(lifecycle, times(2)).resolveImageForLaunch(inFlocisRegistry, ImagePullBehavior.DEFAULT, "linux/arm64");
+        verify(lifecycle, times(2)).resolveImageForLaunch(inFlocisRegistry, ImagePullPolicy.DEFAULT, "linux/arm64");
         verify(builder).newContainer(pulled);
     }
 
@@ -669,7 +761,7 @@ class EmrServerlessSparkRunnerTest {
         when(builder.newContainer(anyString())).thenReturn(spec);
         when(builder.resolveImage(inFlocisRegistry)).thenReturn(inFlocisRegistry);
         when(ecr.rewriteImageUri(custom)).thenReturn(inFlocisRegistry);
-        when(lifecycle.resolveImageForLaunch(inFlocisRegistry, ImagePullBehavior.DEFAULT, null))
+        when(lifecycle.resolveImageForLaunch(inFlocisRegistry, ImagePullPolicy.DEFAULT, null))
                 .thenReturn(new LaunchImage("sha256:" + "5".repeat(64), null));
         EmrServerlessSparkRunner runner = runner(builder);
         ContainerExecStubs.completeEveryExec(docker, "driver", 7L, "", "");
@@ -678,7 +770,7 @@ class EmrServerlessSparkRunnerTest {
                 progress);
 
         InOrder order = inOrder(lifecycle);
-        order.verify(lifecycle).resolveImageForLaunch(inFlocisRegistry, ImagePullBehavior.DEFAULT, null);
+        order.verify(lifecycle).resolveImageForLaunch(inFlocisRegistry, ImagePullPolicy.DEFAULT, null);
         order.verify(lifecycle).create(any());
     }
 
@@ -692,7 +784,7 @@ class EmrServerlessSparkRunnerTest {
         when(builder.newContainer(anyString())).thenReturn(spec);
         when(builder.resolveImage(inFlocisRegistry)).thenReturn(inFlocisRegistry);
         when(ecr.rewriteImageUri(custom)).thenReturn(inFlocisRegistry);
-        when(lifecycle.resolveImageForLaunch(inFlocisRegistry, ImagePullBehavior.DEFAULT, null))
+        when(lifecycle.resolveImageForLaunch(inFlocisRegistry, ImagePullPolicy.DEFAULT, null))
                 .thenReturn(new LaunchImage(pulled, "sha256:" + "4".repeat(64)));
         EmrServerlessSparkRunner runner = runner(builder);
 
@@ -700,7 +792,7 @@ class EmrServerlessSparkRunnerTest {
         runner.run(customImageJob(custom), progress);
 
         // By the id each pull resolved, which a push under the same tag cannot move.
-        verify(lifecycle, times(2)).resolveImageForLaunch(inFlocisRegistry, ImagePullBehavior.DEFAULT, null);
+        verify(lifecycle, times(2)).resolveImageForLaunch(inFlocisRegistry, ImagePullPolicy.DEFAULT, null);
         verify(builder, times(2)).newContainer(pulled);
         verify(builder, never()).newContainer(custom);
     }
@@ -715,11 +807,11 @@ class EmrServerlessSparkRunnerTest {
         when(builder.newContainer(anyString())).thenReturn(spec);
         when(builder.resolveImage(anyString())).thenAnswer(resolve -> resolve.getArgument(0));
         when(ecr.rewriteImageUri(anyString())).thenAnswer(rewrite -> "localhost:5100/" + rewrite.getArgument(0));
-        when(lifecycle.resolveImageForLaunch("localhost:5100/" + driverImage, ImagePullBehavior.DEFAULT, null))
+        when(lifecycle.resolveImageForLaunch("localhost:5100/" + driverImage, ImagePullPolicy.DEFAULT, null))
                 .thenReturn(new LaunchImage("sha256:" + "1".repeat(64), "sha256:" + "a".repeat(64)));
-        when(lifecycle.resolveImageForLaunch("localhost:5100/" + executorImage, ImagePullBehavior.DEFAULT, null))
+        when(lifecycle.resolveImageForLaunch("localhost:5100/" + executorImage, ImagePullPolicy.DEFAULT, null))
                 .thenReturn(new LaunchImage("sha256:" + "2".repeat(64), "sha256:" + "b".repeat(64)));
-        when(lifecycle.resolveImageForLaunch("localhost:5100/" + builtLocally, ImagePullBehavior.DEFAULT, null))
+        when(lifecycle.resolveImageForLaunch("localhost:5100/" + builtLocally, ImagePullPolicy.DEFAULT, null))
                 .thenReturn(new LaunchImage("sha256:" + "3".repeat(64), null));
         EmrServerlessSparkRunner runner = runner(builder);
         ContainerExecStubs.completeEveryExec(docker, "driver", 7L, "", "");
@@ -1017,6 +1109,30 @@ class EmrServerlessSparkRunnerTest {
     }
 
     @Test
+    void aStepOnItsClustersYarnKeepsItsEventLogsInTheClustersHdfsUnlessItsClusterSaysOtherwise() {
+        SparkJobRunner.Job job = stepJob(Map.of("spark.eventLog.dir", "s3://logs/spark/"))
+                .onStorage(STORAGE.withYarn("ip-10-0-0-1.ec2.internal", "http://floci:4566")
+                        .withSparkHistoryServer("ip-10-0-0-1.ec2.internal"));
+
+        List<String> arguments = EmrServerlessSparkRunner.sparkSubmitArguments(job, "http://floci:4566", List.of());
+
+        // "By default, Amazon EMR stores event logs in the /var/log/spark/apps directory of HDFS", which the primary
+        // node's Spark History Server reads, and which an ended application's tracking URL leads to.
+        assertTrue(arguments.contains("spark.eventLog.enabled=true"), arguments.toString());
+        int hdfs = arguments.indexOf("spark.eventLog.dir=hdfs:///var/log/spark/apps");
+        assertTrue(hdfs > 0 && arguments.indexOf("spark.eventLog.dir=s3://logs/spark/") > hdfs, arguments.toString());
+        assertTrue(arguments.contains("spark.yarn.historyServer.address=ip-10-0-0-1.ec2.internal:18080"));
+        assertFalse(EmrServerlessSparkRunner.sparkSubmitArguments(stepJob(Map.of()), ENDPOINT).toString()
+                .contains("spark.eventLog.dir"));
+        // A cluster whose primary node runs no Spark History Server, one without Spark, keeps the image's.
+        String withoutServer = EmrServerlessSparkRunner.sparkSubmitArguments(stepJob(Map.of())
+                .onStorage(STORAGE.withYarn("ip-10-0-0-1.ec2.internal", "http://floci:4566")), ENDPOINT,
+                List.of()).toString();
+        assertFalse(withoutServer.contains("spark.eventLog") || withoutServer.contains("historyServer"),
+                withoutServer);
+    }
+
+    @Test
     void aStepNotOnYarnRunsInLocalModeWithNoneOfYarnsSettings() {
         List<String> arguments = EmrServerlessSparkRunner.sparkSubmitArguments(stepJob(Map.of()), ENDPOINT);
 
@@ -1241,6 +1357,22 @@ class EmrServerlessSparkRunnerTest {
     }
 
     @Test
+    void aHiveStepsTezLogsItsDagsToTheTimelineServerOfItsClusterWhereItsPrimaryNodeRunsOne() {
+        List<String> logged = EmrServerlessSparkRunner.hiveArguments(hiveJob(List.of("-e", "select 1"))
+                .onStorage(ON_YARN.withTimelineServer("ip-10-0-0-1.ec2.internal")), ENDPOINT, AWS_ENVIRONMENT);
+        List<String> notLogged = EmrServerlessSparkRunner.hiveArguments(
+                hiveJob(List.of("-e", "select 1")).onStorage(ON_YARN), ENDPOINT, AWS_ENVIRONMENT);
+
+        for (String setting : List.of(
+                "tez.history.logging.service.class=org.apache.tez.dag.history.logging.ats.ATSHistoryLoggingService",
+                "yarn.timeline-service.enabled=true",
+                "yarn.timeline-service.hostname=ip-10-0-0-1.ec2.internal")) {
+            assertTrue(logged.contains(setting), setting + " in " + logged);
+            assertFalse(notLogged.contains(setting), setting + " in " + notLogged);
+        }
+    }
+
+    @Test
     void aHiveStepOnItsClustersYarnRunsStockTezThereInPlaceOfEmrServerlesssPlugins() {
         List<String> arguments = EmrServerlessSparkRunner.hiveArguments(
                 hiveJob(List.of("-e", "select 1")).onStorage(ON_YARN), ENDPOINT, AWS_ENVIRONMENT);
@@ -1329,6 +1461,12 @@ class EmrServerlessSparkRunnerTest {
     void yarnsJavaOptionsOpenWhatHadoopReachesInto() {
         assertTrue(EmrServerlessSparkRunner.yarnJavaOptions().startsWith("--add-opens=java.base/java.lang=ALL-UNNAMED "));
         assertTrue(EmrServerlessSparkRunner.yarnJavaOptions().endsWith("--add-opens=java.base/sun.util.calendar=ALL-UNNAMED"));
+    }
+
+    @Test
+    void javaBaseOpensOpensEachPackageToTheClassPath() {
+        assertEquals("--add-opens=java.base/java.util.jar=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED",
+                EmrServerlessSparkRunner.javaBaseOpens(List.of("java.util.jar", "java.io")));
     }
 
     @Test
@@ -1475,7 +1613,7 @@ class EmrServerlessSparkRunnerTest {
         // The Management Guide's bootstrap action, which tells the primary node from the others.
         String guide = "if grep isMaster " + instance + " | grep false > /dev/null; then echo other;"
                 + " else echo primary; fi";
-        ObjectMapper json = new ObjectMapper();
+        ObjectMapper json = JacksonConfig.jsonMapper();
         for (String role : List.of("MASTER", "CORE", "TASK")) {
             ProcessBuilder shell = new ProcessBuilder("bash", "-c", script + "\n" + guide);
             shell.environment().put("FLOCI_INSTANCE_ROLE", role);
@@ -1486,7 +1624,7 @@ class EmrServerlessSparkRunnerTest {
             assertEquals("{\"isMaster\": " + "MASTER".equals(role) + "}\n", Files.readString(instance));
             assertEquals("{\"instanceRole\": \"" + role + "\"}\n", Files.readString(extra));
             // AWS's Knowledge Center reads it with jq and compares it, lowercased, with master, core and task.
-            assertEquals(role.toLowerCase(Locale.ROOT), json.readTree(extra.toFile()).path("instanceRole").asText()
+            assertEquals(role.toLowerCase(Locale.ROOT), json.readTree(extra.toFile()).path("instanceRole").asString()
                     .toLowerCase(Locale.ROOT));
             assertEquals(PosixFilePermissions.fromString("rw-r--r--"), Files.getPosixFilePermissions(instance));
         }
@@ -2262,11 +2400,13 @@ class EmrServerlessSparkRunnerTest {
     private EmrServerlessSparkRunner runner(ContainerBuilder builder) {
         when(lifecycle.getDockerClient()).thenReturn(docker);
         when(lifecycle.create(any())).thenReturn("driver");
+        when(lifecycle.startCreated(eq("driver"), any())).thenReturn(new ContainerLifecycleManager.ContainerInfo(
+                "driver", Map.of(SparkExecutors.DRIVER_UI_PORT, DRIVER_UI)));
         when(docker.inspectContainerCmd("driver").exec().getState().getRunning()).thenReturn(false);
         when(docker.inspectContainerCmd("driver").exec().getState().getExitCodeLong()).thenReturn(0L);
         when(awsEnv.flociEndpoint()).thenReturn(ENDPOINT);
         // An image pulled only when missing is there, by its own name.
-        when(lifecycle.resolveImageForLaunch(anyString(), eq(ImagePullBehavior.PREFER_CACHED), isNull()))
+        when(lifecycle.resolveImageForLaunch(anyString(), eq(ImagePullPolicy.PREFER_CACHED), isNull()))
                 .thenAnswer(pull -> new LaunchImage(pull.getArgument(0), null));
         return new EmrServerlessSparkRunner(builder, lifecycle, logStreamer, awsEnv,
                 mock(LambdaExecutionRoleCredentials.class), s3, ecr, config, new MutableClock(), Duration.ZERO);
@@ -2285,11 +2425,11 @@ class EmrServerlessSparkRunnerTest {
                 });
     }
 
-    // The object the runner put at key, gunzipped.
+    // The object the runner put at key, gunzipped; read as S3 reads it, during the put, the runner closing its stream
+    // after.
     private String written(String bucket, String key) throws IOException {
-        ArgumentCaptor<InputStream> data = ArgumentCaptor.forClass(InputStream.class);
-        verify(s3).putObjectFromStream(eq(bucket), eq(key), data.capture(), eq("application/x-gzip"), eq(Map.of()));
-        try (GZIPInputStream gunzip = new GZIPInputStream(data.getValue())) {
+        verify(s3).putObjectFromStream(eq(bucket), eq(key), any(), eq("application/x-gzip"), eq(Map.of()));
+        try (GZIPInputStream gunzip = new GZIPInputStream(new ByteArrayInputStream(put.get(bucket + "/" + key)))) {
             return new String(gunzip.readAllBytes(), StandardCharsets.UTF_8);
         }
     }

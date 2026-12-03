@@ -1,9 +1,7 @@
 package io.floci.aws.services.paymentcryptography;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.paymentcryptography.crypto.DukptCrypto;
@@ -12,6 +10,9 @@ import io.floci.aws.services.paymentcryptography.crypto.PinCrypto;
 import io.floci.aws.services.paymentcryptography.model.PaymentCryptographyKey;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.security.SecureRandom;
 import java.util.HexFormat;
@@ -48,7 +49,7 @@ class PaymentCryptographyPinOperationsTest {
 
     private PaymentCryptographyPinOperations pin;
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     @BeforeEach
     void setUp() {
@@ -83,7 +84,7 @@ class PaymentCryptographyPinOperationsTest {
     }
 
     private static JsonNode request(Map<String, Object> members) {
-        ObjectNode node = new ObjectMapper().createObjectNode();
+        ObjectNode node = JacksonConfig.jsonMapper().createObjectNode();
         members.forEach((name, value) -> {
             if (value instanceof JsonNode json) {
                 node.set(name, json);
@@ -97,7 +98,7 @@ class PaymentCryptographyPinOperationsTest {
     }
 
     private static JsonNode nested(String member, String... pairs) {
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         ObjectNode node = mapper.createObjectNode();
         for (int i = 0; i < pairs.length; i += 2) {
             node.put(pairs[i], pairs[i + 1]);
@@ -108,7 +109,7 @@ class PaymentCryptographyPinOperationsTest {
     }
 
     private static JsonNode visaPin(int pvki) {
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         ObjectNode visa = mapper.createObjectNode();
         visa.put("PinVerificationKeyIndex", pvki);
         ObjectNode outer = mapper.createObjectNode();
@@ -117,7 +118,7 @@ class PaymentCryptographyPinOperationsTest {
     }
 
     private static JsonNode visaPin(int pvki, String value) {
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         ObjectNode visa = mapper.createObjectNode();
         visa.put("PinVerificationKeyIndex", pvki);
         visa.put("VerificationValue", value);
@@ -157,7 +158,7 @@ class PaymentCryptographyPinOperationsTest {
     }
 
     private static JsonNode visaPinVerificationValue(String block) {
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         ObjectNode value = mapper.createObjectNode();
         value.put("EncryptedPinBlock", block);
         value.put("PinVerificationKeyIndex", 1);
@@ -200,6 +201,29 @@ class PaymentCryptographyPinOperationsTest {
                 "us-east-1");
         assertEquals(pek.getArn(), verified.get("EncryptionKeyArn"));
         assertEquals(pvk.getArn(), verified.get("VerificationKeyArn"));
+    }
+
+    @Test
+    void aBlockInAFormatTheReferenceDoesNotVerifyIsRefused() {
+        // The reference names the formats it verifies: "AWS Payment Cryptography supports
+        // ISO_Format_0 and ISO_Format_3". The format 4 block is an AES block, and the
+        // verification reads the Triple DES blocks, so a request that names another format
+        // is refused rather than answered as if the reference read it.
+        PaymentCryptographyKey pek = pinEncryptionKey();
+        PaymentCryptographyKey pvk = visaVerificationKey();
+        for (String format : new String[] {"ISO_FORMAT_4", "ISO_FORMAT_1"}) {
+            AwsException refused = assertThrows(AwsException.class,
+                    () -> pin.verifyPinData(request(Map.of(
+                            "EncryptionKeyIdentifier", pek.getArn(),
+                            "VerificationKeyIdentifier", pvk.getArn(),
+                            "PinBlockFormat", format,
+                            "PrimaryAccountNumber", PAN,
+                            "EncryptedPinBlock", "00000000000000000000000000000000",
+                            "VerificationAttributes", visaPin(1, "1234"))),
+                            "us-east-1"));
+            assertEquals("ValidationException", refused.getErrorCode());
+            assertTrue(refused.getMessage().contains("ISO_FORMAT_0"), refused.getMessage());
+        }
     }
 
     @Test
@@ -379,7 +403,7 @@ class PaymentCryptographyPinOperationsTest {
         // The Visa PIN verification value is computed under a Visa PIN verification key, and
         // the usage is what says which key that is.
         PaymentCryptographyKey pek = pinEncryptionKey();
-        PaymentCryptographyKey pvk = createKey("TDES_2KEY", "TR31_P1_PIN_GENERATION_KEY",
+        PaymentCryptographyKey pvk = createKey("TDES_2KEY", "TR31_C0_CARD_VERIFICATION_KEY",
                 "Generate", "Verify");
         AwsException refused = assertThrows(AwsException.class,
                 () -> pin.generatePinData(request(Map.of(

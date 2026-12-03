@@ -1,14 +1,15 @@
 package io.floci.aws.services.ecs;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.ecs.container.HostVolumePolicy;
 import io.floci.aws.services.ecs.model.RegisterTaskDefinitionRequest;
 import io.floci.aws.services.ecs.model.TaskDefinition;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
 
@@ -28,7 +29,7 @@ class EcsJsonHandlerVolumesFromTest {
 
     @BeforeEach
     void setUp() {
-        objectMapper = new ObjectMapper();
+        objectMapper = JacksonConfig.jsonMapper();
         EcsService service = mock(EcsService.class);
         when(service.registerTaskDefinition(any(RegisterTaskDefinitionRequest.class), anyString()))
                 .thenAnswer(invocation -> {
@@ -69,13 +70,13 @@ class EcsJsonHandlerVolumesFromTest {
         JsonNode app = objectMapper.valueToTree(response.getEntity())
                 .path("taskDefinition").path("containerDefinitions").get(1);
 
-        assertEquals("source", app.path("volumesFrom").get(0).path("sourceContainer").asText());
+        assertEquals("source", app.path("volumesFrom").get(0).path("sourceContainer").asString());
         assertTrue(app.path("volumesFrom").get(0).path("readOnly").asBoolean());
         assertFalse(app.path("volumesFrom").get(1).path("readOnly").asBoolean());
     }
 
     @Test
-    void containerDefinitionOmitsVolumesFromWhenNotProvided() throws Exception {
+    void containerDefinitionReadsBackAnEmptyVolumesFromWhenNotProvided() throws Exception {
         JsonNode request = objectMapper.readTree("""
                 {
                   "family": "plain-family",
@@ -89,6 +90,10 @@ class EcsJsonHandlerVolumesFromTest {
         JsonNode app = objectMapper.valueToTree(response.getEntity())
                 .path("taskDefinition").path("containerDefinitions").get(0);
 
-        assertTrue(app.path("volumesFrom").isMissingNode());
+        // The parser always sets volumesFrom, and the register-task-definition guide example
+        // carries it back as [] for a container without one, so an omitted field reads back as
+        // an empty array rather than staying absent.
+        JsonNode volumesFrom = app.path("volumesFrom");
+        assertTrue(volumesFrom.isArray() && volumesFrom.isEmpty());
     }
 }

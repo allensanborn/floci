@@ -1,10 +1,11 @@
 package io.floci.aws.core.common;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.ws.rs.container.ContainerRequestContext;
+import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -98,6 +99,15 @@ final class TagOnCreate {
     static Optional<Tagging> ofBody(String operation, JsonNode body) {
         TagOnCreateMembers.Entry entry = TagOnCreateMembers.of(operation);
         return entry == null ? Optional.empty() : of(operation, entry, Map.of(), body);
+    }
+
+    /**
+     * As {@link #of(String, ContainerRequestContext)}, for a Query request an operation reads itself from its form (an
+     * AssumeRole whose role's trust policy STS evaluates).
+     */
+    static Optional<Tagging> ofForm(String operation, Map<String, String> form) {
+        TagOnCreateMembers.Entry entry = TagOnCreateMembers.of(operation);
+        return entry == null ? Optional.empty() : of(operation, entry, form, null);
     }
 
     private static Optional<Tagging> of(String operation, TagOnCreateMembers.Entry entry, Map<String, String> form,
@@ -226,7 +236,7 @@ final class TagOnCreate {
                     continue;
                 }
                 JsonNode key = field(tag, member.key() == null ? "key" : member.key());
-                tags.put(key == null || key.isNull() ? "" : key.asText(),
+                tags.put(key == null || key.isNull() ? "" : JsonNodes.asText(key),
                         text(field(tag, member.value() == null ? "value" : member.value())));
             }
             // An object's members are a map's tags, a set of their own: in one with its elements, a member named as
@@ -234,7 +244,7 @@ final class TagOnCreate {
             if (value.isObject()) {
                 Map<String, String> map = asMap.computeIfAbsent(type, ignored -> new LinkedHashMap<>());
                 value.properties().forEach(tag -> map.put(tag.getKey(), tag.getValue().isNull() ? ""
-                        : tag.getValue().asText()));
+                        : JsonNodes.asText(tag.getValue())));
             }
             return;
         }
@@ -243,7 +253,7 @@ final class TagOnCreate {
             for (JsonNode element : value) {
                 JsonNode kind = member.resourceType() == null ? null : field(element, member.resourceType());
                 anySpelling(field(element, next), member, index + 1,
-                        kind != null && kind.isTextual() ? kind.asText() : type, asTags, asMap);
+                        kind != null && kind.isString() ? JsonNodes.asText(kind) : type, asTags, asMap);
             }
         } else if (value.isObject()) {
             anySpelling(field(step(value, steps.get(index)), next), member, index + 1, type, asTags, asMap);
@@ -257,7 +267,7 @@ final class TagOnCreate {
 
     /** A tag's value as text, empty when it has none. */
     private static String text(JsonNode value) {
-        return value == null || value.isNull() ? "" : value.asText();
+        return value == null || value.isNull() ? "" : JsonNodes.asText(value);
     }
 
     /** The object's member {@code name} in any case; null for no such member, or no object. */
@@ -317,9 +327,10 @@ final class TagOnCreate {
      */
     private static List<Reading> readings(String operation, TagOnCreateMembers.Member member, boolean ec2) {
         PassedRoleMembers.Step first = member.querySteps().getFirst();
-        // IamQueryHandler reads every list it serves through AwsQueryLists, so this reads the member the table
-        // names by that same rule rather than restating it: nothing here to keep in step with that handler.
-        if (operation.startsWith("iam:")) {
+        // IamQueryHandler reads every list it serves through AwsQueryLists, and StsQueryHandler its tags, so this
+        // reads the member the table names by that same rule rather than restating it: nothing here to keep in step
+        // with either handler.
+        if (operation.startsWith("iam:") || operation.startsWith("sts:")) {
             return List.of(sharedReader(member, first.name()));
         }
         return switch (operation.substring(0, operation.indexOf(':') + 1) + first.name()) {
@@ -396,20 +407,19 @@ final class TagOnCreate {
                 }
             }
             // The members AwsQueryLists reads, so a handler that reads a list through it needs nothing modelled
-            // here: the spellings it accepts and the indices it takes are read from the one rule both follow.
+            // here: the spellings it accepts and the indices it takes are read from the one rule both follow, in the
+            // order of their indices as it gives them, so a key sent twice keeps the value the handler keeps.
             case AS_THE_SHARED_READER -> {
                 for (String prefix : reading.prefixes()) {
                     Pattern members = AwsQueryLists.memberKeys(prefix, null);
                     String suffix = "." + reading.key();
-                    form.forEach((parameter, key) -> {
-                        if (key == null || !parameter.endsWith(suffix)) {
-                            return;
-                        }
-                        String numbered = parameter.substring(0, parameter.length() - suffix.length());
-                        if (members.matcher(numbered).matches()) {
-                            tags.put(key, form.getOrDefault(numbered + "." + reading.value(), ""));
-                        }
-                    });
+                    form.keySet().stream()
+                            .filter(parameter -> parameter.endsWith(suffix) && form.get(parameter) != null)
+                            .map(parameter -> parameter.substring(0, parameter.length() - suffix.length()))
+                            .filter(numbered -> members.matcher(numbered).matches())
+                            .sorted(Comparator.comparingInt(AwsQueryLists::memberIndex))
+                            .forEach(numbered -> tags.put(form.get(numbered + suffix),
+                                    form.getOrDefault(numbered + "." + reading.value(), "")));
                 }
             }
             case EITHER_AT_EACH -> {
@@ -446,16 +456,16 @@ final class TagOnCreate {
                 for (JsonNode tag : value) {
                     JsonNode key = tag.get(member.key());
                     if (key != null && key.isValueNode() && !key.isNull()) {
-                        tags.put(key.asText(), text(tag.get(member.value())));
+                        tags.put(JsonNodes.asText(key), text(tag.get(member.value())));
                     }
                 }
             } else if (step.into() == PassedRoleMembers.Into.MAP && value != null && value.isObject()) {
                 value.properties().forEach(tag -> tags.put(tag.getKey(), tag.getValue().isNull() ? ""
-                        : tag.getValue().asText()));
+                        : JsonNodes.asText(tag.getValue())));
             }
             return;
         }
-        if (value == null || !value.isContainerNode()) {
+        if (value == null || !value.isContainer()) {
             return;
         }
         String next = steps.get(index + 1).name();
@@ -467,7 +477,7 @@ final class TagOnCreate {
                     for (JsonNode element : value) {
                         JsonNode kind = member.resourceType() == null ? null : element.get(member.resourceType());
                         collect(element.get(next), member, index + 1,
-                                kind != null && kind.isTextual() ? kind.asText() : type, byType);
+                                kind != null && kind.isString() ? JsonNodes.asText(kind) : type, byType);
                     }
                 }
             }
@@ -513,6 +523,13 @@ final class TagOnCreate {
             contexts.add(requestTagContext(set));
         }
         return contexts;
+    }
+
+    /**
+     * {@code tags} as the keys a request passing them carries, {@code aws:RequestTag/<key>} and {@code aws:TagKeys}.
+     */
+    static Map<String, List<String>> requestTagContext(Map<String, String> tags) {
+        return requestTagContext(new TagSet(null, tags));
     }
 
     private static Map<String, List<String>> requestTagContext(TagSet set) {

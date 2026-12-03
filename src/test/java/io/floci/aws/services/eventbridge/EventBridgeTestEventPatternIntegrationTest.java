@@ -778,6 +778,78 @@ class EventBridgeTestEventPatternIntegrationTest {
     }
 
     @Test
+    void anythingButWildcardMatchesATopLevelStepFunctionsExecution() {
+        given()
+            .contentType(EVENT_BRIDGE_CONTENT_TYPE)
+            .header("X-Amz-Target", TARGET)
+            .body("""
+                {
+                    "EventPattern": "{\\"source\\":[\\"aws.states\\"],\\"detail\\":{\\"executionArn\\":[{\\"anything-but\\":{\\"wildcard\\":\\"*:execution:*/*\\"}}]}}",
+                    "Event": "{\\"source\\":\\"aws.states\\",\\"detail-type\\":\\"Step Functions Execution Status Change\\",\\"detail\\":{\\"status\\":\\"SUCCEEDED\\",\\"executionArn\\":\\"arn:aws:states:us-east-1:000000000000:execution:main-probe:abc\\"}}"
+                }
+                """)
+        .when()
+            .post("/")
+        .then()
+            .statusCode(200)
+            .body("Result", equalTo(true));
+    }
+
+    @Test
+    void anythingButWildcardExcludesADistributedMapChildExecution() {
+        given()
+            .contentType(EVENT_BRIDGE_CONTENT_TYPE)
+            .header("X-Amz-Target", TARGET)
+            .body("""
+                {
+                    "EventPattern": "{\\"source\\":[\\"aws.states\\"],\\"detail\\":{\\"executionArn\\":[{\\"anything-but\\":{\\"wildcard\\":\\"*:execution:*/*\\"}}]}}",
+                    "Event": "{\\"source\\":\\"aws.states\\",\\"detail-type\\":\\"Step Functions Execution Status Change\\",\\"detail\\":{\\"status\\":\\"SUCCEEDED\\",\\"executionArn\\":\\"arn:aws:states:us-east-1:000000000000:execution:main-probe/mapRun1:abc\\"}}"
+                }
+                """)
+        .when()
+            .post("/")
+        .then()
+            .statusCode(200)
+            .body("Result", equalTo(false));
+    }
+
+    @Test
+    void wildcardMatchesAnS3ObjectKey() {
+        given()
+            .contentType(EVENT_BRIDGE_CONTENT_TYPE)
+            .header("X-Amz-Target", TARGET)
+            .body("""
+                {
+                    "EventPattern": "{\\"source\\":[\\"aws.s3\\"],\\"detail-type\\":[\\"Object Created\\"],\\"detail\\":{\\"object\\":{\\"key\\":[{\\"wildcard\\":\\"templates/*/v*/.switchboard.yaml\\"}]}}}",
+                    "Event": "{\\"source\\":\\"aws.s3\\",\\"detail-type\\":\\"Object Created\\",\\"detail\\":{\\"bucket\\":{\\"name\\":\\"registry\\"},\\"object\\":{\\"key\\":\\"templates/app/v1.0.0/.switchboard.yaml\\"}}}"
+                }
+                """)
+        .when()
+            .post("/")
+        .then()
+            .statusCode(200)
+            .body("Result", equalTo(true));
+    }
+
+    @Test
+    void wildcardNoMatchOnAnS3ObjectKey() {
+        given()
+            .contentType(EVENT_BRIDGE_CONTENT_TYPE)
+            .header("X-Amz-Target", TARGET)
+            .body("""
+                {
+                    "EventPattern": "{\\"source\\":[\\"aws.s3\\"],\\"detail-type\\":[\\"Object Created\\"],\\"detail\\":{\\"object\\":{\\"key\\":[{\\"wildcard\\":\\"templates/*/v*/.switchboard.yaml\\"}]}}}",
+                    "Event": "{\\"source\\":\\"aws.s3\\",\\"detail-type\\":\\"Object Created\\",\\"detail\\":{\\"bucket\\":{\\"name\\":\\"registry\\"},\\"object\\":{\\"key\\":\\"templates/app/v1.0.0/assets/index.js\\"}}}"
+                }
+                """)
+        .when()
+            .post("/")
+        .then()
+            .statusCode(200)
+            .body("Result", equalTo(false));
+    }
+
+    @Test
     void missingEventRejected() {
         given()
             .contentType(EVENT_BRIDGE_CONTENT_TYPE)

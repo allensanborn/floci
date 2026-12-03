@@ -1,12 +1,13 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.dsql.DsqlService;
 import io.floci.aws.services.dsql.model.DsqlCluster;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -53,20 +54,20 @@ public class DsqlCfnProvisioner implements CfnResourceProvisioner {
     public void provision(StackResource resource, JsonNode props, ProvisionContext ctx) {
         String region = ctx.region();
         CfnPropertyTypes.Reader types = new CfnPropertyTypes.Reader(ctx.engine());
-        JsonNode protection = read(types, props, "DeletionProtectionEnabled");
-        JsonNode kmsKey = read(types, props, "KmsEncryptionKey");
-        JsonNode multiRegion = read(types, props, "MultiRegionProperties");
-        JsonNode tagList = read(types, props, "Tags");
-        JsonNode policyDocument = read(types, props, "PolicyDocument");
+        JsonNode protection = types.readProperty(TYPE, props, "DeletionProtectionEnabled");
+        JsonNode kmsKey = types.readProperty(TYPE, props, "KmsEncryptionKey");
+        JsonNode multiRegion = types.readProperty(TYPE, props, "MultiRegionProperties");
+        JsonNode tagList = types.readProperty(TYPE, props, "Tags");
+        JsonNode policyDocument = types.readProperty(TYPE, props, "PolicyDocument");
         types.finish();
-        Boolean deletionProtection = protection == null ? null : protection.booleanValue();
-        String kms = kmsKey == null ? null : kmsKey.asText();
+        Boolean deletionProtection = protection == null ? null : protection.booleanValue(false);
+        String kms = kmsKey == null ? null : JsonNodes.asText(kmsKey);
         String witnessRegion = multiRegion != null && multiRegion.hasNonNull("WitnessRegion")
-                ? multiRegion.get("WitnessRegion").asText() : null;
+                ? JsonNodes.asText(multiRegion.get("WitnessRegion")) : null;
         List<String> linkedClusters = multiRegion != null && multiRegion.path("Clusters").isArray()
                 ? strings(multiRegion.get("Clusters")) : null;
         Map<String, String> tags = tags(tagList);
-        String policy = policyDocument == null ? null : policyDocument.asText();
+        String policy = policyDocument == null ? null : JsonNodes.asText(policyDocument);
 
         DsqlCluster cluster;
         if (ctx.priorPhysicalId() != null) {
@@ -102,11 +103,6 @@ public class DsqlCfnProvisioner implements CfnResourceProvisioner {
     public void delete(String resourceType, String physicalId, String region) {
         CfnDeletes.safeDelete("DSQL cluster", physicalId,
                 () -> dsqlService.deleteCluster(region, physicalId), "ResourceNotFoundException");
-    }
-
-    private static JsonNode read(CfnPropertyTypes.Reader types, JsonNode props, String property) {
-        return props == null ? null
-                : types.read(property, props.get(property), CfnPropertyTypes.propertyShape(TYPE, property));
     }
 
     private DsqlCluster awaitSettled(String region, String identifier) {
@@ -149,7 +145,7 @@ public class DsqlCfnProvisioner implements CfnResourceProvisioner {
         Map<String, String> tags = new LinkedHashMap<>();
         if (tagList != null && tagList.isArray()) {
             for (JsonNode tag : tagList) {
-                tags.put(tag.path("Key").asText(), tag.path("Value").asText(""));
+                tags.put(JsonNodes.asText(tag.path("Key")), JsonNodes.asText(tag.path("Value"), ""));
             }
         }
         return tags;
@@ -157,7 +153,7 @@ public class DsqlCfnProvisioner implements CfnResourceProvisioner {
 
     private static List<String> strings(JsonNode array) {
         List<String> values = new ArrayList<>();
-        array.forEach(item -> values.add(item.asText()));
+        array.forEach(item -> values.add(JsonNodes.asText(item)));
         return values;
     }
 }

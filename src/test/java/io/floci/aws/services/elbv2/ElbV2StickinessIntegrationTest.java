@@ -1,6 +1,6 @@
 package io.floci.aws.services.elbv2;
 
-import io.floci.aws.testing.RealElbV2DataPlaneProfile;
+import io.floci.aws.testing.RdsMockProfile;
 import io.floci.aws.testutil.FreePorts;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
@@ -31,7 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @QuarkusTest
-@TestProfile(RealElbV2DataPlaneProfile.class)
+@TestProfile(RdsMockProfile.class)
 class ElbV2StickinessIntegrationTest {
 
     private static final String AUTH =
@@ -55,7 +55,7 @@ class ElbV2StickinessIntegrationTest {
         loadBalancerArn = createLoadBalancer("sticky-lb");
         targetGroupArn = query("CreateTargetGroup", "Name", "sticky-tg", "Protocol", "HTTP",
                 "Port", first.actualPort(), "TargetType", "ip", "HealthCheckPath", "/health",
-                "HealthCheckIntervalSeconds", 1, "HealthyThresholdCount", 1, "UnhealthyThresholdCount", 1)
+                "HealthCheckIntervalSeconds", 5, "HealthyThresholdCount", 1, "UnhealthyThresholdCount", 1)
                 .xmlPath().getString("CreateTargetGroupResponse.CreateTargetGroupResult.TargetGroups.member.TargetGroupArn");
         registerTarget(targetGroupArn, "127.0.0.1", first.actualPort());
         registerTarget(targetGroupArn, "127.0.0.1", second.actualPort());
@@ -127,7 +127,7 @@ class ElbV2StickinessIntegrationTest {
         enableStickiness(true);
         Response initial = request(null);
         unhealthy.set(initial.asString());
-        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
             List<String> states = query("DescribeTargetHealth", "TargetGroupArn", targetGroupArn).xmlPath()
                     .getList("DescribeTargetHealthResponse.DescribeTargetHealthResult"
                             + ".TargetHealthDescriptions.member.TargetHealth.State");

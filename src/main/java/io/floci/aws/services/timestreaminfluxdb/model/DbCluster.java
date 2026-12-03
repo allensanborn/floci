@@ -1,7 +1,7 @@
 package io.floci.aws.services.timestreaminfluxdb.model;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -36,7 +36,7 @@ public class DbCluster {
     private JsonNode dbBackupConfigurations;
     private String kmsKeyId;
     private Instant createdAt;
-    private Map<String, String> tags = new LinkedHashMap<>();
+    private volatile Map<String, String> tags = new LinkedHashMap<>();
     private String accountId;
     private String region;
     private String containerId;

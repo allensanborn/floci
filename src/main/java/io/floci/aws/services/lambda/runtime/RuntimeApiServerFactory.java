@@ -1,6 +1,5 @@
 package io.floci.aws.services.lambda.runtime;
 
-import io.floci.aws.core.common.port.PortAllocator;
 import io.vertx.core.Vertx;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -19,10 +18,10 @@ public class RuntimeApiServerFactory {
     private static final Logger LOG = Logger.getLogger(RuntimeApiServerFactory.class);
 
     private final Vertx vertx;
-    private final PortAllocator portAllocator;
+    private final RuntimeApiPortAllocator portAllocator;
 
     @Inject
-    public RuntimeApiServerFactory(Vertx vertx, PortAllocator portAllocator) {
+    public RuntimeApiServerFactory(Vertx vertx, RuntimeApiPortAllocator portAllocator) {
         this.vertx = vertx;
         this.portAllocator = portAllocator;
     }
@@ -46,5 +45,20 @@ public class RuntimeApiServerFactory {
 
     public void release(RuntimeApiServer server) {
         portAllocator.release(server.getPort());
+    }
+
+    /**
+     * Stops a server whose environment failed to launch, waiting up to five seconds. Stop it before
+     * releasing its port, or the still-listening server makes a later cold start that reuses the port
+     * serve this runtime too.
+     */
+    public static void stopBeforeRelease(RuntimeApiServer server) {
+        try {
+            server.stop().get(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            LOG.debugv("Runtime API server stop failed during launch cleanup: {0}", e.getMessage());
+        }
     }
 }

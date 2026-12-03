@@ -1,12 +1,13 @@
 package io.floci.aws.services.elbv2;
 
+import io.floci.aws.testing.IndependentServiceSettingsProfile;
 import io.quarkus.test.junit.QuarkusTest;
-import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
 import io.restassured.response.Response;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpConnection;
 import io.vertx.core.http.WebSocket;
+import io.vertx.core.http.WebSocketClient;
 import io.vertx.core.http.WebSocketConnectOptions;
 import org.junit.jupiter.api.Test;
 
@@ -21,16 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 @QuarkusTest
-@TestProfile(ElbV2BackendNoKeepAliveIntegrationTest.NoKeepAliveProfile.class)
+@TestProfile(IndependentServiceSettingsProfile.class)
 class ElbV2BackendNoKeepAliveIntegrationTest extends ElbV2BackendConnectionTestSupport {
-
-    public static class NoKeepAliveProfile implements QuarkusTestProfile {
-        @Override
-        public Map<String, String> getConfigOverrides() {
-            return Map.of("floci.services.elbv2.mock", "false",
-                    "floci.services.elbv2.backend-keep-alive", "false");
-        }
-    }
 
     @Test
     void disablingKeepAliveUsesFreshConnectionsForSequentialRequests() throws Exception {
@@ -61,9 +54,9 @@ class ElbV2BackendNoKeepAliveIntegrationTest extends ElbV2BackendConnectionTestS
         startBackend(request -> request.toWebSocket().onSuccess(socket ->
                 socket.textMessageHandler(socket::writeTextMessage)));
 
-        HttpClient client = vertx.createHttpClient();
+        WebSocketClient client = vertx.createWebSocketClient();
         try {
-            WebSocket socket = client.webSocket(new WebSocketConnectOptions()
+            WebSocket socket = client.connect(new WebSocketConnectOptions()
                     .setHost("127.0.0.1").setPort(listenerPort).setURI("/socket"))
                     .toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
             assertEquals("first", exchange(socket, "first"));

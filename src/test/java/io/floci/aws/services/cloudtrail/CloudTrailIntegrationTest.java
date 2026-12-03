@@ -1,18 +1,20 @@
 package io.floci.aws.services.cloudtrail;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.response.Response;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayInputStream;
 import java.util.UUID;
 import java.util.zip.GZIPInputStream;
 
+import static io.floci.aws.testing.CloudTrailRequests.invokeCloudTrail;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -32,6 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CloudTrailIntegrationTest {
 
     private static final String CT_TARGET = "CloudTrail_20131101.";
+    private static final String EMPTY_HISTORY_ACCOUNT = "246813579024";
     private static final String JSON11 = "application/x-amz-json-1.1";
 
     @Inject
@@ -146,7 +149,7 @@ class CloudTrailIntegrationTest {
         }
 
         // 9. Verify record shape.
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
         JsonNode envelope = mapper.readTree(json);
         JsonNode records = envelope.get("Records");
         assertNotNull(records, "Missing Records[] in log file:\n" + new String(json));
@@ -158,29 +161,29 @@ class CloudTrailIntegrationTest {
         boolean sawPut = false, sawGet = false, sawDelete = false, sawNoSuchKey = false;
         boolean sawRangedGet = false, sawGetInvalidRange = false, sawHeadInvalidRange = false;
         for (JsonNode rec : records) {
-            assertEquals("1.11", rec.path("eventVersion").asText(),
+            assertEquals("1.11", rec.path("eventVersion").asString(),
                     "Bad eventVersion: " + rec);
-            assertEquals("s3.amazonaws.com", rec.path("eventSource").asText(),
+            assertEquals("s3.amazonaws.com", rec.path("eventSource").asString(),
                     "Bad eventSource: " + rec);
-            assertEquals("Data", rec.path("eventCategory").asText(),
+            assertEquals("Data", rec.path("eventCategory").asString(),
                     "Bad eventCategory: " + rec);
-            assertEquals("AwsApiCall", rec.path("eventType").asText(),
+            assertEquals("AwsApiCall", rec.path("eventType").asString(),
                     "Bad eventType: " + rec);
-            assertNotNull(rec.path("eventID").asText(null), "Missing eventID");
-            assertNotNull(rec.path("requestID").asText(null), "Missing requestID");
-            assertEquals("IAMUser", rec.path("userIdentity").path("type").asText(),
+            assertNotNull(rec.path("eventID").asString(null), "Missing eventID");
+            assertNotNull(rec.path("requestID").asString(null), "Missing requestID");
+            assertEquals("IAMUser", rec.path("userIdentity").path("type").asString(),
                     "Bad userIdentity.type: " + rec);
 
-            String name = rec.path("eventName").asText();
+            String name = rec.path("eventName").asString();
             if ("PutObject".equals(name)) sawPut = true;
             if ("GetObject".equals(name) && rec.path("errorCode").isMissingNode()) sawGet = true;
             if ("DeleteObject".equals(name)) sawDelete = true;
-            if ("NoSuchKey".equals(rec.path("errorCode").asText(null))) sawNoSuchKey = true;
+            if ("NoSuchKey".equals(rec.path("errorCode").asString(null))) sawNoSuchKey = true;
             if ("GetObject".equals(name) && rec.path("errorCode").isMissingNode()
                     && rec.path("additionalEventData").path("bytesTransferredOut").asLong() == 5) {
                 sawRangedGet = true;
             }
-            if ("InvalidRange".equals(rec.path("errorCode").asText(null))) {
+            if ("InvalidRange".equals(rec.path("errorCode").asString(null))) {
                 sawGetInvalidRange |= "GetObject".equals(name);
                 sawHeadInvalidRange |= "HeadObject".equals(name);
             }
@@ -192,6 +195,49 @@ class CloudTrailIntegrationTest {
         assertTrue(sawRangedGet, "Expected a GetObject record of the 5 bytes of a ranged read");
         assertTrue(sawGetInvalidRange, "Expected a GetObject InvalidRange record");
         assertTrue(sawHeadInvalidRange, "Expected a HeadObject InvalidRange record");
+    }
+
+    @Test
+    void lookupEventsRefusesMalformedTimeBoundsAndLookupAttributes() {
+        invokeCloudTrail("LookupEvents", "{\"StartTime\":\"2026-01-01\"}")
+            .then().statusCode(400).body(containsString("SerializationException"));
+        invokeCloudTrail("LookupEvents", "{\"EndTime\":true}")
+            .then().statusCode(400).body(containsString("SerializationException"));
+        invokeCloudTrail("LookupEvents", "{\"LookupAttributes\":{}}")
+            .then().statusCode(400).body(containsString("SerializationException"));
+        invokeCloudTrail("LookupEvents", "{\"LookupAttributes\":[\"EventName\"]}")
+            .then().statusCode(400).body(containsString("SerializationException"));
+        invokeCloudTrail("LookupEvents",
+                "{\"LookupAttributes\":[{\"AttributeKey\":\"EventName\",\"AttributeValue\":\"\"}]}")
+            .then().statusCode(400)
+                .body("__type", containsString("InvalidLookupAttributesException"))
+                .body("message", equalTo("Lookup attribute key is invalid"));
+    }
+
+    @Test
+    void lookupEventsAnswersAwsFixedRejectionMessages() {
+        invokeCloudTrail("LookupEvents", "{\"StartTime\":1790000000,\"EndTime\":1780000000}")
+            .then().statusCode(400)
+                .body("__type", containsString("InvalidTimeRangeException"))
+                .body("message", equalTo("The start time precedes the end time."));
+        invokeCloudTrail("LookupEvents", "{\"NextToken\":\"not-a-real-token\"}")
+            .then().statusCode(400)
+                .body("__type", containsString("InvalidNextTokenException"))
+                .body("message", equalTo("Can't decrypt marker"));
+        invokeCloudTrail("LookupEvents", "{\"EventCategory\":\"not-a-category\"}")
+            .then().statusCode(400)
+                .body("__type", containsString("InvalidEventCategoryException"))
+                .body("message", equalTo("Invalid event category specified."));
+        invokeCloudTrail("LookupEvents",
+                "{\"LookupAttributes\":[{\"AttributeKey\":\"NotARealAttributeKey\",\"AttributeValue\":\"x\"}]}")
+            .then().statusCode(400)
+                .body("__type", containsString("InvalidLookupAttributesException"))
+                .body("message", equalTo("Lookup attribute key cannot be null or empty."));
+        invokeCloudTrail("LookupEvents",
+                "{\"LookupAttributes\":[{\"AttributeKey\":\"ReadOnly\",\"AttributeValue\":\"maybe\"}]}")
+            .then().statusCode(400)
+                .body("__type", containsString("InvalidLookupAttributesException"))
+                .body("message", equalTo("Lookup attribute key is invalid"));
     }
 
     @Test
@@ -211,47 +257,47 @@ class CloudTrailIntegrationTest {
 
     @Test
     void lookupEventsAcceptsOmittedAndPositiveMaxResults() {
-        invokeCloudTrail("LookupEvents", "{}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":null}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":null}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":1}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":1}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":50}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":50}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":51}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":51}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":1000}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":1000}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":1001}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":1001}")
             .then().statusCode(200).body("Events", hasSize(0));
     }
 
     @Test
     void lookupEventsCoercesFractionalMaxResultsLikeTheSdkParser() {
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":0.5}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":0.5}")
             .then().statusCode(400)
                 .body(containsString("InvalidMaxResultsException"))
                 .body(containsString("A max results value of 0 is invalid."));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":-0.5}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":-0.5}")
             .then().statusCode(400)
                 .body(containsString("InvalidMaxResultsException"))
                 .body(containsString("A max results value of 0 is invalid."));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":1.5}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":1.5}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":50.9}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":50.9}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":1000.5}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":1000.5}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":2147483648}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":2147483648}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":-2147483649}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":-2147483649}")
             .then().statusCode(400)
                 .body(containsString("InvalidMaxResultsException"))
                 .body(containsString("A max results value of -2147483648 is invalid."));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":1e309}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":1e309}")
             .then().statusCode(200).body("Events", hasSize(0));
-        invokeCloudTrail("LookupEvents", "{\"MaxResults\":-1e309}")
+        invokeCloudTrailInAnEmptyAccount("LookupEvents", "{\"MaxResults\":-1e309}")
             .then().statusCode(400)
                 .body(containsString("InvalidMaxResultsException"))
                 .body(containsString("A max results value of -2147483648 is invalid."));
@@ -565,9 +611,12 @@ class CloudTrailIntegrationTest {
 
     // --- Helpers ---
 
-    private static Response invokeCloudTrail(String action, String body) {
+    /** The MaxResults checks run in an account no test writes to, so its history stays empty. */
+    private static Response invokeCloudTrailInAnEmptyAccount(String action, String body) {
         return given()
             .header("X-Amz-Target", CT_TARGET + action)
+            .header("Authorization", "AWS4-HMAC-SHA256 Credential=" + EMPTY_HISTORY_ACCOUNT
+                    + "/20260101/us-east-1/cloudtrail/aws4_request, SignedHeaders=host, Signature=0")
             .contentType(JSON11)
             .body(body)
         .when().post("/");

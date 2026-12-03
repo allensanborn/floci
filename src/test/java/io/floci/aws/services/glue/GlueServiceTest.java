@@ -1,9 +1,7 @@
 package io.floci.aws.services.glue;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.InMemoryStorage;
@@ -44,6 +42,7 @@ import io.floci.aws.services.glue.schemaregistry.model.RegistryId;
 import io.floci.aws.services.glue.schemaregistry.model.SchemaId;
 import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.resourcegroupstagging.ResourceGroupsTaggingService;
+import io.floci.aws.testing.InMemoryStorageFactory;
 import io.floci.aws.testing.ParkingStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,6 +50,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -133,7 +134,7 @@ class GlueServiceTest {
                        StorageBackend<String, UserDefinedFunction> functions,
                        StorageBackend<String, Table> tables) {
         RegionResolver regionResolver = new RegionResolver(REGION, ACCOUNT_ID);
-        StorageFactory storageFactory = new InMemoryStorageFactory();
+        StorageFactory storageFactory = new InMemoryStorageFactory(ACCOUNT_ID);
         schemaRegistryService = spy(new GlueSchemaRegistryService(storageFactory, regionResolver));
         kmsService = new KmsService(storageFactory, regionResolver);
         databaseStore = new InMemoryStorage<>();
@@ -141,6 +142,8 @@ class GlueServiceTest {
         tableVersionStore = new InMemoryStorage<>();
         columnStatisticsStore = new InMemoryStorage<>();
         partitionStore = partitions;
+        ResourceGroupsTaggingService tagging = new ResourceGroupsTaggingService(null);
+        GlueCustomEntityService customEntities = new GlueCustomEntityService(storageFactory, regionResolver, JacksonConfig.jsonMapper(), tagging);
         glueService = new GlueService(
                 databaseStore,
                 tableStore,
@@ -160,7 +163,7 @@ class GlueServiceTest {
                 new InMemoryStorage<String, DataQualityRuleset>(),
                 new InMemoryStorage<String, Trigger>(),
                 new InMemoryStorage<String, Workflow>(),
-                schemaRegistryService, regionResolver, new ResourceGroupsTaggingService(null), kmsService);
+                schemaRegistryService, customEntities, regionResolver, tagging, kmsService);
         glueService.createDatabase(new Database("db1"));
     }
 
@@ -172,7 +175,7 @@ class GlueServiceTest {
 
     @Test
     void securityConfigurationCrudPreservesEncryptionAndIsRegionScoped() throws Exception {
-        JsonNode encryption = new ObjectMapper().readTree("""
+        JsonNode encryption = JacksonConfig.jsonMapper().readTree("""
                 {"S3Encryption":[{"S3EncryptionMode":"SSE-KMS","KmsKeyArn":"arn:aws:kms:us-east-1:000000000000:key/a"}],
                  "CloudWatchEncryption":{"CloudWatchEncryptionMode":"SSE-KMS"}}
                 """);
@@ -198,7 +201,7 @@ class GlueServiceTest {
 
         @Test
         void rejectsSecurityConfigurationNamesLongerThan255Characters() throws Exception {
-                JsonNode encryption = new ObjectMapper().readTree("{\"EncryptionConfiguration\":{}}");
+                JsonNode encryption = JacksonConfig.jsonMapper().readTree("{\"EncryptionConfiguration\":{}}");
                 String name = "a".repeat(256);
 
                 AwsException exception = assertThrows(AwsException.class,
@@ -1528,18 +1531,6 @@ class GlueServiceTest {
         return statistics;
     }
 
-    private static final class InMemoryStorageFactory extends StorageFactory {
-        private InMemoryStorageFactory() {
-            super(null, null);
-        }
-
-        @Override
-        public <V> AccountAwareStorageBackend<V> create(String serviceName,
-                                                     String fileName,
-                                                     TypeReference<Map<String, V>> typeReference) {
-            return AccountAwareStorageBackend.inMemory("000000000000");
-        }
-    }
 
     private Job createValidJob(String name) {
         Job job = new Job();

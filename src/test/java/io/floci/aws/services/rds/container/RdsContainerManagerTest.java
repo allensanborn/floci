@@ -27,16 +27,19 @@ import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.DockerHostResolver;
 import io.floci.aws.services.rds.model.DatabaseEngine;
+import io.floci.aws.testing.ParallelLocks;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -72,6 +75,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(ParallelLocks.PORTS)
 class RdsContainerManagerTest {
 
     @TempDir
@@ -109,7 +113,7 @@ class RdsContainerManagerTest {
         assertTrue(RdsContainerManager.buildContainerCmd(
                 DatabaseEngine.MARIADB, "mariadb:11").isEmpty());
         assertTrue(RdsContainerManager.buildContainerCmd(
-                DatabaseEngine.SQLSERVER, "mcr.microsoft.com/mssql/server:2022-latest").isEmpty());
+                DatabaseEngine.SQLSERVER, "mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04").isEmpty());
     }
 
     @Test
@@ -188,7 +192,7 @@ class RdsContainerManagerTest {
         assertTrue(RdsContainerManager.buildContainerCmd(
                 DatabaseEngine.POSTGRES, "postgres:18", Map.of("max_connections", "500")).isEmpty());
         assertTrue(RdsContainerManager.buildContainerCmd(
-                DatabaseEngine.SQLSERVER, "mcr.microsoft.com/mssql/server:2022-latest",
+                DatabaseEngine.SQLSERVER, "mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04",
                 Map.of("max_connections", "500")).isEmpty());
     }
 
@@ -263,7 +267,7 @@ class RdsContainerManagerTest {
     void sqlServerUsesPersistentDataDirectory() {
         assertEquals("/var/opt/mssql",
                 RdsContainerManager.engineDefaultDataPath(DatabaseEngine.SQLSERVER,
-                        "mcr.microsoft.com/mssql/server:2022-latest"));
+                        "mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04"));
     }
 
     @Test
@@ -284,11 +288,11 @@ class RdsContainerManagerTest {
                 new RegionResolver("us-east-1", "000000000000"), mock(ServiceConfigAccess.class));
 
         manager.start("db1", "vol1", DatabaseEngine.SQLSERVER,
-                "mcr.microsoft.com/mssql/server:2022-latest", "sa", "Password123!", null);
+                "mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04", "sa", "Password123!", null);
 
         ArgumentCaptor<ContainerSpec> spec = ArgumentCaptor.forClass(ContainerSpec.class);
         verify(lifecycleManager).create(spec.capture());
-        assertEquals("mcr.microsoft.com/mssql/server:2022-latest", spec.getValue().image());
+        assertEquals("mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04", spec.getValue().image());
         assertTrue(spec.getValue().env().contains("ACCEPT_EULA=Y"));
         assertTrue(spec.getValue().env().contains("MSSQL_SA_PASSWORD=Password123!"));
         assertEquals(1433, spec.getValue().portBindings().keySet().iterator().next());
@@ -321,6 +325,152 @@ class RdsContainerManagerTest {
         assertTrue(sql.contains("pg_roles"));
         assertTrue(sql.contains("rolname = 'rds_iam'"));
         assertTrue(sql.contains("CREATE ROLE rds_iam"));
+    }
+
+    @Test
+    void postgresInitSqlCreatesRdsReplicationRoleWhenMissing() {
+        String sql = RdsContainerManager.postgresIamRoleInitSql();
+
+        assertTrue(sql.contains("rolname = 'rds_replication'"));
+        assertTrue(sql.contains("CREATE ROLE rds_replication"));
+    }
+
+    @Test
+    void postgresIsInitializedAsRdsadminWithTheMasterCreatedByTheInitScript() {
+        List<String> env = RdsContainerManager.buildEnvVars(DatabaseEngine.POSTGRES, "admin", "Secret1!", "appdb");
+
+        assertTrue(env.contains("POSTGRES_USER=rdsadmin"));
+        assertTrue(env.contains("POSTGRES_DB=appdb"));
+        assertFalse(env.contains("POSTGRES_PASSWORD=Secret1!"), "rdsadmin must not get the master user's password");
+        assertTrue(env.stream().anyMatch(variable -> variable.matches("POSTGRES_PASSWORD=[0-9a-f]{48}")));
+    }
+
+    @Test
+    void postgresMasterNamedRdsadminStaysTheBootstrapSuperuser() {
+        assertFalse(RdsContainerManager.bootstrapsAsAdminRole("rdsadmin"));
+        assertTrue(RdsContainerManager.bootstrapsAsAdminRole("admin"));
+        assertTrue(RdsContainerManager.bootstrapsAsAdminRole(null));
+        assertEquals(List.of("POSTGRES_USER=rdsadmin", "POSTGRES_PASSWORD=Secret1!", "POSTGRES_DB=rdsadmin",
+                        "POSTGRES_HOST_AUTH_METHOD=md5"),
+                RdsContainerManager.buildEnvVars(DatabaseEngine.POSTGRES, "rdsadmin", "Secret1!", null));
+    }
+
+    @Test
+    void postgresMasterInitSqlCreatesTheMasterAsAnOrdinaryRoleThatOwnsItsDatabases() {
+        String sql = RdsContainerManager.postgresMasterInitSql("ad\"min", "it's", "appdb");
+
+        assertTrue(sql.startsWith("CREATE ROLE \"ad\"\"min\" WITH LOGIN PASSWORD 'it''s';\n"));
+        assertTrue(sql.contains("ALTER ROLE \"ad\"\"min\" WITH LOGIN NOSUPERUSER INHERIT CREATEDB CREATEROLE"
+                + " NOREPLICATION NOBYPASSRLS VALID UNTIL 'infinity';"));
+        assertTrue(sql.contains("GRANT rds_superuser TO \"ad\"\"min\" WITH ADMIN OPTION;"));
+        assertTrue(sql.contains("ALTER DATABASE postgres OWNER TO \"ad\"\"min\";"));
+        assertTrue(sql.contains("ALTER DATABASE template1 OWNER TO \"ad\"\"min\";"));
+        assertTrue(sql.endsWith("ALTER DATABASE \"appdb\" OWNER TO \"ad\"\"min\";\n"));
+        assertFalse(RdsContainerManager.postgresMasterInitSql("admin", "pw", "postgres")
+                .contains("ALTER DATABASE \"postgres\""));
+        assertTrue(RdsContainerManager.postgresMasterInitSql("admin", "pw", "rdsadmin")
+                .endsWith("ALTER DATABASE \"rdsadmin\" OWNER TO \"admin\";\n"),
+                "A database requested as rdsadmin must be the master's, which the role setup closes to others");
+    }
+
+    @Test
+    void postgresRdsRolesSqlGrantsRdsSuperuserWhatRdsGrantsIt() {
+        String sql = RdsContainerManager.postgresRdsRolesSql("admin");
+
+        assertTrue(sql.contains("ARRAY['rds_superuser', 'rds_password', 'rds_replication', 'rds_iam']"));
+        assertTrue(sql.contains("'pg_monitor', 'pg_read_all_data', 'pg_signal_backend'"));
+        assertTrue(sql.contains("GRANT %I TO rds_superuser WITH ADMIN OPTION"));
+        assertTrue(sql.contains("GRANT rds_iam TO rds_superuser WITH ADMIN OPTION, INHERIT FALSE, SET FALSE"),
+                "The master must be able to grant rds_iam without becoming an IAM-only member of it");
+        assertTrue(sql.contains("SELECT 'CREATE DATABASE rdsadmin' WHERE NOT EXISTS"));
+        assertTrue(sql.contains("\n\\gexec\n"));
+        assertTrue(sql.endsWith("REVOKE ALL ON DATABASE rdsadmin FROM PUBLIC;\n"));
+    }
+
+    @Test
+    void restoreScriptTakesTheKeptDatabasesFromTheRolesItDropsAndEndsWithTheClosingSql() {
+        String script = RdsContainerManager.postgresRestoreScript("SELECT 'closing';\n");
+
+        int owners = script.indexOf("ALTER DATABASE template1 OWNER TO CURRENT_USER");
+        int drops = script.indexOf("DROP ROLE IF EXISTS");
+        int replay = script.indexOf("-f /tmp/dump.sql");
+        assertTrue(script.contains("ALTER DATABASE postgres OWNER TO CURRENT_USER"));
+        assertTrue(owners >= 0 && owners < drops, "A kept database must not keep a role from being dropped");
+        assertTrue(script.indexOf("SELECT 'closing';") > replay);
+    }
+
+    @Test
+    void restoreScriptInstallsTheSlotFunctionsInEachDatabaseTheDumpConnectsToBeforeItsSchema() throws Exception {
+        Files.writeString(tempDir.resolve("dump.sql"), """
+                CREATE ROLE other;
+                \\connect template1
+                SELECT 1;
+                \\connect -reuse-previous=on "dbname='app db'"
+                CREATE VIEW changes AS SELECT 1;
+                """);
+        writeStubPsql("""
+                while [ $# -gt 0 ]; do
+                  if [ "$1" = -f ]; then
+                    cp "$2" "$CAPTURE/replayed.sql"
+                    cp "$CAPTURE/slot-functions.sql" "$CAPTURE/installed.sql"
+                  fi
+                  shift
+                done
+                """);
+
+        runStubbedScript(RdsContainerManager.postgresRestoreScript());
+
+        String install = "\\i " + tempDir + "/slot-functions.sql\n";
+        assertEquals("CREATE ROLE other;\n\\connect template1\n" + install + "SELECT 1;\n"
+                        + "\\connect -reuse-previous=on \"dbname='app db'\"\n" + install
+                        + "CREATE VIEW changes AS SELECT 1;\n",
+                Files.readString(tempDir.resolve("replayed.sql")));
+        assertEquals(RdsContainerManager.postgresSlotFunctionsSql(),
+                Files.readString(tempDir.resolve("installed.sql")));
+    }
+
+    @Test
+    void slotFunctionsScriptRunsTheSqlAsTheSuperuserInEveryDatabaseItListsWhateverItsName() throws Exception {
+        writeStubPsql("""
+                while [ $# -gt 0 ]; do
+                  case "$1" in
+                    -U) user=$2 ;;
+                    -o) out=$2 ;;
+                    -c) sql=$2 ;;
+                  esac
+                  shift
+                done
+                if [ -n "$out" ]; then
+                  printf 'postgres\\0odd\\nname \\0template1\\0' > "$out"
+                  exit 0
+                fi
+                printf '%s:%s\\0' "$user" "$PGDATABASE" >> "$CAPTURE/runs"
+                printf '%s' "$sql" > "$CAPTURE/sql"
+                """);
+
+        runStubbedScript(RdsContainerManager.postgresSlotFunctionsScript());
+
+        assertEquals("admin:postgres\0admin:odd\nname \0admin:template1\0",
+                Files.readString(tempDir.resolve("runs")));
+        assertEquals(RdsContainerManager.postgresSlotFunctionsSql().stripTrailing(),
+                Files.readString(tempDir.resolve("sql")));
+    }
+
+    private void writeStubPsql(String body) throws IOException {
+        Path psql = tempDir.resolve("psql");
+        Files.writeString(psql, "#!/bin/sh\n" + body + "exit 0\n");
+        assertTrue(psql.toFile().setExecutable(true));
+    }
+
+    /** Runs {@code script} as the superuser admin, its files under the temp directory and psql stubbed. */
+    private void runStubbedScript(String script) throws Exception {
+        ProcessBuilder builder = new ProcessBuilder("sh", "-c", script.replace("/tmp/", tempDir + "/"), "sh",
+                "admin").redirectErrorStream(true);
+        builder.environment().put("CAPTURE", tempDir.toString());
+        builder.environment().put("PATH", tempDir + ":" + System.getenv("PATH"));
+        Process process = builder.start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(0, process.waitFor(), output);
     }
 
     @Test
@@ -566,7 +716,7 @@ class RdsContainerManagerTest {
         verify(lifecycleManager).create(spec.capture());
         assertEquals(dbPath.toString(), spec.getValue().binds().getFirst().getPath());
         assertEquals("floci-aws-rds-db1", spec.getValue().name());
-        verify(logStreamer).attachForAccount(
+        verify(logStreamer).attachPolledForAccount(
                 "222222222222", "container-id", "/aws/rds/instance/db1/error",
                 "log-stream", "us-west-2", "rds:" + runtimeId);
     }
@@ -807,8 +957,7 @@ class RdsContainerManagerTest {
                 .when(lifecycleManager).removeIfExistsStrict(any());
         doThrow(new IllegalStateException("Failed to remove container floci-rds-db1"))
                 .when(lifecycleManager).stopAndRemoveStrict(any(), any());
-        when(lifecycleManager.getDockerClient()).thenThrow(
-                new RuntimeException("java.net.SocketException: No such file or directory"));
+        when(lifecycleManager.isDockerReachable()).thenReturn(false);
         RdsContainerManager manager = daemonlessCapableManager(lifecycleManager);
         String runtimeId = "arn:aws:rds:us-east-1:000000000000:db:db1";
 
@@ -829,8 +978,7 @@ class RdsContainerManagerTest {
         ContainerLifecycleManager lifecycleManager = mock(ContainerLifecycleManager.class);
         when(lifecycleManager.create(any()))
                 .thenThrow(new IllegalStateException("no such image: mysql:8.0"));
-        DockerClient dockerClient = mock(DockerClient.class, Mockito.RETURNS_DEEP_STUBS);
-        when(lifecycleManager.getDockerClient()).thenReturn(dockerClient);
+        when(lifecycleManager.isDockerReachable()).thenReturn(true);
         RdsContainerManager manager = daemonlessCapableManager(lifecycleManager);
 
         IllegalStateException failure = assertThrows(IllegalStateException.class,
@@ -842,14 +990,32 @@ class RdsContainerManagerTest {
     }
 
     @Test
+    void aRenamedRuntimeKeepsItsPostgresSuperuserLogin() {
+        ContainerLifecycleManager lifecycleManager = mock(ContainerLifecycleManager.class);
+        stubStarts(lifecycleManager, new ContainerLifecycleManager.ContainerInfo(
+                "blue-container", Map.of(3306, new ContainerLifecycleManager.EndpointInfo("blue", 3306))));
+        RdsContainerManager manager = daemonlessCapableManager(lifecycleManager);
+        String blue = "arn:aws:rds:us-east-1:000000000000:db:blue";
+        String green = "arn:aws:rds:us-east-1:000000000000:db:green";
+        manager.start(blue, "blue", null, DatabaseEngine.MYSQL, "mysql:8.0", "root", "password", "db");
+        RdsContainerHandle.PostgresSuperuser login = new RdsContainerHandle.PostgresSuperuser("rdsadmin", "secret");
+        manager.getActiveHandle(blue).setPostgresSuperuser(login);
+
+        manager.renameRuntime(blue, green, "green");
+
+        assertSame(login, manager.postgresHandoverLogin(green));
+        assertEquals("rdsadmin", manager.postgresSuperuser("blue-container", "admin"));
+        assertNull(manager.postgresHandoverLogin(blue));
+    }
+
+    @Test
     void tryStartSucceedsForTheSameRuntimeOnceADaemonAppears() {
         ContainerLifecycleManager lifecycleManager = mock(ContainerLifecycleManager.class);
         doThrow(new IllegalStateException("Failed to remove stale container floci-rds-db1"))
                 .when(lifecycleManager).removeIfExistsStrict(any());
         doThrow(new IllegalStateException("Failed to remove container floci-rds-db1"))
                 .when(lifecycleManager).stopAndRemoveStrict(any(), any());
-        when(lifecycleManager.getDockerClient()).thenThrow(
-                new RuntimeException("java.net.SocketException: No such file or directory"));
+        when(lifecycleManager.isDockerReachable()).thenReturn(false);
         RdsContainerManager manager = daemonlessCapableManager(lifecycleManager);
         String runtimeId = "arn:aws:rds:us-east-1:000000000000:db:db1";
 
@@ -860,8 +1026,7 @@ class RdsContainerManagerTest {
         Mockito.reset(lifecycleManager);
         stubStarts(lifecycleManager, new ContainerLifecycleManager.ContainerInfo(
                 "late-container", Map.of(3306, new ContainerLifecycleManager.EndpointInfo("db1", 3306))));
-        DockerClient dockerClient = mock(DockerClient.class, Mockito.RETURNS_DEEP_STUBS);
-        when(lifecycleManager.getDockerClient()).thenReturn(dockerClient);
+        when(lifecycleManager.isDockerReachable()).thenReturn(true);
 
         RdsContainerHandle handle = manager.tryStart(runtimeId, "db1", "db1", "floci-rds-db1",
                 DatabaseEngine.MYSQL, "mysql:8.0", "root", "password", "db", Map.of());
@@ -881,8 +1046,7 @@ class RdsContainerManagerTest {
                 .thenThrow(new IllegalStateException("java.net.SocketException: Connection reset"));
         doThrow(new IllegalStateException("Failed to remove container created-container"))
                 .when(lifecycleManager).stopAndRemoveStrict(any(), any());
-        when(lifecycleManager.getDockerClient()).thenThrow(
-                new RuntimeException("java.net.SocketException: No such file or directory"));
+        when(lifecycleManager.isDockerReachable()).thenReturn(false);
         RdsContainerManager manager = daemonlessCapableManager(lifecycleManager);
         String runtimeId = "arn:aws:rds:us-east-1:000000000000:db:db1";
 
@@ -917,8 +1081,7 @@ class RdsContainerManagerTest {
                 .thenThrow(new IllegalStateException("connection reset after Docker create"));
         doThrow(new IllegalStateException("fixed-name cleanup unavailable"))
                 .when(lifecycleManager).stopAndRemoveStrict(any(), any());
-        when(lifecycleManager.getDockerClient()).thenThrow(
-                new RuntimeException("java.net.SocketException: No such file or directory"));
+        when(lifecycleManager.isDockerReachable()).thenReturn(false);
         RdsContainerManager manager = daemonlessCapableManager(lifecycleManager);
         String runtimeId = "arn:aws:rds:us-east-1:000000000000:db:db1";
 
@@ -1100,7 +1263,7 @@ class RdsContainerManagerTest {
                         new ContainerLifecycleManager.EndpointInfo("db1", 3307))));
         ContainerLogStreamer logStreamer = mock(ContainerLogStreamer.class);
         lenient().when(logStreamer.generateLogStreamName(any())).thenReturn("log-stream");
-        when(logStreamer.attachForAccount(any(), any(), any(), any(), any(), any()))
+        when(logStreamer.attachPolledForAccount(any(), any(), any(), any(), any(), any()))
                 .thenThrow(new IllegalStateException("log attach failed"))
                 .thenReturn(null);
         RdsContainerManager manager = new RdsContainerManager(
@@ -1136,7 +1299,7 @@ class RdsContainerManagerTest {
                         new ContainerLifecycleManager.EndpointInfo("db1", 3306))));
         ContainerLogStreamer logStreamer = mock(ContainerLogStreamer.class);
         lenient().when(logStreamer.generateLogStreamName(any())).thenReturn("log-stream");
-        when(logStreamer.attachForAccount(any(), any(), any(), any(), any(), any()))
+        when(logStreamer.attachPolledForAccount(any(), any(), any(), any(), any(), any()))
                 .thenThrow(new IllegalStateException("log attach failed"));
         doThrow(new IllegalStateException("Docker cleanup failed"))
                 .doNothing()
@@ -1548,6 +1711,15 @@ class RdsContainerManagerTest {
                 "Script must not drop the current user");
         assertTrue(script.contains("rolname NOT LIKE 'pg_%'"),
                 "Script must not drop system roles");
+    }
+
+    @Test
+    void restoreScriptCreatesThePredefinedRolesAfterReplayingTheDump() {
+        String script = RdsContainerManager.postgresRestoreScript();
+
+        int replay = script.indexOf("-f /tmp/dump.sql");
+        int roles = script.indexOf(RdsContainerManager.postgresIamRoleInitSql());
+        assertTrue(replay >= 0 && roles > replay, "Roles a dump lacks must be created after it is replayed");
     }
 
     @Test

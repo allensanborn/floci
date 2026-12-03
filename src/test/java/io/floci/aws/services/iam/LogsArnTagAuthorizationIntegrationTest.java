@@ -1,6 +1,5 @@
 package io.floci.aws.services.iam;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
@@ -21,6 +20,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
 
 import java.net.URI;
 import java.util.List;
@@ -112,7 +112,10 @@ class LogsArnTagAuthorizationIntegrationTest {
             default -> throw new IllegalArgumentException(dimension);
         };
         ValidatableResponse response = invoke(caller, action, foreign);
-        response.statusCode(400).body(containsString("ResourceNotFoundException"));
+        // Another account's log group is that account's to grant on, and it grants nothing, so a user's allow of its
+        // own does not reach it; the account's root user is not checked, and Logs finds no such group.
+        response.statusCode(400).body(containsString("account".equals(dimension) && !root
+                ? "AccessDeniedException" : "ResourceNotFoundException"));
         if (action.equals("ListTagsForResource")) {
             Map<String, String> returned = response.extract().path("tags");
             assertTrue(returned == null || !"blue".equals(returned.get("team")),
@@ -123,11 +126,18 @@ class LogsArnTagAuthorizationIntegrationTest {
         assertTags(local, expectedTags(action));
     }
 
+    /**
+     * A plain name where AWS takes an ARN names nothing the generated table reads, so the call is checked on
+     * {@code *}; the handler still reads it as the literal name of a historical group.
+     */
     @ParameterizedTest
     @ValueSource(strings = {"TagResource", "UntagResource", "ListTagsForResource"})
     void incompleteArnPrefixRemainsALiteralLegacyName(String action) {
         String name = historicalGroupNamed("arn:archive-" + UUID.randomUUID(), Map.of("team", "blue"));
-        String caller = user(statement("Allow", "logs:" + action, arn(name)));
+        String scoped = user(statement("Allow", "logs:" + action, arn(name)));
+        invoke(scoped, action, name).statusCode(400).body(containsString("AccessDeniedException"));
+        assertTags(name, Map.of("team", "blue"));
+        String caller = user(statement("Allow", "logs:" + action, "*"));
         assertSuccess(invoke(caller, action, name), action);
         assertTags(name, expectedTags(action));
     }

@@ -1,8 +1,7 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.PersistentStorage;
 import io.floci.aws.core.storage.StorageBackend;
@@ -23,6 +22,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -61,7 +62,7 @@ class NativeDynamoDbTableServiceTest {
             + "'sSESpecification.sSEType' failed to satisfy constraint: Member must satisfy enum value set: "
             + "[AES256, KMS]";
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     @TempDir
     Path tmp;
@@ -106,7 +107,7 @@ class NativeDynamoDbTableServiceTest {
         return new CreateTableRequest(TABLE,
                 new ArrayList<>(List.of(new KeySchemaElement("id", "HASH"))),
                 new ArrayList<>(List.of(new AttributeDefinition("id", "S"))),
-                throughput, List.of(), List.of(), List.of(), Map.of(), settings);
+                throughput, List.of(), List.of(), List.of(), Map.of(), settings, null);
     }
 
     private static CreateTableRequest createRequestWithGsi(TableSettings settings) {
@@ -117,13 +118,13 @@ class NativeDynamoDbTableServiceTest {
         return new CreateTableRequest(TABLE,
                 new ArrayList<>(List.of(new KeySchemaElement("id", "HASH"))),
                 new ArrayList<>(List.of(new AttributeDefinition("id", "S"), new AttributeDefinition("category", "S"))),
-                new Throughput(5L, 5L), new ArrayList<>(List.of(gsi)), List.of(), List.of(), Map.of(), settings);
+                new Throughput(5L, 5L), new ArrayList<>(List.of(gsi)), List.of(), List.of(), Map.of(), settings, null);
     }
 
     private static UpdateTableRequest updateRequest(List<GsiThroughputUpdate> gsiUpdates,
                                                     List<String> replicaUpdates, TableSettings settings) {
         return new UpdateTableRequest(TABLE, null, List.of(), List.of(), List.of(), gsiUpdates,
-                List.of(), List.of(), List.of(), List.of(), replicaUpdates, settings);
+                List.of(), List.of(), List.of(), List.of(), replicaUpdates, settings, null);
     }
 
     private void assertValidationFailure(Executable call, String message) {
@@ -190,7 +191,7 @@ class NativeDynamoDbTableServiceTest {
         CreateTableRequest request = new CreateTableRequest(TABLE,
                 new ArrayList<>(List.of(new KeySchemaElement("id", "HASH"))),
                 new ArrayList<>(List.of(new AttributeDefinition("id", "S"))),
-                null, List.of(), List.of(), List.of(), tags, settings);
+                null, List.of(), List.of(), List.of(), tags, settings, null);
 
         TableDefinition created = tableService.createTable(request, "ACTIVE", REGION);
 
@@ -251,9 +252,9 @@ class NativeDynamoDbTableServiceTest {
         TableDefinition created = tableService.createTable(
                 createRequestWithGsi(settings(null, true, "NEW_AND_OLD_IMAGES", true, "KMS")), "ACTIVE", REGION);
         TableSettings update = new TableSettings("PAY_PER_REQUEST", true, "STANDARD_INFREQUENT_ACCESS",
-                new OnDemandThroughput(100, 200), true, "NEW_IMAGE", false, null, null);
+                new OnDemandThroughput(100, 200), null, null, false, null, null);
         List<GsiThroughputUpdate> gsiUpdates = List.of(
-                new GsiThroughputUpdate(GSI, new Throughput(7L, null), new OnDemandThroughput(30, null)));
+                new GsiThroughputUpdate(GSI, new Throughput(7L, null), new OnDemandThroughput(30, null), null));
 
         tableService.updateTable(updateRequest(gsiUpdates, List.of(), update), REGION);
 
@@ -274,7 +275,7 @@ class NativeDynamoDbTableServiceTest {
         assertNull(gsi.getOnDemandMaxWriteRequestUnits());
 
         assertTrue(persisted.isStreamEnabled());
-        assertEquals("NEW_IMAGE", persisted.getStreamViewType());
+        assertEquals("NEW_AND_OLD_IMAGES", persisted.getStreamViewType());
         assertEquals(created.getStreamArn(), persisted.getStreamArn());
 
         assertFalse(persisted.isSseEnabled());
@@ -283,8 +284,8 @@ class NativeDynamoDbTableServiceTest {
 
         StreamDescription stream = new DynamoDbStreamService(mapper, diskStore(file))
                 .listStreams(TABLE, ACCOUNT, REGION).get(0);
-        assertEquals("NEW_IMAGE", stream.getStreamViewType(),
-                "a restarted stream must not resume the old image shape");
+        assertEquals("NEW_AND_OLD_IMAGES", stream.getStreamViewType(),
+                "a restarted stream must keep the view type the update left alone");
     }
 
     @Test
@@ -412,6 +413,12 @@ class NativeDynamoDbTableServiceTest {
         assertEquals("ACTIVE", persisted.getDestinationStatus());
         assertEquals(KinesisStreamingDestination.PRECISION_MICROSECOND,
                 persisted.getApproximateCreationDateTimePrecision());
+        NativeDynamoDbTableService.KinesisDestination unchanged = tableService.updateKinesisStreamingDestination(
+                TABLE, STREAM_ARN, null, REGION);
+        assertEquals(KinesisStreamingDestination.PRECISION_MICROSECOND, unchanged.approximateCreationDateTimePrecision());
+        assertEquals(KinesisStreamingDestination.PRECISION_MICROSECOND,
+                reloadFromDisk().findKinesisStreamingDestination(STREAM_ARN).orElseThrow()
+                        .getApproximateCreationDateTimePrecision());
         verify(forwarder, never()).onDestinationDisabled(ACCOUNT, REGION, TABLE, STREAM_ARN);
     }
 

@@ -1,15 +1,16 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.dynamodb.DynamoDbPartiQLParser.*;
 import io.floci.aws.services.dynamodb.model.ConditionalCheckFailedException;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -101,11 +102,11 @@ class DynamoDbPartiQLHandler {
         Optional<List<Cond.Leaf>> sortKeyReads = routing.partition() == null
                 ? Optional.empty()
                 : keys.sortKeyReads(descending);
+        if (!stmt.orderBy().isEmpty()) {
+            requireOrderByShape(stmt, accessPath, keys.readsWholeTable());
+        }
         Page page;
         if (sortKeyReads.isPresent()) {
-            if (!stmt.orderBy().isEmpty()) {
-                requireOrderByShape(stmt, accessPath);
-            }
             page = readSortKeyReads(stmt, table, accessPath, routing.partition(), sortKeyReads.get(), descending,
                     startKey.get(), ctx.limit(), region);
         } else if (stmt.orderBy().isEmpty()) {
@@ -149,9 +150,7 @@ class DynamoDbPartiQLHandler {
     private static DynamoDbWriteCapacity.Cost readCapacity(Stmt.Select stmt, TableDefinition table,
                                                            DynamoDbAccessPath accessPath, Page page,
                                                            boolean consistentRead) {
-        double units = page.readBytes().stream()
-                .mapToDouble(bytes -> NativeDynamoDbJsonHandler.readCapacityUnits(bytes, consistentRead))
-                .sum();
+        double units = NativeDynamoDbJsonHandler.readCapacityUnits(page.readBytes(), consistentRead);
         if (!accessPath.isIndex()) {
             return new DynamoDbWriteCapacity.Cost(units, Map.of(), Map.of());
         }
@@ -243,8 +242,7 @@ class DynamoDbPartiQLHandler {
             List<JsonNode> matching = partialProjection
                     ? matchingIndexView(result.items(), scanFilters, accessPath, table)
                     : result.items();
-            return new Page(matching, result.lastEvaluatedKey(), List.of(result.scannedBytes()),
-                    result.scannedItems());
+            return new Page(matching, result.lastEvaluatedKey(), result.readBytes(), result.scannedItems());
         }
         if (accessPath.kind() == DynamoDbAccessPath.Kind.TABLE && skName == null
                 && skCond == null && filterConds.isEmpty()) {
@@ -322,10 +320,10 @@ class DynamoDbPartiQLHandler {
 
     private static int readIndex(JsonNode cursor, int reads) {
         JsonNode read = cursor.get("r");
-        if (read == null || !read.isInt() || read.intValue() < 0 || reads <= read.intValue()) {
+        if (read == null || !read.isInt() || JsonNodes.intValue(read) < 0 || reads <= JsonNodes.intValue(read)) {
             throw new AwsException("ValidationException", "Invalid NextToken", 400);
         }
-        return read.intValue();
+        return JsonNodes.intValue(read);
     }
 
     private ObjectNode readCursor(int read, JsonNode exclusiveStartKey) {
@@ -361,16 +359,15 @@ class DynamoDbPartiQLHandler {
 
     private Page readOrdered(Stmt.Select stmt, TableDefinition table, DynamoDbAccessPath accessPath,
                              Routing routing, JsonNode after, Integer limit, String region) {
-        requireOrderByShape(stmt, accessPath);
         List<JsonNode> rows = new ArrayList<>();
-        long scannedBytes = 0;
+        List<Long> readBytes = new ArrayList<>();
         List<JsonNode> scannedItems = new ArrayList<>();
         JsonNode lastKey = null;
         do {
             JsonNode from = lastKey;
             Page page = readPage(stmt, table, accessPath, routing, () -> from, null, region);
             rows.addAll(page.items());
-            scannedBytes += page.readBytes().stream().mapToLong(Long::longValue).sum();
+            readBytes.addAll(page.readBytes());
             scannedItems.addAll(page.scannedItems());
             lastKey = page.lastEvaluatedKey();
         } while (lastKey != null);
@@ -385,10 +382,11 @@ class DynamoDbPartiQLHandler {
         }
         int end = limit == null ? rows.size() : start + Math.min(rows.size() - start, limit);
         JsonNode resumeAfter = start < end && end < rows.size() ? orderingKey(rows.get(end - 1), accessPath, table) : null;
-        return new Page(new ArrayList<>(rows.subList(start, end)), resumeAfter, List.of(scannedBytes), scannedItems);
+        return new Page(new ArrayList<>(rows.subList(start, end)), resumeAfter, readBytes, scannedItems);
     }
 
-    private static void requireOrderByShape(Stmt.Select stmt, DynamoDbAccessPath accessPath) {
+    private static void requireOrderByShape(Stmt.Select stmt, DynamoDbAccessPath accessPath,
+                                            boolean readsWholeTable) {
         if (stmt.where().isEmpty()) {
             throw new AwsException("ValidationException",
                     "Must have WHERE clause in the statement when using ORDER BY clause.", 400);
@@ -401,7 +399,9 @@ class DynamoDbPartiQLHandler {
             }
         }
         String pkName = accessPath.partitionKeyName();
-        int hashKeyConditions = stmt.where().stream().mapToInt(c -> hashKeyConditionCount(c, pkName)).sum();
+        int hashKeyConditions = readsWholeTable
+                ? 0
+                : stmt.where().stream().mapToInt(c -> hashKeyConditionCount(c, pkName)).sum();
         if (hashKeyConditions == 0) {
             throw new AwsException("ValidationException",
                     "Must have at least one non-optional hash key condition in WHERE clause when using ORDER BY clause.",
@@ -489,7 +489,7 @@ class DynamoDbPartiQLHandler {
                 digest.update((byte) 0);
             }
             return HexFormat.of().formatHex(digest.digest());
-        } catch (NoSuchAlgorithmException | JsonProcessingException e) {
+        } catch (NoSuchAlgorithmException | JacksonException e) {
             throw new IllegalStateException("Failed to bind the PartiQL NextToken to its statement", e);
         }
     }
@@ -514,7 +514,7 @@ class DynamoDbPartiQLHandler {
             throw new AwsException("ValidationException", "Invalid NextToken", 400);
         }
         if (!payload.isObject() || !payload.hasNonNull("k")
-                || !tokenBinding.equals(payload.path("b").asText())) {
+                || !tokenBinding.equals(JsonNodes.asText(payload.path("b")))) {
             throw new AwsException("ValidationException", "NextToken does not match request", 400);
         }
         return payload.get("k");
@@ -585,7 +585,6 @@ class DynamoDbPartiQLHandler {
     }
 
     // An LSI read reaches the co-located base item, so non-projected columns stay legal there.
-    // AWS lists each root once, in an order of its own that is not the statement order.
     private static void requireColumnsProjected(Stmt.Select stmt, DynamoDbAccessPath accessPath,
                                                 TableDefinition table) {
         if (!accessPath.isGlobalSecondaryIndex() || "ALL".equals(accessPath.projectionType())) {
@@ -596,7 +595,10 @@ class DynamoDbPartiQLHandler {
                 .map(Path::root)
                 .filter(c -> !"*".equals(c))
                 .filter(c -> !projected.contains(c))
-                .distinct()
+                .map(Utf8Name::new)
+                .collect(Collectors.toCollection(HashSet::new))
+                .stream()
+                .map(Utf8Name::name)
                 .toList();
         if (!unprojected.isEmpty()) {
             throw DynamoDbAccessPathValidator.unprojectedGsiAttributes(accessPath.indexName(), unprojected);
@@ -605,6 +607,14 @@ class DynamoDbPartiQLHandler {
 
     private static boolean isKeyCondition(Cond cond, String keyName) {
         return cond.bareAttribute().filter(keyName::equals).isPresent();
+    }
+
+    // DynamoDB lists the unprojected columns in the order of a HashSet that hashes their UTF-8 bytes.
+    private record Utf8Name(String name) {
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(name.getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     private record SelectedColumn(Path path, String reportedName) {}

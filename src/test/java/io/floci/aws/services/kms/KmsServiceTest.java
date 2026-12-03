@@ -1,10 +1,8 @@
 package io.floci.aws.services.kms;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.Digests;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.ReservedTags;
 import io.floci.aws.core.storage.InMemoryStorage;
@@ -41,6 +39,9 @@ import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -306,7 +307,7 @@ class KmsServiceTest {
         KmsKey replica = kmsService.replicateKey(primary.getKeyId(), "replica", null, Map.of(), "us-west-2", REGION);
         keyStore.delete(REGION + "::" + primary.getKeyId());
 
-        ObjectMapper objectMapper = new ObjectMapper();
+        ObjectMapper objectMapper = JacksonConfig.jsonMapper();
         KmsJsonHandler handler = new KmsJsonHandler(kmsService, objectMapper,
                 new RegionResolver("us-east-1", "000000000000"));
         ObjectNode request = objectMapper.createObjectNode();
@@ -316,9 +317,9 @@ class KmsServiceTest {
         JsonNode body = (JsonNode) response.getEntity();
         JsonNode primaryKey = body.path("KeyMetadata").path("MultiRegionConfiguration").path("PrimaryKey");
 
-        assertEquals("us-east-1", primaryKey.path("Region").asText());
+        assertEquals("us-east-1", primaryKey.path("Region").asString());
         assertEquals("arn:aws:kms:us-east-1:000000000000:key/" + primary.getKeyId(),
-                primaryKey.path("Arn").asText());
+                primaryKey.path("Arn").asString());
     }
 
     @Test
@@ -2760,7 +2761,6 @@ class KmsServiceTest {
 
             assertEquals("Enabled", imported.getKeyState());
             assertTrue(imported.isEnabled());
-            assertNull(imported.getImportParameters());
             assertNotNull(kmsService.encrypt(key.getKeyId(), "hello".getBytes(StandardCharsets.UTF_8), REGION));
         }
 
@@ -2828,7 +2828,25 @@ class KmsServiceTest {
         }
 
         @Test
-        void anImportTokenIsSpentByTheImportThatUsedIt() throws Exception {
+        void reimportingOnADisabledKeyLeavesItDisabled() throws Exception {
+            KmsKey key = externalSymmetricKey();
+            KmsService.ImportParameters parameters =
+                    kmsService.getParametersForImport(key.getKeyId(), OAEP_SHA_256, "RSA_2048", REGION);
+            byte[] wrapped = wrapOAEP(parameters.publicKeyEncoded(), OAEP_SHA_256, material(32, (byte) 3));
+            kmsService.importKeyMaterial(key.getKeyId(), parameters.importToken(), wrapped,
+                    "KEY_MATERIAL_DOES_NOT_EXPIRE", null, null, REGION);
+            kmsService.disableKey(key.getKeyId(), REGION);
+
+            KmsKey again = kmsService.importKeyMaterial(key.getKeyId(), parameters.importToken(), wrapped,
+                    "KEY_MATERIAL_DOES_NOT_EXPIRE", null, null, REGION);
+
+            assertEquals("Disabled", again.getKeyState());
+            assertEquals("Disabled", kmsService.describeKey(key.getKeyId(), REGION).getKeyState());
+            assertFalse(kmsService.describeKey(key.getKeyId(), REGION).isEnabled());
+        }
+
+        @Test
+        void anImportTokenStaysValidForIdenticalMaterialUntilItExpires() throws Exception {
             KmsKey key = externalSymmetricKey();
             KmsService.ImportParameters parameters =
                     kmsService.getParametersForImport(key.getKeyId(), OAEP_SHA_256, "RSA_2048", REGION);
@@ -2836,11 +2854,44 @@ class KmsServiceTest {
             kmsService.importKeyMaterial(key.getKeyId(), parameters.importToken(), wrapped,
                     "KEY_MATERIAL_DOES_NOT_EXPIRE", null, null, REGION);
 
+            KmsKey again = kmsService.importKeyMaterial(key.getKeyId(), parameters.importToken(), wrapped,
+                    "KEY_MATERIAL_DOES_NOT_EXPIRE", null, null, REGION);
+            assertEquals("Enabled", again.getKeyState());
+
+            byte[] other = wrapOAEP(parameters.publicKeyEncoded(), OAEP_SHA_256, material(32, (byte) 4));
             String keyId = key.getKeyId();
-            String spentToken = parameters.importToken();
+            String token = parameters.importToken();
             AwsException ex = assertThrows(AwsException.class, () -> kmsService.importKeyMaterial(
-                    keyId, spentToken, wrapped, "KEY_MATERIAL_DOES_NOT_EXPIRE", null, null, REGION));
-            assertEquals("InvalidImportTokenException", ex.getErrorCode());
+                    keyId, token, other, "KEY_MATERIAL_DOES_NOT_EXPIRE", null, null, REGION));
+            assertEquals("IncorrectKeyMaterialException", ex.getErrorCode());
+        }
+
+        @Test
+        void concurrentImportsOfIdenticalMaterialAllSucceed() throws Exception {
+            KmsKey key = externalSymmetricKey();
+            KmsService.ImportParameters parameters =
+                    kmsService.getParametersForImport(key.getKeyId(), OAEP_SHA_256, "RSA_2048", REGION);
+            byte[] raw = material(32, (byte) 3);
+            int n = 8;
+            ExecutorService pool = Executors.newFixedThreadPool(n);
+            try {
+                CountDownLatch go = new CountDownLatch(1);
+                List<Future<KmsKey>> results = new ArrayList<>();
+                for (int i = 0; i < n; i++) {
+                    byte[] wrapped = wrapOAEP(parameters.publicKeyEncoded(), OAEP_SHA_256, raw);
+                    results.add(pool.submit(() -> {
+                        go.await();
+                        return kmsService.importKeyMaterial(key.getKeyId(), parameters.importToken(), wrapped,
+                                "KEY_MATERIAL_DOES_NOT_EXPIRE", null, null, REGION);
+                    }));
+                }
+                go.countDown();
+                for (Future<KmsKey> r : results) {
+                    assertEquals("Enabled", r.get(10, TimeUnit.SECONDS).getKeyState());
+                }
+            } finally {
+                pool.shutdownNow();
+            }
         }
 
         /**

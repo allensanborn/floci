@@ -1,7 +1,7 @@
 package io.floci.aws.services.timestreaminfluxdb.model;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -38,7 +38,7 @@ public class DbBackup {
     private String influxAuthParametersSecretArn;
     private JsonNode maintenanceSchedule;
     private JsonNode dbBackupConfigurations;
-    private Map<String, String> tags = new LinkedHashMap<>();
+    private volatile Map<String, String> tags = new LinkedHashMap<>();
     private String accountId;
     private String region;
     private boolean dataCaptured;

@@ -30,9 +30,6 @@ import com.github.dockerjava.api.model.WaitContainerCondition;
 import com.github.dockerjava.core.command.WaitContainerResultCallback;
 import io.floci.aws.config.ContainerCaBundle;
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.config.EmulatorConfig.EcsServiceConfig.ImagePullBehavior;
-import io.floci.aws.services.lambda.launcher.ImageCacheService;
-import io.floci.aws.services.lambda.launcher.ImageCacheService.LaunchImage;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -58,6 +55,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
 /**
@@ -72,7 +70,7 @@ public class ContainerLifecycleManager {
     /**
      * Label carrying a fresh id per {@code create()} invocation, used to tell this call's own
      * replayed create apart from a genuinely concurrent caller's, see
-     * {@link #createWithConflictRecovery}.
+     * {@link #createWithRecovery}.
      */
     static final String CREATE_ATTEMPT_LABEL = "floci_create_attempt_id";
 
@@ -93,10 +91,15 @@ public class ContainerLifecycleManager {
     private static final String LOOPBACK_HOST_IP = "127.0.0.1";
 
     private final DockerClient dockerClient;
-    private final ImageCacheService imageCacheService;
+    private final DockerClient streamingDockerClient;
+    private final ImageProvider imageProvider;
     private final ContainerDetector containerDetector;
     private final EmulatorConfig config;
     private final long archiveRetryBackoffMillis;
+    private final LongSupplier nanoTime;
+    private final CreateWait createWait;
+    private final GelfLogListener gelfLogListener;
+    private final SshDockerEndpoint sshEndpoint;
 
     /** Volumes whose shared-ownership root has already been initialised this process (run-once guard). */
     private final ConcurrentHashMap<String, Boolean> initializedSharedVolumes = new ConcurrentHashMap<>();
@@ -109,23 +112,96 @@ public class ContainerLifecycleManager {
 
     @Inject
     public ContainerLifecycleManager(DockerClient dockerClient,
-                                     ImageCacheService imageCacheService,
+                                     @StreamingDocker DockerClient streamingDockerClient,
+                                     ImageProvider imageProvider,
+                                     ContainerDetector containerDetector,
+                                     EmulatorConfig config,
+                                     GelfLogListener gelfLogListener,
+                                     SshDockerEndpoint sshEndpoint) {
+        this(dockerClient, streamingDockerClient, imageProvider, containerDetector, config,
+                RetryingTarCopier.DEFAULT_BACKOFF_MS, System::nanoTime, TimeUnit.NANOSECONDS::sleep,
+                gelfLogListener, sshEndpoint);
+    }
+
+    public ContainerLifecycleManager(DockerClient dockerClient,
+                                     DockerClient streamingDockerClient,
+                                     ImageProvider imageProvider,
                                      ContainerDetector containerDetector,
                                      EmulatorConfig config) {
-        this(dockerClient, imageCacheService, containerDetector, config,
-                RetryingTarCopier.DEFAULT_BACKOFF_MS);
+        this(dockerClient, streamingDockerClient, imageProvider, containerDetector, config,
+                GelfLogListener.disabled(), SshDockerEndpoint.none());
     }
 
     ContainerLifecycleManager(DockerClient dockerClient,
-                              ImageCacheService imageCacheService,
+                              ImageProvider imageProvider,
                               ContainerDetector containerDetector,
                               EmulatorConfig config,
                               long archiveRetryBackoffMillis) {
+        this(dockerClient, imageProvider, containerDetector, config, archiveRetryBackoffMillis,
+                System::nanoTime, TimeUnit.NANOSECONDS::sleep);
+    }
+
+    ContainerLifecycleManager(DockerClient dockerClient,
+                              ImageProvider imageProvider,
+                              ContainerDetector containerDetector,
+                              EmulatorConfig config,
+                              long archiveRetryBackoffMillis,
+                              LongSupplier nanoTime,
+                              CreateWait createWait) {
+        this(dockerClient, dockerClient, imageProvider, containerDetector, config, archiveRetryBackoffMillis,
+                nanoTime, createWait, GelfLogListener.disabled(), SshDockerEndpoint.none());
+    }
+
+    ContainerLifecycleManager(DockerClient dockerClient,
+                              ImageProvider imageProvider,
+                              ContainerDetector containerDetector,
+                              EmulatorConfig config,
+                              GelfLogListener gelfLogListener) {
+        this(dockerClient, dockerClient, imageProvider, containerDetector, config,
+                RetryingTarCopier.DEFAULT_BACKOFF_MS, System::nanoTime, TimeUnit.NANOSECONDS::sleep, gelfLogListener,
+                SshDockerEndpoint.none());
+    }
+
+    private ContainerLifecycleManager(DockerClient dockerClient,
+                                      DockerClient streamingDockerClient,
+                                      ImageProvider imageProvider,
+                                      ContainerDetector containerDetector,
+                                      EmulatorConfig config,
+                                      long archiveRetryBackoffMillis,
+                                      LongSupplier nanoTime,
+                                      CreateWait createWait,
+                                      GelfLogListener gelfLogListener,
+                                      SshDockerEndpoint sshEndpoint) {
+        this.gelfLogListener = gelfLogListener;
+        this.sshEndpoint = sshEndpoint;
         this.dockerClient = dockerClient;
-        this.imageCacheService = imageCacheService;
+        this.streamingDockerClient = streamingDockerClient;
+        this.imageProvider = imageProvider;
         this.containerDetector = containerDetector;
         this.config = config;
         this.archiveRetryBackoffMillis = archiveRetryBackoffMillis;
+        this.nanoTime = nanoTime;
+        this.createWait = createWait;
+    }
+
+    // A container created in the log-driver mode dials the listener as it starts, a stopped one adopted
+    // after a restart of Floci included, and the start fails when nothing listens there.
+    private void startLogListener() {
+        if (!gelfLogListener.enabled()) {
+            return;
+        }
+        try {
+            gelfLogListener.ensureStarted();
+        } catch (IllegalStateException e) {
+            LOG.warnv("{0}: a container that sends its log there will not start: {1}", e.getMessage(),
+                    e.getCause() == null ? "" : e.getCause().getMessage());
+        }
+    }
+
+    /** Pause between creation checks; tests advance the monotonic clock instead of sleeping. */
+    @FunctionalInterface
+    interface CreateWait {
+        void sleep(long nanos) throws InterruptedException;
     }
 
     /**
@@ -155,7 +231,7 @@ public class ContainerLifecycleManager {
      * removed again if the setup or the start fails.
      */
     public ContainerInfo createAndStart(ContainerSpec spec, Consumer<String> beforeStart) {
-        String resolvedImage = imageCacheService.ensureImageExists(spec.image());
+        String resolvedImage = imageProvider.ensureImageExists(spec.image());
         return createAndStart(spec, resolvedImage, null, false, beforeStart);
     }
 
@@ -175,12 +251,12 @@ public class ContainerLifecycleManager {
     }
 
     private ContainerInfo createAndStart(ContainerSpec spec, boolean removeAnonymousVolumes) {
-        String resolvedImage = imageCacheService.ensureImageExists(spec.image());
+        String resolvedImage = imageProvider.ensureImageExists(spec.image());
         return createAndStart(spec, resolvedImage, null, removeAnonymousVolumes, null);
     }
 
     private ContainerInfo createAndStart(ContainerSpec spec, String platform, boolean removeAnonymousVolumes) {
-        String resolvedImage = imageCacheService.ensureImageExists(spec.image(), platform);
+        String resolvedImage = imageProvider.ensureImageExists(spec.image(), platform);
         return createAndStart(spec, resolvedImage, platform, removeAnonymousVolumes, null);
     }
 
@@ -211,15 +287,15 @@ public class ContainerLifecycleManager {
     }
 
     /**
-     * Resolves the image a container launch is about to run, pulling it as the ECS agent does
-     * under {@code behavior}. A spec built from the returned image id runs exactly that image,
+     * Resolves the image a container launch is about to run, pulling it as {@code policy} says.
+     * A spec built from the returned image id runs exactly that image,
      * whatever a later pull of the same reference moves its tag to.
      *
      * @param platform the Docker platform the container runs, such as {@code linux/amd64}, or null
      *        for the daemon's own
      */
-    public LaunchImage resolveImageForLaunch(String image, ImagePullBehavior behavior, String platform) {
-        return imageCacheService.resolveForLaunch(image, behavior, platform);
+    public LaunchImage resolveImageForLaunch(String image, ImagePullPolicy policy, String platform) {
+        return imageProvider.resolveForLaunch(image, policy, platform);
     }
 
     /**
@@ -231,8 +307,14 @@ public class ContainerLifecycleManager {
      * @return the container ID
      */
     public String create(ContainerSpec spec) {
-        String resolvedImage = imageCacheService.ensureImageExists(spec.image());
+        String resolvedImage = imageProvider.ensureImageExists(spec.image());
         return create(spec, resolvedImage, null);
+    }
+
+    /** Creates a container Docker removes as soon as its process exits. */
+    public String createAutoRemoving(ContainerSpec spec) {
+        String resolvedImage = imageProvider.ensureImageExists(spec.image());
+        return create(spec, resolvedImage, null, true, true);
     }
 
     /**
@@ -243,7 +325,7 @@ public class ContainerLifecycleManager {
      * @return the container ID
      */
     public String create(ContainerSpec spec, String platform) {
-        String resolvedImage = imageCacheService.ensureImageExists(spec.image(), platform);
+        String resolvedImage = imageProvider.ensureImageExists(spec.image(), platform);
         return create(spec, resolvedImage, platform);
     }
 
@@ -252,7 +334,12 @@ public class ContainerLifecycleManager {
     }
 
     private String create(ContainerSpec spec, String resolvedImage, String platform, boolean removeAnonymousVolumes) {
-        String containerId = createWithCaBundle(spec, resolvedImage, platform, removeAnonymousVolumes);
+        return create(spec, resolvedImage, platform, removeAnonymousVolumes, false);
+    }
+
+    private String create(ContainerSpec spec, String resolvedImage, String platform, boolean removeAnonymousVolumes,
+                          boolean autoRemove) {
+        String containerId = createWithCaBundle(spec, resolvedImage, platform, removeAnonymousVolumes, autoRemove);
         if (spec.hasNetworkConfiguration()) {
             try {
                 attachNetworkBeforeStart(containerId, spec);
@@ -275,11 +362,14 @@ public class ContainerLifecycleManager {
     }
 
     private String createWithCaBundle(ContainerSpec spec, String resolvedImage, String platform,
-                                      boolean removeAnonymousVolumes) {
+                                      boolean removeAnonymousVolumes, boolean autoRemove) {
         LOG.debugv("Creating container from spec: image={0}, name={1}", spec.image(), spec.name());
 
         // Built once: a dynamic port binding allocates its host port here.
         HostConfig hostConfig = buildHostConfig(spec);
+        if (autoRemove) {
+            hostConfig.withAutoRemove(true);
+        }
         Optional<Path> caBundle = ContainerCaBundle.hostPath(config);
         if (caBundle.isEmpty()) {
             return createContainer(spec, resolvedImage, platform, hostConfig, spec.env());
@@ -339,7 +429,15 @@ public class ContainerLifecycleManager {
         if (spec.workingDir() != null && !spec.workingDir().isBlank()) {
             createCmd.withWorkingDir(spec.workingDir());
         }
-        if (spec.exposedPorts() != null && !spec.exposedPorts().isEmpty()) {
+        if (spec.healthCheck() != null) {
+            createCmd.withHealthcheck(spec.healthCheck());
+        }
+        // A container sharing a network namespace (host, none, container:<id>) has no endpoint
+        // of its own for Docker to expose a port on, and the daemon refuses an exposed port
+        // together with container:<id> ("conflicting options: port exposing and the container
+        // type network mode"). The spec keeps the ports: resolveEndpoints still answers them
+        // through the namespace's owner.
+        if (spec.exposedPorts() != null && !spec.exposedPorts().isEmpty() && !spec.sharesNetworkNamespace()) {
             ExposedPort[] exposed = spec.exposedPorts().stream()
                     .map(ExposedPort::tcp)
                     .toArray(ExposedPort[]::new);
@@ -348,66 +446,123 @@ public class ContainerLifecycleManager {
         // A fresh id per create() call, not per spec: two calls can carry identical image, name,
         // and labels (a second, genuinely concurrent caller racing on the same fixed name), and
         // matchesSpec must be able to tell that apart from a replay of THIS call's own create
-        // hitting a lost-response conflict, see createWithConflictRecovery.
+        // hitting a lost-response conflict, see createWithRecovery.
         String createAttemptId = UUID.randomUUID().toString();
         Map<String, String> labels = mergedLabels(spec.labels());
         labels.put(CREATE_ATTEMPT_LABEL, createAttemptId);
         createCmd.withLabels(labels);
 
+        String budgetedService = serviceBudget(labels);
+        if (budgetedService != null) {
+            DockerServiceBudget.reserve(budgetedService, config.docker().serviceMaxContainers().get(budgetedService));
+        }
         String containerId;
         try {
-            containerId = createWithConflictRecovery(createCmd, spec, createAttemptId);
+            containerId = createWithRecovery(createCmd, spec, createAttemptId);
+            DockerContainerServices.record(containerId, spec.name(), labels);
         } catch (DockerException e) {
             if (ContainerRejectedException.isRejection(e)) {
                 throw new ContainerRejectedException(e);
             }
             throw e;
+        } finally {
+            if (budgetedService != null) {
+                DockerServiceBudget.release(budgetedService);
+            }
         }
         LOG.infov("Created container {0} (name={1}, not yet started)", containerId, spec.name());
         return containerId;
     }
 
+    /** The service of a container to create when {@code floci.docker.service-max-containers} gives it a budget. */
+    private String serviceBudget(Map<String, String> labels) {
+        if (config == null || config.docker() == null) {
+            return null;
+        }
+        Map<String, Integer> budgets = config.docker().serviceMaxContainers();
+        if (budgets == null || budgets.isEmpty()) {
+            return null;
+        }
+        String service = ContainerStorageHelper.labelValue(labels, ContainerStorageHelper.SERVICE_LABEL);
+        return service != null && budgets.containsKey(service) ? service : null;
+    }
+
     /**
-     * Executes the create, recovering the container when a replay of it lost the race with its own
-     * earlier attempt.
+     * Docker may have accepted a named create even when the response is lost. The transport
+     * can surface the I/O failure directly or replay the request and receive a name conflict.
+     * In either case, look up the name and adopt only the container with this call's attempt label.
      *
-     * <p>{@link RetryingDockerHttpClient} replays {@code POST /containers/create}, it has a
-     * {@code bodyBytes} body, no hijacked input, and no {@code /exec} in its path, so it is
-     * replayable by that decorator's rules. That replay is what makes this recovery necessary: a
-     * create is not idempotent, so if the daemon accepts a named create but the response is lost to
-     * a transient socket drop, the replay hits a 409 name conflict instead of the transient error
-     * the retry exists to absorb. {@code DockerRetry} correctly classifies that 409 as
-     * non-transient and rethrows it immediately, so without this it surfaces as a spurious build
-     * failure, and leaks the container the first attempt actually created, untracked.
-     *
-     * <p>Recovery only fires for a named spec, and only adopts a candidate whose image, labels, and
-     * this exact call's {@link #CREATE_ATTEMPT_LABEL} all match. Image and labels alone cannot tell
-     * this call's own lost-response replay apart from a second, genuinely concurrent
-     * {@code create()} racing on the same fixed name/image/labels, which would otherwise be adopted
-     * as if it were this invocation's container.
+     * <p>The container may take time to appear in the list. Poll for up to one configured Docker
+     * API timeout using monotonic elapsed time. Each lookup retains its own transport timeout.
      */
-    private String createWithConflictRecovery(CreateContainerCmd createCmd, ContainerSpec spec,
-                                              String createAttemptId) {
+    private String createWithRecovery(CreateContainerCmd createCmd, ContainerSpec spec,
+                                      String createAttemptId) {
         try {
             return createCmd.exec().getId();
-        } catch (ConflictException e) {
-            if (spec.name() != null) {
-                Optional<Container> existing = findByName(spec.name());
-                if (existing.isPresent() && matchesSpec(existing.get(), spec, createAttemptId)) {
-                    LOG.infov("Create for {0} hit a name conflict; an earlier attempt's response "
-                            + "was lost but the container exists, adopting {1}",
-                            spec.name(), existing.get().getId());
-                    return existing.get().getId();
+        } catch (RuntimeException e) {
+            if (spec.name() == null || !mayHaveCreatedContainer(e)) {
+                throw e;
+            }
+            long started = nanoTime.getAsLong();
+            long budget = TimeUnit.SECONDS.toNanos(config.docker().apiTimeoutSeconds());
+            int attempt = 0;
+            while (!Thread.currentThread().isInterrupted()) {
+                if (attempt > 0 && nanoTime.getAsLong() - started >= budget) {
+                    break;
+                }
+                Optional<Container> existing;
+                try {
+                    existing = findByNameStrict(spec.name());
+                } catch (RuntimeException lookupFailure) {
+                    // An unreadable inventory is not evidence that creation is still pending.
+                    e.addSuppressed(lookupFailure);
+                    throw e;
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                if (existing.isPresent()) {
+                    if (matchesSpec(existing.get(), spec, createAttemptId)) {
+                        LOG.infov("Recovered container {0} after losing the create response for {1}",
+                                existing.get().getId(), spec.name());
+                        return existing.get().getId();
+                    }
+                    break;
+                }
+                long remaining = budget - (nanoTime.getAsLong() - started);
+                if (remaining <= 0) {
+                    break;
+                }
+                if (attempt == 0) {
+                    LOG.infov("Waiting for container {0} after losing its create response", spec.name());
+                }
+                attempt++;
+                long delay = TimeUnit.MILLISECONDS.toNanos(DockerRetry.backoffDelay(
+                        attempt, RetryingDockerHttpClient.BACKOFF_MS, DockerRetry.BACKOFF_CAP_MS));
+                try {
+                    createWait.sleep(Math.min(remaining, delay));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    e.addSuppressed(interrupted);
+                    break;
                 }
             }
             throw e;
         }
     }
 
+    private static boolean mayHaveCreatedContainer(RuntimeException failure) {
+        if (failure instanceof DockerException response && response.getHttpStatus() > 0) {
+            return response instanceof ConflictException;
+        }
+        return DockerRetry.isTransientIo(failure);
+    }
+
     /**
      * Applies endpoint IPAM while the container is still in CREATED state. docker-java does not
      * expose Docker's {@code NetworkingConfig} on create, but it does expose the equivalent
-     * network-connect endpoint, so the container is reconnected before it starts.
+     * network-connect endpoint, so the container is reconnected before it starts, with the alias
+     * of its {@code dnsName} it was created with, which the endpoint it left took with it.
      */
     private void attachNetworkBeforeStart(String containerId, ContainerSpec spec) {
         if (!connectsAfterStart(spec)) {
@@ -417,6 +572,9 @@ public class ContainerLifecycleManager {
                     .exec();
         }
         ContainerNetwork endpoint = new ContainerNetwork().withIpamConfig(new LinkLocalIpam(spec.linkLocalIps()));
+        if (spec.dnsName() != null) {
+            endpoint.withAliases(spec.dnsName());
+        }
         dockerClient.connectToNetworkCmd()
                 .withContainerId(containerId)
                 .withNetworkId(spec.networkMode())
@@ -485,7 +643,7 @@ public class ContainerLifecycleManager {
             copyIntoContainerDir(containerId, trustStore.get(), ContainerCaBundle.JAVA_TRUST_STORE_FILE_NAME);
             return true;
         } catch (Exception e) {
-            LOG.warnv("Could not copy the Java trust store into container {0}, whose JVMs keep the image's trust"
+            LOG.warnv("Could not copy the Java trust store into container {0}, whose JVMs keep the image''s trust"
                     + " store and will not trust Floci HTTPS: {1}", containerId, e.getMessage());
             return false;
         }
@@ -590,6 +748,7 @@ public class ContainerLifecycleManager {
      * rather than a raw {@code dockerClient.startContainerCmd(...)} call.
      */
     void startContainer(String containerId) {
+        startLogListener();
         try {
             dockerClient.startContainerCmd(containerId).exec();
         } catch (NotModifiedException alreadyRunning) {
@@ -630,6 +789,7 @@ public class ContainerLifecycleManager {
      */
     public void stopAndRemove(String containerId, Closeable logStream, int stopTimeoutSeconds) {
         boolean stoppedOrMissing = stop(containerId, stopTimeoutSeconds);
+        readLastLogLines(logStream);
 
         // Force removal is the recovery path when Docker could not stop the container cleanly. It also
         // terminates the follow-log transport, allowing its terminal callback to drain the final tail.
@@ -648,6 +808,25 @@ public class ContainerLifecycleManager {
         if (logStream != null && (stoppedOrMissing || removedOrMissing)) {
             closeLogStreamAfterContainerStop(logStream);
         }
+    }
+
+    /**
+     * A log read on a timer ({@link ContainerLogStreamer#attachPolled}) has not seen what the container
+     * wrote since its last read, and cannot once the container is removed, so read it between the stop
+     * and the removal. A follow stream needs nothing: the removal ends it and it drains its own tail.
+     */
+    private static void readLastLogLines(Closeable logStream) {
+        if (logStream instanceof PolledLogHandle polled) {
+            polled.drainBeforeRemove();
+        }
+    }
+
+    /**
+     * Reads what a polled log has not seen yet, for a caller that force-removes its container itself
+     * instead of going through {@link #stopAndRemove}: once the container is gone its log cannot be read.
+     */
+    public void readLogBeforeRemoval(Closeable logStream) {
+        readLastLogLines(logStream);
     }
 
     /**
@@ -706,9 +885,44 @@ public class ContainerLifecycleManager {
         stopAndRemoveStrict(containerId, logStream, stopTimeoutSeconds, false);
     }
 
+    /**
+     * Stops and removes a container, reporting whether Docker confirmed it gone, for a caller that
+     * holds something of the container's, such as a link-local address, that must not be handed on
+     * while the container survives. A failure is logged rather than thrown, and the log stream is
+     * left open, as {@link #stopAndRemoveStrict(String, Closeable)} leaves it.
+     */
+    public boolean stopAndConfirmRemoved(String containerId, Closeable logStream, int stopTimeoutSeconds,
+                                         boolean removeAnonymousVolumes) {
+        try {
+            stopAndRemoveStrict(containerId, logStream, stopTimeoutSeconds, removeAnonymousVolumes);
+            return true;
+        } catch (RuntimeException e) {
+            LOG.warnv("Container {0} was not confirmed removed: {1}", containerId, e.getMessage());
+            return false;
+        }
+    }
+
+    /** Reports a confirmed stop before removal or log draining can block. */
+    public boolean stopAndConfirmRemoved(String containerId, Closeable logStream, int stopTimeoutSeconds,
+                                         boolean removeAnonymousVolumes, Runnable onStopped) {
+        try {
+            stopAndRemoveStrict(containerId, logStream, stopTimeoutSeconds, removeAnonymousVolumes, onStopped);
+            return true;
+        } catch (RuntimeException e) {
+            LOG.warnv("Container {0} was not confirmed removed: {1}", containerId, e.getMessage());
+            return false;
+        }
+    }
+
     /** Strict teardown that can also reclaim the container's anonymous volumes. */
     public void stopAndRemoveStrict(String containerId, Closeable logStream, int stopTimeoutSeconds,
                                      boolean removeAnonymousVolumes) {
+        stopAndRemoveStrict(containerId, logStream, stopTimeoutSeconds, removeAnonymousVolumes, () -> { });
+    }
+
+    /** Strict teardown with a notification as soon as the container cannot send more traffic. */
+    public void stopAndRemoveStrict(String containerId, Closeable logStream, int stopTimeoutSeconds,
+                                    boolean removeAnonymousVolumes, Runnable onStopped) {
         LOG.infov("Stopping container {0}", containerId);
 
         Exception stopFailure = null;
@@ -716,6 +930,7 @@ public class ContainerLifecycleManager {
             dockerClient.stopContainerCmd(containerId).withTimeout(stopTimeoutSeconds).exec();
         } catch (NotFoundException e) {
             LOG.debugv("Container {0} not found (already removed)", containerId);
+            onStopped.run();
             closeLogStreamIfPresent(logStream);
             return;
         } catch (NotModifiedException e) {
@@ -725,6 +940,10 @@ public class ContainerLifecycleManager {
             stopFailure = e;
             LOG.warnv("Error stopping container {0}: {1}", containerId, e.getMessage());
         }
+        if (stopFailure == null) {
+            onStopped.run();
+        }
+        readLastLogLines(logStream);
 
         try {
             RemoveContainerCmd remove = dockerClient.removeContainerCmd(containerId).withForce(true);
@@ -750,6 +969,9 @@ public class ContainerLifecycleManager {
                 throw cleanupFailure;
             }
             LOG.debugv("Container {0} is absent after its removal response failed", containerId);
+        }
+        if (stopFailure != null) {
+            onStopped.run();
         }
         // Closed only once the container is stopped and gone, as in stopAndRemove, so the follower
         // can drain the final tail.
@@ -941,7 +1163,7 @@ public class ContainerLifecycleManager {
         script.append("true");
 
         String image = (initImage != null && !initImage.isBlank()) ? initImage : "busybox:stable";
-        imageCacheService.ensureImageExists(image);
+        imageProvider.ensureImageExists(image);
 
         HostConfig hostConfig = HostConfig.newHostConfig().withMounts(List.of(
                 new Mount().withType(MountType.VOLUME).withSource(volumeName).withTarget(mount)));
@@ -959,7 +1181,7 @@ public class ContainerLifecycleManager {
      * Unlike shared-volume initialisation, failure propagates and every launch checks the root.
      */
     public void ensureBindDirectory(String hostPath, String image, String imageDataPath) {
-        imageCacheService.ensureImageExists(image);
+        imageProvider.ensureImageExists(image);
         String mount = "/floci-bind-directory";
         String script = "ownership=$(stat -c '%u:%g' \"$1\") && "
                 + "chown \"$ownership\" \"$2\" && chmod u+rwx \"$2\"";
@@ -1170,24 +1392,28 @@ public class ContainerLifecycleManager {
      */
     public Optional<Container> findByName(String name) {
         try {
-            List<Container> containers = dockerClient.listContainersCmd()
-                    .withShowAll(true)
-                    .exec();
-
-            for (Container c : containers) {
-                String[] names = c.getNames();
-                if (names == null) {
-                    continue;
-                }
-                for (String n : names) {
-                    // Docker prefixes names with /
-                    if (n.equals("/" + name) || n.equals(name)) {
-                        return Optional.of(c);
-                    }
-                }
-            }
+            return findByNameStrict(name);
         } catch (Exception e) {
             LOG.debugv("Error searching for container {0}: {1}", name, e.getMessage());
+        }
+        return Optional.empty();
+    }
+
+    private Optional<Container> findByNameStrict(String name) {
+        List<Container> containers = dockerClient.listContainersCmd()
+                .withShowAll(true)
+                .exec();
+        for (Container c : containers) {
+            String[] names = c.getNames();
+            if (names == null) {
+                continue;
+            }
+            for (String n : names) {
+                // Docker prefixes names with /
+                if (n.equals("/" + name) || n.equals(name)) {
+                    return Optional.of(c);
+                }
+            }
         }
         return Optional.empty();
     }
@@ -1225,7 +1451,7 @@ public class ContainerLifecycleManager {
             String[] env = imageConfig == null ? null : imageConfig.getEnv();
             return Optional.of(env == null ? List.of() : List.of(env));
         } catch (Exception e) {
-            LOG.warnv("Could not read the environment of image {0}, so the JVMs in its container keep the image's"
+            LOG.warnv("Could not read the environment of image {0}, so the JVMs in its container keep the image''s"
                     + " trust store and will not trust Floci HTTPS: {1}", resolvedImage, e.getMessage());
             return Optional.empty();
         }
@@ -1241,7 +1467,7 @@ public class ContainerLifecycleManager {
      */
     public Optional<Map<String, String>> imageLabels(String image) {
         try {
-            String resolved = imageCacheService.ensureImageExists(image);
+            String resolved = imageProvider.ensureImageExists(image);
             Map<String, String> labels = dockerClient.inspectImageCmd(resolved).exec().getConfig().getLabels();
             return Optional.of(labels == null ? Map.of() : Map.copyOf(labels));
         } catch (Exception e) {
@@ -1497,12 +1723,37 @@ public class ContainerLifecycleManager {
     }
 
     /**
+     * Whether the Docker daemon answers a ping, which is how a missing daemon is told apart from a
+     * container that failed for its own reasons. The one probe the container-backed services share.
+     */
+    public boolean isDockerReachable() {
+        try {
+            dockerClient.pingCmd().exec();
+            return true;
+        } catch (RuntimeException e) {
+            LOG.debugv("Docker daemon is not reachable: {0}", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * Returns the underlying control-plane DockerClient for operations not covered by this
      * manager. Prefer using manager methods when available. A stream that stays open for a
      * container's lifetime belongs on the {@link StreamingDocker} client instead.
      */
     public DockerClient getDockerClient() {
         return dockerClient;
+    }
+
+    /**
+     * Returns the {@link StreamingDocker} client, for a request that holds its connection for as long
+     * as what it follows, so it never takes a control-plane lease: an exec start whose output may run
+     * long, a container wait, or a followed log. Only those belong here: the streaming transport
+     * replays nothing but a container wait after a dropped connection, while the control-plane one
+     * also replays reads.
+     */
+    public DockerClient getStreamingDockerClient() {
+        return streamingDockerClient;
     }
 
     /**
@@ -1894,13 +2145,13 @@ public class ContainerLifecycleManager {
     private EndpointInfo resolveEndpoint(InspectContainerResponse inspect, int containerPort,
                                          String preferredNetwork, boolean requireReachable) {
         if (!containerDetector.isRunningInContainer()) {
-            // Native mode: use localhost and the bound host port
+            // Native mode: the bound host port, on the daemon's host
             Map<ExposedPort, Ports.Binding[]> bindings = inspect.getNetworkSettings().getPorts().getBindings();
             Ports.Binding[] binding = bindings.get(ExposedPort.tcp(containerPort));
 
             if (binding != null && binding.length > 0) {
                 int hostPort = Integer.parseInt(binding[0].getHostPortSpec());
-                return new EndpointInfo("localhost", hostPort);
+                return new EndpointInfo(sshEndpoint.publishedPortHost(), hostPort);
             }
             if (requireReachable) {
                 throw new IllegalStateException(

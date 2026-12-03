@@ -1,6 +1,5 @@
 package io.floci.aws.services.resourcegroupstagging;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
@@ -20,6 +19,7 @@ import jakarta.enterprise.inject.Any;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -150,6 +150,26 @@ public class ResourceGroupsTaggingService implements Resettable {
     public synchronized void deleteResources(List<String> resourceArns, String region) {
         for (String arn : resourceArns) {
             store.remove(key(region, arn));
+        }
+    }
+
+    /** Replaces the owner's complete tag mapping, or removes it when empty. A failed commit leaves the old mapping intact. */
+    public synchronized void replaceResourceTags(String arn, Map<String, String> tags, String region) {
+        String storeKey = key(region, arn);
+        if (tags.isEmpty()) {
+            if (storage == null) {
+                store.remove(storeKey);
+            } else if (store.containsKey(storeKey)) {
+                storage.deleteAllAtomically(Set.of(storeKey));
+            }
+            return;
+        }
+        ResourceTagMapping replacement = new ResourceTagMapping(arn);
+        replacement.setTags(new LinkedHashMap<>(tags));
+        if (storage == null) {
+            store.put(storeKey, replacement);
+        } else {
+            storage.putAllAtomically(Map.of(storeKey, replacement));
         }
     }
 

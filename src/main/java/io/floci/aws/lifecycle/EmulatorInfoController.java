@@ -6,9 +6,10 @@ import io.floci.aws.config.FlociCertificateAuthority;
 import io.floci.aws.config.FlociVersion;
 import io.floci.aws.core.common.ContainerTeardown;
 import io.floci.aws.core.common.ContainerTeardowns;
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.Resettable;
 import io.floci.aws.core.common.ServiceRegistry;
-import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.core.storage.base.StorageFactory;
 import io.floci.aws.lifecycle.inithook.InitializationHook;
 import io.floci.aws.services.dynamodb.backend.DynamoDbBackendSelector;
 import jakarta.enterprise.inject.Instance;
@@ -22,17 +23,15 @@ import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
 
 import java.io.IOException;
-import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.TreeMap;
 
 @Path("{prefix:(_floci|_localstack)}")
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 public class EmulatorInfoController {
 
     private static final Logger LOG = Logger.getLogger(EmulatorInfoController.class);
@@ -179,7 +178,7 @@ public class EmulatorInfoController {
      */
     @GET
     @Path("/tls-cert")
-    @Produces({PEM_FILE, MediaType.APPLICATION_JSON})
+    @Produces({PEM_FILE, MediaTypes.APPLICATION_JSON_UTF8})
     public Response tlsCert() {
         if (!config.tls().enabled()) {
             return tlsCertUnavailable(false, "TLS is not enabled",
@@ -205,20 +204,7 @@ public class EmulatorInfoController {
     }
 
     private String trustBundle() throws IOException, GeneralSecurityException {
-        String localCa = certificateAuthority.caPem();
-        Optional<String> userCertificate = userCertificatePath();
-        if (userCertificate.isEmpty()) {
-            return localCa;
-        }
-        return ContainerCaBundle.certificatePem(Files.readString(java.nio.file.Path.of(userCertificate.get()))) + localCa;
-    }
-
-    /** Set when TLS serves a user-provided certificate, the same condition {@code TlsConfigSource} applies. */
-    private Optional<String> userCertificatePath() {
-        if (!config.tls().enabled() || config.tls().keyPath().filter(p -> !p.isBlank()).isEmpty()) {
-            return Optional.empty();
-        }
-        return config.tls().certPath().filter(p -> !p.isBlank());
+        return ContainerCaBundle.endpointTrustPem(config, certificateAuthority.caPem());
     }
 
     @POST
@@ -228,10 +214,23 @@ public class EmulatorInfoController {
         return Response.ok(Map.of("status", "OK")).build();
     }
 
-    @POST
-    @Path("/state/nuke")
-    public Response nuke() {
-        return reset();
+    private static void checkReset(List<Resettable> services) {
+        List<Resettable> checked = new ArrayList<>();
+        try {
+            for (Resettable service : services) {
+                checked.add(service);
+                service.checkReset();
+            }
+        } catch (RuntimeException refusal) {
+            for (Resettable service : checked.reversed()) {
+                try {
+                    service.cancelResetCheck();
+                } catch (RuntimeException cleanupFailure) {
+                    refusal.addSuppressed(cleanupFailure);
+                }
+            }
+            throw refusal;
+        }
     }
 
     private synchronized void performReset() {
@@ -241,10 +240,7 @@ public class EmulatorInfoController {
         for (Resettable service : resettables) {
             services.add(service);
         }
-        // Every service may refuse before the first destructive step, so a refusal changes nothing.
-        for (Resettable service : services) {
-            service.checkReset();
-        }
+        checkReset(services);
         // Containers next: they are tracked independently of StorageBackend, so this can run
         // in any order relative to the storage wipe below, but stopping them here means a
         // client's reset actually reflects a clean slate instead of leaving Batch, CodeBuild,

@@ -1,7 +1,8 @@
 package io.floci.aws.services.cloudwatch.metrics;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
+import tools.jackson.databind.JsonNode;
 
 /** Numeric validation shared by the JSON and Query metric publication protocols. */
 final class MetricNumberValidation {
@@ -15,7 +16,7 @@ final class MetricNumberValidation {
         if (!value.isNumber()) {
             throw invalid(path);
         }
-        return finite(value.doubleValue(), path);
+        return finite(JsonNodes.doubleValue(value), path);
     }
 
     static double parse(String value, String path) {
@@ -41,7 +42,7 @@ final class MetricNumberValidation {
         return Double.isFinite(value) && Math.abs(value) <= MAX_ABSOLUTE_VALUE;
     }
 
-    private static double finite(double value, String path) {
+    static double finite(double value, String path) {
         if (!isValid(value)) {
             throw invalid(path);
         }

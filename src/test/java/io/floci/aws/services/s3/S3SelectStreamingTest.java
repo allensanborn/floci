@@ -1,10 +1,11 @@
 package io.floci.aws.services.s3;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.floci.duck.FlociDuckClient;
-import io.floci.aws.services.s3.EventStreamMessages.Message;
 import io.floci.aws.services.s3.model.S3Object;
+import io.floci.aws.testing.EventStreamMessages;
+import io.floci.aws.testing.EventStreamMessages.Message;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -38,7 +39,7 @@ class S3SelectStreamingTest {
     void setUp() {
         FlociDuckClient duck = mock(FlociDuckClient.class);
         when(duck.isAvailable()).thenReturn(false);
-        service = new S3SelectService(new ObjectMapper(), duck);
+        service = new S3SelectService(JacksonConfig.jsonMapper(), duck);
     }
 
     @Test

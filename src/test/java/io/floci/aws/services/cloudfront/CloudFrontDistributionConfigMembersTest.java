@@ -18,6 +18,7 @@ import java.util.UUID;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.xml.HasXPath.hasXPath;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * DistributionConfig members that a caller may omit on input but still expects to read
@@ -40,6 +41,8 @@ class CloudFrontDistributionConfigMembersTest {
             "//*[local-name()='Logging']/*[local-name()='Prefix']";
     private static final String WEB_ACL_ID =
             "//*[local-name()='WebACLId']";
+    private static final String CONNECTION_MODE =
+            "//*[local-name()='DistributionConfig']/*[local-name()='ConnectionMode']";
 
     private final CloudFrontService cloudFrontService;
 
@@ -257,6 +260,82 @@ class CloudFrontDistributionConfigMembersTest {
     }
 
     @Test
+    void tenantParameterDefinitionAcceptsNumericXmlBoolean() {
+        String originId = "origin-tenant-parameter-" + UUID.randomUUID();
+        String id = postDistribution(distributionConfigBody(originId, """
+                <ConnectionMode>tenant-only</ConnectionMode>
+                <TenantConfig>
+                  <ParameterDefinitions><member>
+                    <Name>tenantDomain</Name>
+                    <Definition><StringSchema><Required>1</Required></StringSchema></Definition>
+                  </member></ParameterDefinitions>
+                </TenantConfig>"""));
+
+        given()
+        .when()
+            .get(API + id + "/config")
+        .then()
+            .statusCode(200)
+            .body(hasXPath(
+                    "//*[local-name()='TenantConfig']//*[local-name()='Required']",
+                    equalTo("true")));
+    }
+
+    @Test
+    void tenantParameterDefinitionsEnforceTheCloudFrontQuota() {
+        String members = "<member><Name>parameter</Name></member>".repeat(6);
+
+        given()
+                .contentType(ContentType.XML)
+                .body(distributionConfigBody("origin-tenant-parameter-limit-" + UUID.randomUUID(), """
+                        <TenantConfig><ParameterDefinitions>%s</ParameterDefinitions></TenantConfig>
+                        """.formatted(members)))
+        .when()
+                .post(DISTRIBUTIONS)
+        .then()
+                .statusCode(400)
+                .body(hasXPath("//*[local-name()='Code']", equalTo("InvalidArgument")));
+    }
+
+    @Test
+    void tenantParameterDefinitionsAcceptTheCloudFrontQuotaOfFive() {
+        StringBuilder members = new StringBuilder();
+        for (int index = 1; index <= 5; index++) {
+            members.append("<member><Name>parameter-").append(index)
+                    .append("</Name><Definition><StringSchema><Required>false</Required>")
+                    .append("</StringSchema></Definition></member>");
+        }
+        String originId = "origin-tenant-parameter-five-" + UUID.randomUUID();
+        String id = postDistribution(distributionConfigBody(originId,
+                "<ConnectionMode>tenant-only</ConnectionMode><TenantConfig><ParameterDefinitions>"
+                        + members + "</ParameterDefinitions></TenantConfig>"));
+        String response = given()
+        .when()
+                .get(API + id + "/config")
+        .then()
+                .statusCode(200)
+                .extract().asString();
+
+        XmlParser.XmlElement definitions = XmlParser.extractElementTree(response, "ParameterDefinitions");
+        assertEquals(5, definitions.children().size());
+    }
+
+    @Test
+    void tenantConfigRejectsExcessiveNesting() {
+        String nested = "<unknown>".repeat(32) + "</unknown>".repeat(32);
+
+        given()
+                .contentType(ContentType.XML)
+                .body(distributionConfigBody("origin-tenant-config-depth-" + UUID.randomUUID(),
+                        "<TenantConfig><Unknown>" + nested + "</Unknown></TenantConfig>"))
+        .when()
+                .post(DISTRIBUTIONS)
+        .then()
+                .statusCode(400)
+                .body(hasXPath("//*[local-name()='Code']", equalTo("InvalidArgument")));
+    }
+
+    @Test
     void webAclIdRoundTripsThroughCreateUpdateAndDistributionReads() {
         String originId = "origin-web-acl-" + UUID.randomUUID();
         String firstAcl = "arn:aws:wafv2:us-east-1:000000000000:global/webacl/edge/first";
@@ -343,5 +422,75 @@ class CloudFrontDistributionConfigMembersTest {
         given().when().get(API + id + "/config").then()
                 .statusCode(200)
                 .body(hasXPath(WEB_ACL_ID, equalTo("")));
+    }
+
+    @Test
+    void connectionModeRoundTripsThroughCreateUpdateAndDistributionReads() {
+        String originId = "origin-connection-mode-" + UUID.randomUUID();
+        String created = given()
+                .contentType(ContentType.XML)
+                .body(distributionConfigBody(originId, "<ConnectionMode>tenant-only</ConnectionMode>"))
+        .when()
+            .post(DISTRIBUTIONS)
+        .then()
+            .statusCode(201)
+            .body(hasXPath(CONNECTION_MODE, equalTo("tenant-only")))
+            .extract().asString();
+        String id = XmlParser.extractFirst(created, "Id", null);
+
+        given().when().get(API + id + "/config").then()
+                .statusCode(200)
+                .body(hasXPath("//*[local-name()='ConnectionMode']", equalTo("tenant-only")));
+        given().when().get(API + id).then()
+                .statusCode(200)
+                .body(hasXPath(CONNECTION_MODE, equalTo("tenant-only")));
+        given().when().get(DISTRIBUTIONS).then()
+                .statusCode(200)
+                .body(hasXPath(summaryConnectionMode(id), equalTo("tenant-only")));
+
+        updateDistribution(id, distributionConfigBody(originId, "<ConnectionMode>tenant-only</ConnectionMode>"))
+            .statusCode(200)
+            .body(hasXPath(CONNECTION_MODE, equalTo("tenant-only")));
+    }
+
+    @Test
+    void connectionModeIsLeftOutWhenTheRequestOmitsIt() {
+        // No published sentence says which mode an omitted ConnectionMode reads back as, so
+        // the member is reported only when the caller set it.
+        String id = postDistribution(distributionConfigBody(
+                "origin-no-connection-mode-" + UUID.randomUUID(), ""));
+
+        given().when().get(API + id + "/config").then()
+                .statusCode(200)
+                .body(hasXPath("count(//*[local-name()='ConnectionMode'])", equalTo("0")));
+        given().when().get(DISTRIBUTIONS).then()
+                .statusCode(200)
+                .body(hasXPath("count(" + summaryConnectionMode(id) + ")", equalTo("0")));
+    }
+
+    @Test
+    void connectionModeOutsideItsEnumerationIsRefused() {
+        String originId = "origin-bad-connection-mode-" + UUID.randomUUID();
+        given()
+                .contentType(ContentType.XML)
+                .body(distributionConfigBody(originId, "<ConnectionMode>shared</ConnectionMode>"))
+        .when()
+            .post(DISTRIBUTIONS)
+        .then()
+            .statusCode(400)
+            .body(hasXPath("//*[local-name()='Code']", equalTo("InvalidArgument")))
+            .body(hasXPath("//*[local-name()='Message']",
+                    equalTo("The ConnectionMode specified is not valid.")));
+        // The refused request created no distribution.
+        given().when().get(DISTRIBUTIONS).then()
+                .statusCode(200)
+                .body(hasXPath("count(//*[local-name()='Origin']/*[local-name()='Id' and text()='"
+                        + originId + "'])", equalTo("0")));
+    }
+
+    private static String summaryConnectionMode(String id) {
+        return "//*[local-name()='DistributionSummary']"
+                + "[*[local-name()='Id' and text()='" + id + "']]"
+                + "/*[local-name()='ConnectionMode']";
     }
 }
