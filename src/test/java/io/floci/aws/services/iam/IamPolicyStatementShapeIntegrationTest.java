@@ -99,7 +99,8 @@ class IamPolicyStatementShapeIntegrationTest {
         String refused = unique("shape-empty");
         expectMalformed(iam("CreatePolicy").formParam("PolicyName", refused)
                 .formParam("PolicyDocument", STATEMENT_LIST_IS_EMPTY), SYNTAX);
-        expectMalformed(iam("CreatePolicy").formParam("PolicyName", unique("shape-string"))
+        String refusedString = unique("shape-string");
+        expectMalformed(iam("CreatePolicy").formParam("PolicyName", refusedString)
                 .formParam("PolicyDocument", STATEMENT_IS_A_STRING), SYNTAX);
 
         String name = unique("shape-version");
@@ -109,9 +110,13 @@ class IamPolicyStatementShapeIntegrationTest {
         cleanup.register(() -> iam("DeletePolicy").formParam("PolicyArn", arn).when().post("/").then().statusCode(200));
         expectMalformed(iam("CreatePolicyVersion").formParam("PolicyArn", arn)
                 .formParam("PolicyDocument", STATEMENT_LIST_IS_EMPTY), SYNTAX);
-        // the refused create stored nothing: its own ARN is not found
-        iam("GetPolicy").formParam("PolicyArn", arn.replace(name, refused)).when().post("/").then()
-                .statusCode(404).body(containsString("NoSuchEntity"));
+        iam("ListPolicyVersions").formParam("PolicyArn", arn).when().post("/").then().statusCode(200)
+                .body(containsString("<VersionId>v1</VersionId>"), not(containsString("<VersionId>v2</VersionId>")));
+        // the refused creates stored nothing: their own ARNs are not found
+        for (String missing : new String[] {refused, refusedString}) {
+            iam("GetPolicy").formParam("PolicyArn", arn.replace(name, missing)).when().post("/").then()
+                    .statusCode(404).body(containsString("NoSuchEntity"));
+        }
     }
 
     /** The other malformed shapes the suite asserts, on CreatePolicy, and a valid document still works. */
