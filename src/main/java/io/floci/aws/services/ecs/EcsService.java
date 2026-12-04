@@ -3792,17 +3792,19 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
      * {@code ClientException}, and any other resource kind stays an {@code InvalidParameterException}.
      */
     private AwsException taggedResourceNotFound(String resourceArn) {
-        String[] fields = resourceArn.split(":", 6);
-        if (fields.length == 6) {
-            if (!fields[4].isEmpty() && !fields[4].equals(regionResolver.getAccountId())) {
+        try {
+            AwsArnUtils.Arn arn = AwsArnUtils.parse(resourceArn);
+            if (!arn.accountId().isEmpty() && !arn.accountId().equals(regionResolver.getAccountId())) {
                 return new AwsException("InvalidParameterException", "The ARN provided is invalid.", 400);
             }
-            if (fields[5].startsWith("cluster/")) {
+            if (arn.resource().startsWith("cluster/")) {
                 return new AwsException("ClusterNotFoundException", "Cluster not found.", 400);
             }
-            if (fields[5].startsWith("task-definition/")) {
+            if (arn.resource().startsWith("task-definition/")) {
                 return new AwsException("ClientException", "Unable to describe task definition.", 400);
             }
+        } catch (IllegalArgumentException notAnArn) {
+            // falls through to the generic refusal
         }
         return new AwsException("InvalidParameterException", "Resource not found: " + resourceArn, 400);
     }
