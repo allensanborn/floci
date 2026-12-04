@@ -714,7 +714,7 @@ instanceTypes:
     localStorageGiB: 475
     supportedArchitectures:
       - x86_64
-    currentGeneration: false
+    currentGeneration: true
     encryptionInTransitSupported: false
     defaultNetworkCardIndex: 0
     ipv4AddressesPerInterface: 10
