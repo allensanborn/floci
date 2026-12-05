@@ -133,6 +133,23 @@ class CloudWatchMetricStreamsHandlerTest {
         assertEquals(1, streamsService.listMetricStreams(REGION).size());
     }
 
+    /**
+     * The Query protocol has no JSON "Names" key to be entirely absent from; it is the request
+     * having none of "Names" or "Names.member.N" at all, which {@code parseNames} must still tell
+     * apart from an explicit empty list.
+     */
+    @Test
+    void queryStartAndStopRefuseAbsentNamesAndChangeNothing() {
+        query("PutMetricStream", putParams("stream-f"));
+
+        for (String op : List.of("StopMetricStreams", "StartMetricStreams")) {
+            AwsException e = assertThrows(AwsException.class,
+                    () -> queryHandler.handle(op, new MultivaluedHashMap<>(), REGION));
+            assertEquals("ValidationError", e.getErrorCode());
+            assertEquals(MetricStream.STATE_RUNNING, streamsService.getMetricStream("stream-f", REGION).getState());
+        }
+    }
+
     @Test
     void bothProtocolsPageTheListWithMaxResultsAndNextToken() throws Exception {
         query("PutMetricStream", putParams("page-a"));
