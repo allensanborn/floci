@@ -255,7 +255,7 @@ public class PaymentCryptographyService implements Resettable, StoredResourceArn
         }
         // The usage says what the key is for, so a key without one is not a key: the service
         // refuses it rather than guessing a purpose for it.
-        String usage = usage(attributes);
+        String usage = PaymentCryptographyKeyRules.usageOf(attributes);
         // A key created by the service must carry a usage the reference lists; an imported
         // key keeps the usage its block carries, which is not gated here.
         if (ORIGIN_SERVICE.equals(origin)
@@ -1386,9 +1386,9 @@ public class PaymentCryptographyService implements Resettable, StoredResourceArn
         return modeCode(key.getKeyModesOfUse(), isKeyEncryptionKey(key.getKeyUsage()));
     }
 
-    /** Whether a mode of use is on. A key with no modes at all has every one of them. */
+    /** Whether a mode of use is on. A key with no modes at all has none of them. */
     private static boolean enabled(Map<String, Boolean> modes, String mode) {
-        return modes == null || Boolean.TRUE.equals(modes.get(mode));
+        return Boolean.TRUE.equals(modes.get(mode));
     }
 
     /** Whether a usage is a key encryption key's, whose modes wrap and unwrap. */
@@ -1400,14 +1400,14 @@ public class PaymentCryptographyService implements Resettable, StoredResourceArn
     /** Whether a key may wrap another key. */
     static boolean mayWrap(PaymentCryptographyKey key) {
         Map<String, Boolean> modes = key.getKeyModesOfUse();
-        return modes == null || Boolean.TRUE.equals(modes.get("Wrap"))
+        return Boolean.TRUE.equals(modes.get("Wrap"))
                 || Boolean.TRUE.equals(modes.get("Encrypt"));
     }
 
     /** Whether a key may unwrap another key. */
     static boolean mayUnwrap(PaymentCryptographyKey key) {
         Map<String, Boolean> modes = key.getKeyModesOfUse();
-        return modes == null || Boolean.TRUE.equals(modes.get("Unwrap"))
+        return Boolean.TRUE.equals(modes.get("Unwrap"))
                 || Boolean.TRUE.equals(modes.get("Decrypt"));
     }
 
@@ -1558,20 +1558,6 @@ public class PaymentCryptographyService implements Resettable, StoredResourceArn
     private static String string(Map<String, Object> attributes, String name, String fallback) {
         Object value = attributes.get(name);
         return value == null ? fallback : String.valueOf(value);
-    }
-
-    /**
-     * The usage of the key the attributes name.
-     *
-     * <p>The service requires it, as the reference does: a key's usage says
-     * what the key is for, and a key without one is not a key.
-     */
-    private static String usage(Map<String, Object> attributes) {
-        Object value = attributes.get("KeyUsage");
-        if (value == null || String.valueOf(value).isBlank()) {
-            throw new AwsException("ValidationException", "KeyUsage is required", 400);
-        }
-        return String.valueOf(value);
     }
 
     @Override

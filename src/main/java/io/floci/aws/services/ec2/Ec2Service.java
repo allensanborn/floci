@@ -1891,12 +1891,16 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     private static <T> Optional<T> getForOwner(StorageBackend<String, T> store, AccountAwareStorageBackend.AccountEntry<T> entry) {
+        return getForOwner(store, entry.accountId(), entry.key());
+    }
+
+    private static <T> Optional<T> getForOwner(StorageBackend<String, T> store, String accountId, String resourceKey) {
         if (store instanceof AccountAwareStorageBackend<?> rawAccountAware) {
             @SuppressWarnings("unchecked")
             AccountAwareStorageBackend<T> accountAware = (AccountAwareStorageBackend<T>) rawAccountAware;
-            return accountAware.getForAccount(entry.accountId(), entry.key());
+            return accountAware.getForAccount(accountId, resourceKey);
         }
-        return store.get(entry.key());
+        return store.get(resourceKey);
     }
 
     private static <T> void deleteForOwner(StorageBackend<String, T> store, AccountAwareStorageBackend.AccountEntry<T> entry) {
@@ -2759,6 +2763,10 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     public static String defaultSubnetId(String region, String azSuffix, String ownerAccountId) {
         return "subnet-" + Ec2Ids.stableHex(
                 "subnet::" + accountIdOrDefault(ownerAccountId) + "::" + region + "::" + azSuffix);
+    }
+
+    public static List<String> modelledAvailabilityZones(String region) {
+        return Arrays.stream(MODELLED_ZONE_SUFFIXES).map(suffix -> region + suffix).toList();
     }
 
     public static boolean isModelledAvailabilityZone(String region, String zone) {
@@ -10255,6 +10263,38 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         return instances.get(key(region, instanceId));
     }
 
+    /** Read-only IMDS view, scoped to the registered instance's account and current attachments. */
+    Map<String, Map<String, String>> networkMetadata(Instance registered) {
+        String account = accountOrDefault(registered.getOwnerId());
+        String region = registered.getRegion();
+        if (account == null || region == null) {
+            return Map.of();
+        }
+        synchronized (attachmentTopologyLock(region)) {
+            Instance current = findInstanceForAccount(account, region, registered.getInstanceId()).orElse(null);
+            if (current == null || (current.getState() != null && "terminated".equals(current.getState().getName()))) {
+                return Map.of();
+            }
+            Map<String, Map<String, String>> result = new LinkedHashMap<>();
+            for (InstanceNetworkInterface attached : List.copyOf(current.getNetworkInterfaces())) {
+                String mac = attached.getMacAddress();
+                if (mac == null || mac.isBlank()) {
+                    continue;
+                }
+                NetworkInterface stored = getForOwner(networkInterfaces, account,
+                        key(region, attached.getNetworkInterfaceId())).orElse(null);
+                if (stored != null && (stored.getAttachment() == null
+                        || !current.getInstanceId().equals(stored.getAttachment().getInstanceId()))) {
+                    continue;
+                }
+                Subnet subnet = getForOwner(subnets, account, key(region, attached.getSubnetId())).orElse(null);
+                Vpc vpc = getForOwner(vpcs, account, key(region, attached.getVpcId())).orElse(null);
+                result.put(mac, Ec2NetworkMetadata.fields(attached, stored, subnet, vpc));
+            }
+            return result;
+        }
+    }
+
     public Instance findInstanceById(String instanceId) {
         return findInstanceById(callerAccountId(), instanceId);
     }
@@ -12901,6 +12941,10 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         if (resourceId.startsWith("lt-")) {
             return "launch-template";
         }
+        // Before vpce-, which an endpoint service id also starts with.
+        if (resourceId.startsWith("vpce-svc-")) {
+            return "vpc-endpoint-service";
+        }
         if (resourceId.startsWith("vpce-")) {
             return "vpc-endpoint";
         }
@@ -14532,6 +14576,27 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         return findAnyVpcEntry(region, vpcId).map(AccountAwareStorageBackend.OwnedEntry::account);
     }
 
+    /**
+     * The account holding EC2's resource of {@code type} under {@code id} in {@code region}, which a request naming
+     * that resource by its id acts on whatever account it claims: {@link #createVpcPeeringConnection} records the
+     * accepter VPC under the account holding it, whatever {@code PeerOwnerId} says. The caller's own first, as
+     * {@link #findVpcOwnerAccount} finds it, but read in place: a pre-multi-account entry is the default account's and
+     * stays where it is, as an IAM read must leave the store as it is. Empty when no account holds it, or for a type
+     * it does not answer for.
+     */
+    public Optional<String> heldAccount(String region, String type, String id) {
+        if (!"vpc".equals(type) || !(vpcs instanceof AccountAwareStorageBackend<?> rawAccountAware)) {
+            return Optional.empty();
+        }
+        @SuppressWarnings("unchecked")
+        AccountAwareStorageBackend<Vpc> accountAware = (AccountAwareStorageBackend<Vpc>) rawAccountAware;
+        String key = key(region, id);
+        List<String> holders = accountAware.scanAllAccountEntries(key::equals).stream()
+                .map(AccountAwareStorageBackend.AccountEntry::accountId).toList();
+        String caller = callerAccountId();
+        return holders.contains(caller) ? Optional.of(caller) : holders.stream().findFirst();
+    }
+
     public List<VpcPeeringConnection> describeVpcPeeringConnections(String region, List<String> ids,
                                                                      Map<String, List<String>> filters) {
         return describeVpcPeeringConnections(region, ids, filterList(filters));
@@ -14541,13 +14606,22 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                                                              List<Map.Entry<String, List<String>>> filters) {
         ensureDefaultResources(region);
         String caller = callerAccountId();
-        return allVpcPeeringConnections().stream()
-                .filter(pcx -> visibleToAccount(pcx, caller))
-                .filter(pcx -> visibleFromRegion(pcx, region))
-                .filter(pcx -> ids.isEmpty() || ids.contains(pcx.getVpcPeeringConnectionId()))
+        return visibleVpcPeeringConnections(caller, region, ids)
                 .map(pcx -> withStoredTags(pcx, caller, region))
                 .filter(pcx -> matchesFilters(pcx, filters, region))
                 .collect(Collectors.toList());
+    }
+
+    /**
+     * The peering connections {@code caller} sees from {@code region} ({@link #visibleToAccount},
+     * {@link #visibleFromRegion}), those under {@code ids} when it names any, read across every account's store.
+     */
+    private Stream<VpcPeeringConnection> visibleVpcPeeringConnections(String caller, String region,
+                                                                      Collection<String> ids) {
+        return allVpcPeeringConnections().stream()
+                .filter(pcx -> visibleToAccount(pcx, caller))
+                .filter(pcx -> visibleFromRegion(pcx, region))
+                .filter(pcx -> ids.isEmpty() || ids.contains(pcx.getVpcPeeringConnectionId()));
     }
 
     /**
@@ -17478,12 +17552,22 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      * The resources of {@code type} EC2 holds for the caller under {@code ids}, keyed by id, as its Describe operation
      * answers them, which the IAM condition keys the request-resources table reads from a resource's members are
      * valued from: a network interface of any kind, stored, held by an instance or owned by an endpoint or a NAT
-     * gateway. All of them come from one pass over the stores, so a request naming many costs no more lookups than one
-     * naming a single resource. Empty for a type it does not answer for. An id it holds nothing under is absent, and
-     * the request fails on it. Reads only: it creates no default resources.
+     * gateway, and a peering connection the caller is a party to, seen from the Region of either side. All of them
+     * come from one pass over the stores, so a request naming many costs no more lookups than one naming a single
+     * resource. Empty for a type it does not answer for. An id it holds nothing under is absent, and the request fails
+     * on it. Reads only: it creates no default resources.
      */
     public Map<String, Object> heldResources(String region, String type, Collection<String> ids) {
-        if (!"network-interface".equals(type) || ids.isEmpty()) {
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        if ("vpc-peering-connection".equals(type)) {
+            Map<String, Object> held = new HashMap<>();
+            visibleVpcPeeringConnections(callerAccountId(), region, ids)
+                    .forEach(pcx -> held.put(pcx.getVpcPeeringConnectionId(), pcx));
+            return held;
+        }
+        if (!"network-interface".equals(type)) {
             return Map.of();
         }
         // The id filter rather than the id list: a filter leaves out what it does not match, where an id the store

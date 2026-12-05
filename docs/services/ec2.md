@@ -11,6 +11,15 @@ its botocore shape each comes from, are generated from the Service Reference and
 every interface is checked against its own keys and tags before any tag changes; another
 interface's VPC or tags cannot authorize it. Authorization reads do not create default resources.
 
+A request acting on a VPC peering connection carries its `ec2:AccepterVpc` and
+`ec2:RequesterVpc` as the ARNs of the two VPCs it joins, each in its own Region and account,
+so a cross-account or cross-Region peering can be scoped by either side.
+`CreateVpcPeeringConnection` takes them for the connection from its request: `PeerVpcId`,
+`PeerOwnerId` and `PeerRegion` for the accepter, `VpcId` for the requester, the caller's
+account and the request's Region where the request leaves the peer's out. An accepter VPC
+Floci holds is in the account holding it, as the connection records it, whatever
+`PeerOwnerId` claims.
+
 With IAM enforcement enabled, `CreateTags` and `DeleteTags` check every VPC endpoint ID
 against its endpoint ARN before changing any batch member. botocore gives no `vpce-` example,
 so the generated request resource table takes the prefix from the response examples of the
@@ -353,6 +362,9 @@ User data is returned as the original base64-decoded bytes, without decompressin
 | `GET /latest/meta-data/local-hostname` | Private DNS name |
 | `GET /latest/meta-data/hostname` | Private DNS name |
 | `GET /latest/meta-data/mac` | MAC address of first ENI |
+| `GET /latest/meta-data/network/interfaces/macs[/]` | MAC addresses of the instance's current attached interfaces |
+| `GET /latest/meta-data/network/interfaces/macs/{mac}[/]` | Available fields for that attached interface |
+| `GET /latest/meta-data/network/interfaces/macs/{mac}/{field}` | IPv4 interface identity, addresses, security groups, subnet and VPC CIDRs |
 | `GET /latest/meta-data/security-groups` | Security group names |
 | `GET /latest/meta-data/placement/availability-zone` | AZ |
 | `GET /latest/meta-data/placement/availability-zone-id` | AZ ID (for example `use1-az1`), the same ID `DescribeSubnets` reports for the zone |
@@ -364,6 +376,16 @@ User data is returned as the original base64-decoded bytes, without decompressin
 | `GET /latest/meta-data/identity-credentials/ec2/security-credentials/ec2-instance` | Instance identity role credentials |
 | `GET /latest/user-data` | Original user-data bytes, including compressed content |
 | `GET /latest/dynamic/instance-identity/document` | Identity document JSON |
+
+Network-interface metadata follows the registered instance's account and region,
+including primary and secondary addresses already represented in EC2 state.
+Detaching an interface removes it from this view. Unknown or unattached MACs and
+unavailable fields return `404`; IMDSv2 token requirements and instance isolation
+apply to every path. The modeled interfaces use network card zero. The existing
+IPv6 fields remain available for interfaces with IPv6 state. Delegated prefixes
+and public-address association metadata are not supplied by this view. These
+endpoints read existing state; they do not create guest interfaces or allocate
+addresses, and do not imply full VPC CNI compatibility.
 
 IAM credentials are served when the instance has an `IamInstanceProfile.Arn` that resolves to an existing instance profile with one role in the profile's account. The role list uses the role name, which can differ from the profile name. Missing profiles, missing roles, and requests for another role return `404`.
 
@@ -464,11 +486,17 @@ naming different VPCs find nothing.
 | DescribeDhcpOptions | Lists DHCP options sets by ID or filters, with paginated results. |
 | AssociateDhcpOptions | Associates an options set with a VPC; `default` leaves the VPC with no DHCP options. |
 | DeleteDhcpOptions | Deletes an unassociated DHCP options set. |
-| DescribeVpcEndpointServices | Lists common AWS interface endpoint services, and S3 and DynamoDB (gateway and interface), in every availability zone, named per partition (see [Partitions](../configuration/partitions.md)). A `ServiceName` filter is echoed back as asked. `DryRun=true` is answered with `DryRunOperation` before any id is looked up, so a well-formed id that names nothing still gets it. |
+| DescribeVpcEndpointServices | Lists common AWS interface endpoint services, and S3 and DynamoDB (gateway and interface), in every availability zone, named per partition (see [Partitions](../configuration/partitions.md)). A `ServiceName` filter is echoed back as asked. `DryRun=true` is answered with `DryRunOperation` before any id is looked up, so a well-formed id that names nothing still gets it. The account's own endpoint services are listed too, to that account only. |
 | CreateVpcEndpoint | Creates a VPC endpoint record, including its `PolicyDocument` and the per-subnet IPv4 and IPv6 addresses named by `SubnetConfiguration.N`. `IpAddressType` defaults to `ipv4`. Interface and gateway address types are stored as metadata. Synthesized endpoint interfaces still carry IPv4 only; IPv6 networking is not emulated. An `Ipv4` value outside the named subnet's CIDR, or among the first four or the last address AWS reserves in it, is rejected with `InvalidParameterValue`. |
 | DescribeVpcEndpoints | Lists or returns stored VPC endpoints, including their IP address type. |
 | ModifyVpcEndpoint | Associates or disassociates route tables, subnets and security groups, sets or resets the endpoint policy, and updates stored `IpAddressType` metadata. Omitting the type preserves its current value; malformed types are rejected before changes are applied. `SubnetConfiguration.N` replaces the addresses pinned for a subnet, under the same address validation as CreateVpcEndpoint. `DnsOptions` is accepted and ignored. |
 | DeleteVpcEndpoints | Deletes VPC endpoint records. |
+| CreateVpcEndpointServiceConfiguration | Creates a PrivateLink endpoint service backed by existing network or gateway load balancers, `Available` at once, with `ClientToken` replay and `vpc-endpoint-service` tags. `AcceptanceRequired` defaults to `true`. A `PrivateDnsName` is reported `pendingVerification`; no verification runs. |
+| DescribeVpcEndpointServiceConfigurations | Lists the account's endpoint services in the region, filtered by `service-id`, `service-name`, `service-state`, `supported-ip-address-types` or tags, with pagination. |
+| ModifyVpcEndpointServiceConfiguration | Changes acceptance, private DNS name, load balancers, IP address types and supported regions. |
+| DeleteVpcEndpointServiceConfigurations | Deletes endpoint services and their tags, listing unknown IDs under `unsuccessful`. |
+| DescribeVpcEndpointServicePermissions | Lists the principals recorded as allowed on an endpoint service. |
+| ModifyVpcEndpointServicePermissions | Records or removes allowed principals (`*`, or an account root, user, role or organizational unit ARN). They are not enforced. |
 | DescribeVpnGateways | Validates filters and returns empty discovery results; explicit IDs return not-found errors. |
 | CreateDefaultVpc | Creates or returns the default VPC for the region. |
 | AssociateVpcCidrBlock | Adds a secondary CIDR block association to a VPC. |
@@ -476,6 +504,11 @@ naming different VPCs find nothing.
 
 `DescribeVpnGateways` provides discovery compatibility when no resources exist; virtual
 private gateway lifecycles are not modelled.
+
+Endpoint services are configuration only: no traffic is forwarded, other accounts cannot discover
+them, endpoint connections (`DescribeVpcEndpointConnections`, `AcceptVpcEndpointConnections`,
+`RejectVpcEndpointConnections`) are not served, and deleting a load balancer an endpoint service uses is
+not refused.
 
 ### Subnets
 
@@ -1493,7 +1526,7 @@ Validation matches AWS behavior:
 
 | Action | Description |
 |--------|-------------|
-| CreateFlowLogs | Creates flow logs for the given resources; returns one flow log id per resource. A `vpc-flow-log` `TagSpecification` tags each one, and `DescribeFlowLogs` returns the tags. |
+| CreateFlowLogs | Creates flow logs for the given resources; returns one flow log id per resource. A `vpc-flow-log` `TagSpecification` tags each one, and `DescribeFlowLogs` returns the tags. `DestinationOptions` (`FileFormat`, `HiveCompatiblePartitions`, `PerHourPartition`) are stored and returned by `DescribeFlowLogs`; an `s3` flow log created without them reports `plain-text`, `false`, `false`, and a `cloud-watch-logs` flow log omits the element. A partition flag that is not a boolean is refused. |
 | DescribeFlowLogs | Lists stored flow logs, optionally filtered by id. |
 | DeleteFlowLogs | Deletes the named flow logs. `DryRun=true` is answered with `DryRunOperation` and deletes nothing. |
 

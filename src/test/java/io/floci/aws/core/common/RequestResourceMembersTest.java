@@ -1,6 +1,7 @@
 package io.floci.aws.core.common;
 
 import io.floci.aws.core.common.RequestResourceMembers.ArnFormat;
+import io.floci.aws.core.common.RequestResourceMembers.MadeResourceKey;
 import io.floci.aws.core.common.RequestResourceMembers.Member;
 import io.floci.aws.core.common.RequestResourceMembers.Resource;
 import io.floci.aws.testing.MockQueryRequests;
@@ -43,6 +44,79 @@ import static org.mockito.Mockito.when;
 class RequestResourceMembersTest {
 
     private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
+
+    /**
+     * A structure key's fill gives the field of each variable of its ARN type's format but the partition, and a
+     * create's made resource keys are structure keys of the type it makes, each parameter filling one of the key's
+     * variables; anything else is refused.
+     */
+    @Test
+    void structureAndMadeResourceKeysAreReadAndChecked() throws Exception {
+        ObjectNode document = (ObjectNode) MAPPER.readTree("""
+                {
+                  "namespaces": {"ec2": ["ec2"]},
+                  "arnFormats": {"ec2": {
+                    "vpc": "arn:${Partition}:ec2:${Region}:${Account}:vpc/${VpcId}",
+                    "vpc-peering-connection":
+                      "arn:${Partition}:ec2:${Region}:${Account}:vpc-peering-connection/${VpcPeeringConnectionId}"
+                  }},
+                  "resourceKeys": {"ec2": {"vpc-peering-connection": {
+                    "ec2:AccepterVpc": {"member": "AccepterVpcInfo", "arn": "vpc",
+                                        "fill": {"Account": "OwnerId", "Region": "Region", "VpcId": "VpcId"}},
+                    "ec2:VpcPeeringConnectionID": {"member": "VpcPeeringConnectionId"}
+                  }}},
+                  "madeResourceKeys": {"ec2:CreateVpcPeeringConnection": {
+                    "ec2:AccepterVpc": {"type": "vpc-peering-connection", "arn": "vpc",
+                                        "query": {"Account": "PeerOwnerId", "Region": "PeerRegion",
+                                                  "VpcId": "PeerVpcId"}}
+                  }},
+                  "operations": {
+                    "ec2:CreateVpcPeeringConnection": {"resources": [
+                      {"type": "vpc-peering-connection", "fill": {}, "made": true}]},
+                    "ec2:AcceptVpcPeeringConnection": {"resources": [
+                      {"type": "vpc-peering-connection", "fill": {"VpcPeeringConnectionId": "VpcPeeringConnectionId"}}]}
+                  }
+                }
+                """);
+        RequestResourceMembers.Table table = parse(document.toString());
+        Map<String, RequestResourceMembers.ResourceKey> keys =
+                table.resourceKeys().get("ec2").get("vpc-peering-connection");
+        assertEquals(Map.of("Account", "OwnerId", "Region", "Region", "VpcId", "VpcId"),
+                keys.get("ec2:AccepterVpc").fill());
+        assertEquals(Map.of(), keys.get("ec2:VpcPeeringConnectionID").fill());
+        assertEquals(new MadeResourceKey("vpc-peering-connection", "vpc",
+                        Map.of("Account", "PeerOwnerId", "Region", "PeerRegion", "VpcId", "PeerVpcId")),
+                table.madeResourceKeys().get("ec2:CreateVpcPeeringConnection").get("ec2:AccepterVpc"));
+        for (String fill : List.of("{\"Region\":\"Region\",\"VpcId\":\"VpcId\"}",
+                "{\"Account\":\"OwnerId\",\"Partition\":\"P\",\"Region\":\"Region\",\"VpcId\":\"VpcId\"}",
+                "{\"Account\":\"\",\"Region\":\"Region\",\"VpcId\":\"VpcId\"}", "\"OwnerId\"")) {
+            ObjectNode changed = document.deepCopy();
+            ((ObjectNode) changed.path("resourceKeys").path("ec2").path("vpc-peering-connection")
+                    .path("ec2:AccepterVpc")).set("fill", MAPPER.readTree(fill));
+            IllegalStateException failure = assertThrows(IllegalStateException.class, () -> parse(changed.toString()));
+            assertTrue(failure.getMessage().contains("resource keys"), failure.getMessage());
+        }
+        ObjectNode unfilled = document.deepCopy();
+        ((ObjectNode) unfilled.path("resourceKeys").path("ec2").path("vpc-peering-connection")
+                .path("ec2:VpcPeeringConnectionID")).set("fill", MAPPER.readTree("{\"VpcId\":\"VpcId\"}"));
+        assertThrows(IllegalStateException.class, () -> parse(unfilled.toString()));
+        for (String made : List.of(
+                "{\"ec2:CreateVpcPeeringConnection\":{\"ec2:AccepterVpc\":{\"type\":\"vpc\",\"arn\":\"vpc\","
+                        + "\"query\":{\"VpcId\":\"PeerVpcId\"}}}}",
+                "{\"ec2:CreateVpcPeeringConnection\":{\"ec2:AccepterVpc\":{\"type\":\"vpc-peering-connection\","
+                        + "\"arn\":\"vpc-peering-connection\",\"query\":{\"VpcId\":\"PeerVpcId\"}}}}",
+                "{\"ec2:CreateVpcPeeringConnection\":{\"ec2:AccepterVpc\":{\"type\":\"vpc-peering-connection\","
+                        + "\"arn\":\"vpc\",\"query\":{\"Partition\":\"PeerPartition\"}}}}",
+                "{\"ec2:CreateVpcPeeringConnection\":{\"ec2:VpcPeeringConnectionID\":{\"type\":"
+                        + "\"vpc-peering-connection\",\"arn\":\"vpc\",\"query\":{}}}}",
+                "{\"ec2:AcceptVpcPeeringConnection\":{\"ec2:AccepterVpc\":{\"type\":\"vpc-peering-connection\","
+                        + "\"arn\":\"vpc\",\"query\":{\"VpcId\":\"PeerVpcId\"}}}}")) {
+            ObjectNode changed = document.deepCopy();
+            changed.set("madeResourceKeys", MAPPER.readTree(made));
+            IllegalStateException failure = assertThrows(IllegalStateException.class, () -> parse(changed.toString()));
+            assertTrue(failure.getMessage().contains("resource keys"), failure.getMessage());
+        }
+    }
 
     /**
      * The types the table gives as lying within a type's format are its narrower ones, which an ARN fitting both is
@@ -778,13 +852,15 @@ class RequestResourceMembersTest {
                                     accountGiven(other, given), given.keySet()))), other).stream())
                             .distinct().toList();
                     StoredResourceArns stored = runningOn(namespace, arn, resource.byDefault());
+                    // A request whose members its path or query carry is a REST one.
+                    WireProtocol protocol = located.isEmpty() ? WireProtocol.AWS_JSON_1_1 : WireProtocol.REST;
                     assertEquals(named, RequestResources.of(operation.getKey(),
-                            sentWith(servedBy(json(body.toString()), resource.endpoint()), query), "aws", "us-east-1",
-                            "000000000000", stored, labels), body + " " + labels + " " + query);
+                            sentWith(servedBy(json(body.toString()), resource.endpoint(), protocol), query), "aws",
+                            "us-east-1", "000000000000", stored, labels), body + " " + labels + " " + query);
                     if (given.keySet().stream().noneMatch(Member::map)) {
                         assertEquals(named, RequestResources.of(operation.getKey(),
-                                sentWith(servedBy(form(form.toString()), resource.endpoint()), query), "aws", "us-east-1",
-                                "000000000000", stored, labels), form + " " + labels + " " + query);
+                                sentWith(servedBy(form(form.toString()), resource.endpoint(), protocol), query), "aws",
+                                "us-east-1", "000000000000", stored, labels), form + " " + labels + " " + query);
                     }
                 })));
     }
@@ -1184,12 +1260,17 @@ class RequestResourceMembersTest {
     }
 
     static ContainerRequestContext servedBy(ContainerRequestContext request, String endpoint) {
+        return servedBy(request, endpoint, WireProtocol.AWS_JSON_1_1);
+    }
+
+    /** The request, claimed by the service of the endpoint as one sent over the protocol. */
+    static ContainerRequestContext servedBy(ContainerRequestContext request, String endpoint, WireProtocol protocol) {
         if (endpoint != null) {
             ServiceDescriptor service = new ServiceDescriptor(endpoint, endpoint, true, true, null, null, 0L, null,
                     ServiceProtocol.JSON, Set.of(ServiceProtocol.JSON), Set.of(), Set.of(), Set.of(), Set.of(),
                     Set.of());
             when(request.getProperty(AwsProtocolClaimFilter.CLAIM_PROPERTY))
-                    .thenReturn(new ProtocolClaim(WireProtocol.AWS_JSON_1_1, service, null, null));
+                    .thenReturn(new ProtocolClaim(protocol, service, null, null));
         }
         return request;
     }

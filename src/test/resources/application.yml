@@ -485,6 +485,7 @@ floci:
       enabled: true
     pricing:
       enabled: true
+      aws-price-list: false
     ce:
       enabled: true
     cur:
@@ -566,6 +567,8 @@ floci:
     macie2:
       enabled: true
     kinesisvideo:
+      enabled: true
+    observabilityadmin:
       enabled: true
     account:
       enabled: true
