@@ -649,12 +649,6 @@ public class CloudWatchMetricsQueryHandler {
         return Response.ok(AwsQueryResponse.envelopeEmptyResult("StopMetricStreams", null)).build();
     }
 
-    /** Null when Names is absent, so the service can refuse it while accepting an empty list. */
-    private List<String> parseNames(MultivaluedMap<String, String> params) {
-        List<String> names = memberValues(params, params.keySet(), "Names");
-        return names.isEmpty() && !params.containsKey("Names") ? null : names;
-    }
-
     private Response handleGetOTelEnrichment(String region) {
         // A stopped enrichment answers its status alone: AWS omits the rest while it is stopped.
         XmlBuilder xml = otelEnrichment.get(region)
@@ -740,6 +734,12 @@ public class CloudWatchMetricsQueryHandler {
     private static Boolean optionalBoolean(MultivaluedMap<String, String> params, String member) {
         String value = params.getFirst(member);
         return value == null ? null : Boolean.parseBoolean(value);
+    }
+
+    /** Null when Names is absent, so the service can refuse it while accepting an empty list. */
+    private List<String> parseNames(MultivaluedMap<String, String> params) {
+        List<String> names = memberValues(params, params.keySet(), "Names");
+        return names.isEmpty() && !params.containsKey("Names") ? null : names;
     }
 
     /**
