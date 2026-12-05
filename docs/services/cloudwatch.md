@@ -486,6 +486,8 @@ with no Region; a metric stream by its `Name` or each of its `Names`, as
 A Query list is read as the handler reads it, every member it numbers in the order of the numbers,
 past a gap and in the bare `AlarmNames.N` spelling too, so each alarm, dashboard or stream a request
 acts on is checked, and each tag it passes is an `aws:RequestTag/<key>`.
+The resource metrics configuration operations carry the `ResourceArn` they name as
+`cloudwatch:ResourceArn`, over Query, JSON and CBOR (see [IAM](iam.md)).
 
 JSON `PutMetricData` accepts a gzip-compressed body (`Content-Encoding: gzip`), which the AWS
 CLI, boto3 and the other SDKs that call CloudWatch over JSON send by default for any body of
@@ -953,16 +955,26 @@ when it is deleted. The resource has no tag setting, so enrichment starts with r
 and resource tags for telemetry must run first: an `AWS::ObservabilityAdmin::TelemetryEnrichment` in the
 same template starts it, with a `DependsOn` to order the two. A change to the filters updates them in
 place as `UpdateOTelEnrichment` does, so a list the template drops is cleared, and a stack update that
-fails puts the previous filters back. The resource is one per account and Region: `Ref` and
+fails puts the previous filters back, without the checks a new request gets, since they were accepted
+when written. The resource is one per account and Region: `Ref` and
 `AccountId` return the account ID, `Status` returns `RUNNING`, and a create while enrichment already
 runs fails with `AlreadyExists`, as CloudFormation's resource handler contract requires of a create.
+The resource schema's model validation comes first and fails with `InvalidRequest`: more than 100
+selectors in a list (`Model validation failed (#/IncludeFilters: expected maximum item count: 100,
+found: 101)`), more than 100 `MetricNames`, and a selector or a metric name given twice in one list
+(`array items are not unique`).
 
 A selector's `Namespace` must be 1 to 255 characters and not start with a colon, its `MetricNames`
 1 to 255 characters each, and each list holds at most 100 entries, refused with AWS's
 `1 validation error detected: Value ':Bad' at 'includeFilters.1.member.namespace' failed to satisfy
 constraint: Member must satisfy regular expression pattern: [^:].*` form. More than 100 selectors
 across both lists is refused with `A maximum of 100 filters is allowed across IncludeFilters and
-ExcludeFilters combined.`, the documentation's sentence, as AWS's answer is not recorded. A selector
+ExcludeFilters combined.`, the documentation's sentence, as AWS's answer is not recorded. Two selectors
+for the same namespace in one list are refused with `ValidationError` (400) and `The service enforces a
+combined cap of 100 selectors across IncludeFilters and ExcludeFilters, and rejects more than one
+selector for the same namespace within a direction.`, the `AWS::CloudWatch::OTelEnrichment` schema's
+own sentence, as AWS quotes no message for it. Namespaces match exactly and case-sensitively, and one
+namespace may sit in both lists, where `ExcludeFilters` wins. A selector
 naming metrics without a `Namespace` is refused as a null namespace, over Query as over JSON and CBOR,
 rather than read as no selector. Over JSON, a filter list or `MetricNames` sent as a structure or a
 scalar is refused with `SerializationException` (`Start of structure or map found where not expected.`,
@@ -1054,7 +1066,10 @@ created, and the old one is deleted once the update completes. A stack update th
 previous selections back. A create for an ARN that has a configuration fails with `AlreadyExists`, as
 CloudFormation's resource handler contract requires of a create, and leaves that configuration as it
 is. `CreatedAt` and `UpdatedAt` are read-only, so a template that sets either fails with `InvalidRequest`. A
-configuration already deleted with its replication group is taken as deleted.
+configuration already deleted with its replication group is taken as deleted. The resource schema's
+model validation also fails with `InvalidRequest` before anything is configured: a `MetricSelections`
+the template gives holds exactly one selection (`Model validation failed (#/MetricSelections: expected
+maximum item count: 1, found: 2)`), and its `IncludeMetrics` 1 to 500 names.
 
 ### Composite alarm evaluation
 

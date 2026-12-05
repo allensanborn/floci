@@ -9,12 +9,14 @@ import io.floci.aws.services.redshiftserverless.RedshiftServerlessRuntime;
 import io.floci.aws.testing.AwsTestClients;
 import io.floci.aws.testing.EnforcementFixtures;
 import io.floci.aws.testing.IamEnforcementProfile;
+import io.floci.aws.testing.OrganizationsFixture;
 import io.floci.aws.testing.PartitionCleanup;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.test.InjectMock;
 import io.quarkus.test.common.http.TestHTTPResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
+import io.restassured.path.json.JsonPath;
 import io.restassured.path.json.config.JsonPathConfig;
 import io.restassured.response.ValidatableResponse;
 import io.restassured.specification.RequestSpecification;
@@ -68,6 +70,9 @@ import static org.mockito.Mockito.when;
 class IamRequestResourceEnforcementIntegrationTest {
 
     private static final String ADMIN = "test";
+    /** The management account of the organization a test of Organizations makes, and the account it invites. */
+    private static final String ORGANIZATION_OWNER = "868686868686";
+    private static final String INVITEE = "868686868699";
     private static final String ACCOUNT = "000000000000";
     private static final String REGION = "us-east-1";
     private static final String ELB = "arn:aws:elasticloadbalancing:" + REGION + ":" + ACCOUNT + ":";
@@ -76,6 +81,8 @@ class IamRequestResourceEnforcementIntegrationTest {
     private static final String REDSHIFT = "arn:aws:redshift:" + REGION + ":" + ACCOUNT + ":";
     /** The X-Amz-Target prefix of ECS operations. */
     private static final String ECS_API = "AmazonEC2ContainerServiceV20141113.";
+    /** The X-Amz-Target prefix of Network Firewall operations. */
+    private static final String NFW_API = "NetworkFirewall_20201112.";
     private static final String WORKGROUPS = "arn:aws:redshift-serverless:" + REGION + ":" + ACCOUNT + ":workgroup/";
     /** The AWS Load Balancer Controller's create, tag-on-create and listener statements (its policy v2.14.0). */
     private static final String CONTROLLER_CREATE = "{\"Effect\":\"Allow\",\"Action\":[\"elasticloadbalancing:CreateLoadBalancer\","
@@ -4109,6 +4116,86 @@ class IamRequestResourceEnforcementIntegrationTest {
     }
 
     /**
+     * An Organizations request naming an account or an OU by its id alone is checked on the ARN its organization holds
+     * for it, which carries the organization's id beside the one the request gives
+     * ({@code account/o-<organization>/<account>}): a grant on one account's ARN reads it and refuses another, and an
+     * {@code aws:ResourceTag} condition reads the tags Organizations keeps on an OU. A member's request on an OU is
+     * judged across accounts, refused on the member's own grant alone and allowed where the organization's resource
+     * policy grants it too. The account the organization invites reads the handshake inviting it on its own policies,
+     * on the handshake's ARN in the management account, whatever the organization's resource policy grants.
+     */
+    @Test
+    void anOrganizationsRequestIsCheckedOnTheResourceItsIdNames() {
+        OrganizationsFixture organizations = new OrganizationsFixture();
+        organizations.request(ORGANIZATION_OWNER, "CreateOrganization", "{\"FeatureSet\":\"ALL\"}").post("/").then()
+                .statusCode(200);
+        cleanup.register(organizations::cleanup);
+        String dev = organizations.createAccount(ORGANIZATION_OWNER, "res-dev-" + suffix() + "@example.com", "Dev");
+        String ops = organizations.createAccount(ORGANIZATION_OWNER, "res-ops-" + suffix() + "@example.com", "Ops");
+        String root = organizations.request(ORGANIZATION_OWNER, "ListRoots", "{}").post("/").then().statusCode(200)
+                .extract().path("Roots[0].Id");
+        JsonPath dataUnit = organizations.request(ORGANIZATION_OWNER, "CreateOrganizationalUnit",
+                organizationalUnit(root, "data")).post("/").then().statusCode(200).extract().jsonPath();
+        String data = dataUnit.getString("OrganizationalUnit.Id");
+        String web = organizations.request(ORGANIZATION_OWNER, "CreateOrganizationalUnit", organizationalUnit(root,
+                "web")).post("/").then().statusCode(200).extract().path("OrganizationalUnit.Id");
+        String devArn = organizations.request(ORGANIZATION_OWNER, "DescribeAccount", "{\"AccountId\":\"" + dev + "\"}")
+                .post("/").then().statusCode(200).extract().path("Account.Arn");
+
+        User user = userIn(ORGANIZATION_OWNER, "res-org");
+        String account = "organizations:DescribeAccount";
+        user.policy(allowOn(account, devArn));
+        organizations(user, "DescribeAccount", "{\"AccountId\":\"" + dev + "\"}").statusCode(200);
+        refusedJson(organizations(user, "DescribeAccount", "{\"AccountId\":\"" + ops + "\"}"), account);
+        String unit = "organizations:DescribeOrganizationalUnit";
+        user.policy(onTeam(unit));
+        organizations(user, "DescribeOrganizationalUnit", "{\"OrganizationalUnitId\":\"" + data + "\"}")
+                .statusCode(200);
+        refusedJson(organizations(user, "DescribeOrganizationalUnit", "{\"OrganizationalUnitId\":\"" + web + "\"}"),
+                unit);
+
+        User member = userIn(dev, "res-member");
+        member.policy(allowOn(unit, "*"));
+        refusedJson(organizations(member, "DescribeOrganizationalUnit", "{\"OrganizationalUnitId\":\"" + data + "\"}"),
+                unit);
+        organizations.request(ORGANIZATION_OWNER, "PutResourcePolicy",
+                delegation(dev, unit, dataUnit.getString("OrganizationalUnit.Arn"))).post("/").then().statusCode(200);
+        cleanup.register(() -> organizations.request(ORGANIZATION_OWNER, "DeleteResourcePolicy", "{}").post("/"));
+        organizations(member, "DescribeOrganizationalUnit", "{\"OrganizationalUnitId\":\"" + data + "\"}")
+                .statusCode(200);
+        refusedJson(organizations(member, "DescribeOrganizationalUnit", "{\"OrganizationalUnitId\":\"" + web + "\"}"),
+                unit);
+
+        JsonPath invitation = organizations.request(ORGANIZATION_OWNER, "InviteAccountToOrganization",
+                "{\"Target\":{\"Id\":\"" + INVITEE + "\",\"Type\":\"ACCOUNT\"}}").post("/").then().statusCode(200)
+                .extract().jsonPath();
+        String handshake = "{\"HandshakeId\":\"" + invitation.getString("Handshake.Id") + "\"}";
+        cleanup.register(() -> organizations.request(ORGANIZATION_OWNER, "CancelHandshake", handshake).post("/"));
+        User invitee = userIn(INVITEE, "res-invitee");
+        String read = "organizations:DescribeHandshake";
+        invitee.policy(allowOn(read, invitation.getString("Handshake.Arn")));
+        organizations(invitee, "DescribeHandshake", handshake).statusCode(200);
+        invitee.policy(allowOn(read, invitation.getString("Handshake.Arn") + "0"));
+        refusedJson(organizations(invitee, "DescribeHandshake", handshake), read);
+    }
+
+    /** PutResourcePolicy's body: a delegation policy letting the account run the action on the resource. */
+    private static String delegation(String account, String action, String resource) {
+        return "{\"Content\":\"{\\\"Version\\\":\\\"2012-10-17\\\",\\\"Statement\\\":[{\\\"Effect\\\":\\\"Allow\\\","
+                + "\\\"Principal\\\":{\\\"AWS\\\":\\\"arn:aws:iam::" + account + ":root\\\"},"
+                + "\\\"Action\\\":\\\"" + action + "\\\",\\\"Resource\\\":\\\"" + resource + "\\\"}]}\"}";
+    }
+
+    /** CreateOrganizationalUnit's body: an OU under the parent, named and tagged after the team. */
+    private static String organizationalUnit(String parent, String team) {
+        return "{\"ParentId\":\"" + parent + "\",\"Name\":\"res-" + team + "\",\"Tags\":" + teamTag(team) + "}";
+    }
+
+    private static ValidatableResponse organizations(User user, String action, String body) {
+        return send(user, "organizations", "AWSOrganizationsV20161128." + action, "1.1", body);
+    }
+
+    /**
      * An Athena query execution is checked on its workgroup in the Region it was started in, whichever Region the
      * request is sent to: a grant on another Region's workgroup of the same name does not reach it, a deny on its own
      * workgroup is not passed by through another Region, and a grant on its own workgroup lets the caller read it.
@@ -4157,6 +4244,124 @@ class IamRequestResourceEnforcementIntegrationTest {
         user.policy(allowOn("athena:GetNamedQuery", workgroups + "reports"));
         refusedJson(send(user, "athena", "AmazonAthena.GetNamedQuery", "1.1", "{\"NamedQueryId\":\"" + id + "\"}"),
                 "athena:GetNamedQuery");
+    }
+
+    /**
+     * A Network Firewall request is checked on the firewall it names by its name or its ARN, the ARN Floci mints
+     * ({@code firewall/<name>}): with no grant the read is refused, a grant on one firewall reads it and refuses
+     * another, and a deny on one refuses it beside an allow on every resource. An {@code aws:ResourceTag} condition
+     * reads the tags Network Firewall keeps on the firewall, and on the firewall policy a tag call names by its ARN.
+     */
+    @Test
+    void aNetworkFirewallRequestIsCheckedOnTheFirewallItNames() {
+        String policy = firewallPolicy("data");
+        String otherPolicy = firewallPolicy("web");
+        String tagged = networkFirewall(policy, "data");
+        String other = networkFirewall(policy, "web");
+        String firewalls = "arn:aws:network-firewall:" + REGION + ":" + ACCOUNT + ":firewall/";
+        String describe = "network-firewall:DescribeFirewall";
+
+        User user = user("res-nfw");
+        user.policy(allowOn("network-firewall:ListFirewalls", "*"));
+        refusedJson(describeFirewall(user, "{\"FirewallName\":\"" + tagged + "\"}"), describe);
+        user.policy(allowOn(describe, firewalls + tagged));
+        describeFirewall(user, "{\"FirewallName\":\"" + tagged + "\"}").statusCode(200);
+        describeFirewall(user, "{\"FirewallArn\":\"" + firewalls + tagged + "\"}").statusCode(200);
+        refusedJson(describeFirewall(user, "{\"FirewallName\":\"" + other + "\"}"), describe);
+        refusedJson(describeFirewall(user, "{\"FirewallArn\":\"" + firewalls + other + "\"}"), describe);
+
+        user.policy(allowOn(describe, "*") + "," + denyOn(describe, firewalls + tagged));
+        refusedJson(describeFirewall(user, "{\"FirewallName\":\"" + tagged + "\"}"), describe);
+        describeFirewall(user, "{\"FirewallName\":\"" + other + "\"}").statusCode(200);
+
+        user.policy(onTeam(describe) + "," + onTeam("network-firewall:ListTagsForResource"));
+        describeFirewall(user, "{\"FirewallName\":\"" + tagged + "\"}").statusCode(200);
+        refusedJson(describeFirewall(user, "{\"FirewallName\":\"" + other + "\"}"), describe);
+        send(user, "network-firewall", NFW_API + "ListTagsForResource", "1.0", "{\"ResourceArn\":\"" + policy + "\"}")
+                .statusCode(200);
+        refusedJson(send(user, "network-firewall", NFW_API + "ListTagsForResource", "1.0",
+                "{\"ResourceArn\":\"" + otherPolicy + "\"}"), "network-firewall:ListTagsForResource");
+    }
+
+    /**
+     * A Network Firewall rule group is checked on the ARN a request names it by, and one named by its name and type
+     * on {@code *}, as the table reads it. A firewall a request makes is checked on the firewall policy it names as
+     * well as on itself: a grant on every firewall alone refuses the create, and one on the policy beside it lets it
+     * run, tagging the firewall it makes as a grant of {@code TagResource} lets it.
+     */
+    @Test
+    void aNetworkFirewallRuleGroupIsCheckedOnItsArnAndACreateOnThePolicyItNames() {
+        String edge = ruleGroup();
+        String core = ruleGroup();
+        String rules = "network-firewall:DescribeRuleGroup";
+        User user = user("res-nfw-rules");
+        user.policy(allowOn(rules, edge));
+        describeRuleGroup(user, "{\"RuleGroupArn\":\"" + edge + "\"}").statusCode(200);
+        refusedJson(describeRuleGroup(user, "{\"RuleGroupArn\":\"" + core + "\"}"), rules);
+        refusedJson(describeRuleGroup(user, "{\"RuleGroupName\":\"" + edge.substring(edge.lastIndexOf('/') + 1)
+                + "\",\"Type\":\"STATEFUL\"}"), rules);
+
+        String policy = firewallPolicy("data");
+        String firewalls = "arn:aws:network-firewall:" + REGION + ":" + ACCOUNT + ":firewall/";
+        String create = "network-firewall:CreateFirewall";
+        String name = deletedAfterwards("res-nfw-made-" + suffix());
+        String request = firewallRequest(name, policy, teamTag("data"));
+        String tagging = allowOn("network-firewall:TagResource", firewalls + "*");
+        user.policy(allowOn(create, firewalls + "*") + "," + tagging);
+        refusedJson(send(user, "network-firewall", NFW_API + "CreateFirewall", "1.0", request), create);
+        user.policy(allowOn(create, firewalls + "*") + "," + allowOn(create, policy) + "," + tagging);
+        send(user, "network-firewall", NFW_API + "CreateFirewall", "1.0", request).statusCode(200);
+    }
+
+    /** A Network Firewall stateful rule group, deleted afterwards; its ARN. */
+    private String ruleGroup() {
+        String arn = adminJson("network-firewall", NFW_API + "CreateRuleGroup", "1.0")
+                .body("{\"RuleGroupName\":\"res-nfw-rules-" + suffix() + "\",\"Type\":\"STATEFUL\",\"Capacity\":10}")
+                .post("/").then().statusCode(200).extract().path("RuleGroupResponse.RuleGroupArn");
+        cleanup.register(() -> adminJson("network-firewall", NFW_API + "DeleteRuleGroup", "1.0")
+                .body("{\"RuleGroupArn\":\"" + arn + "\"}").post("/"));
+        return arn;
+    }
+
+    /** A Network Firewall firewall policy passing every packet, tagged with the team, deleted afterwards; its ARN. */
+    private String firewallPolicy(String team) {
+        String arn = adminJson("network-firewall", NFW_API + "CreateFirewallPolicy", "1.0")
+                .body("{\"FirewallPolicyName\":\"res-nfw-policy-" + suffix() + "\",\"FirewallPolicy\":"
+                        + "{\"StatelessDefaultActions\":[\"aws:pass\"],\"StatelessFragmentDefaultActions\":"
+                        + "[\"aws:pass\"]},\"Tags\":" + teamTag(team) + "}")
+                .post("/").then().statusCode(200).extract().path("FirewallPolicyResponse.FirewallPolicyArn");
+        cleanup.register(() -> adminJson("network-firewall", NFW_API + "DeleteFirewallPolicy", "1.0")
+                .body("{\"FirewallPolicyArn\":\"" + arn + "\"}").post("/"));
+        return arn;
+    }
+
+    /** A firewall on the policy, tagged with the team, without delete protection, deleted afterwards; its name. */
+    private String networkFirewall(String policy, String team) {
+        String name = deletedAfterwards("res-nfw-" + suffix());
+        adminJson("network-firewall", NFW_API + "CreateFirewall", "1.0")
+                .body(firewallRequest(name, policy, teamTag(team))).post("/").then().statusCode(200);
+        return name;
+    }
+
+    /** The name of a firewall, which is deleted afterwards if a request makes it. */
+    private String deletedAfterwards(String name) {
+        cleanup.register(() -> adminJson("network-firewall", NFW_API + "DeleteFirewall", "1.0")
+                .body("{\"FirewallName\":\"" + name + "\"}").post("/"));
+        return name;
+    }
+
+    /** A CreateFirewall request for a firewall of the name on the policy, without delete protection, with the tags. */
+    private static String firewallRequest(String name, String policy, String tags) {
+        return "{\"FirewallName\":\"" + name + "\",\"FirewallPolicyArn\":\"" + policy + "\",\"VpcId\":\"vpc-1\","
+                + "\"SubnetMappings\":[{\"SubnetId\":\"subnet-1\"}],\"DeleteProtection\":false,\"Tags\":" + tags + "}";
+    }
+
+    private static ValidatableResponse describeFirewall(User user, String body) {
+        return send(user, "network-firewall", NFW_API + "DescribeFirewall", "1.0", body);
+    }
+
+    private static ValidatableResponse describeRuleGroup(User user, String body) {
+        return send(user, "network-firewall", NFW_API + "DescribeRuleGroup", "1.0", body);
     }
 
     private static ValidatableResponse glue(String operation, String body) {
@@ -4512,8 +4717,13 @@ class IamRequestResourceEnforcementIntegrationTest {
     }
 
     private User user(String name) {
+        return userIn(ADMIN, name);
+    }
+
+    /** An IAM user of the account whose root key is {@code root}, which that root makes. */
+    private User userIn(String root, String name) {
         String userName = name + "-" + suffix();
-        return new User(userName, EnforcementFixtures.createUser(cleanup, baseUri.getPort(), auth(ADMIN, "iam"),
+        return new User(root, userName, EnforcementFixtures.createUser(cleanup, baseUri.getPort(), auth(root, "iam"),
                 userName).accessKeyId());
     }
 
@@ -4525,11 +4735,12 @@ class IamRequestResourceEnforcementIntegrationTest {
         return Long.toString(System.nanoTime(), 36);
     }
 
-    /** An IAM user whose one inline policy each test replaces. */
-    private record User(String name, String accessKeyId) {
+    /** An IAM user of the account whose root key is {@code root}, whose one inline policy each test replaces. */
+    private record User(String root, String name, String accessKeyId) {
 
         void policy(String statements) {
-            admin("iam").formParam("Action", "PutUserPolicy").formParam("UserName", name)
+            given().header("Authorization", auth(root, "iam")).formParam("Action", "PutUserPolicy")
+                    .formParam("UserName", name)
                     .formParam("PolicyName", "p")
                     .formParam("PolicyDocument", "{\"Version\":\"2012-10-17\",\"Statement\":[" + statements + "]}")
                     .post("/").then().statusCode(200);

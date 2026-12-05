@@ -317,6 +317,7 @@ public class DocDbService {
             }
             try {
                 namedSubnetGroup = rdsService.getDbSubnetGroup(subnetGroup, region);
+                subnetGroup = namedSubnetGroup.getDbSubnetGroupName();
             } catch (AwsException e) {
                 throw new AwsException("DBSubnetGroupNotFoundFault",
                         "DB subnet group '" + subnetGroup + "' does not exist.", 404);
