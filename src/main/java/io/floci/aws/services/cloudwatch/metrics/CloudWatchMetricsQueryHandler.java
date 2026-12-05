@@ -752,10 +752,6 @@ public class CloudWatchMetricsQueryHandler {
         return value == null ? null : Boolean.parseBoolean(value);
     }
 
-    private List<String> parseNames(MultivaluedMap<String, String> params) {
-        return memberValues(params, params.keySet(), "Names");
-    }
-
     /**
      * The filters of a metric stream or of OTel enrichment. A character in a name that XML 1.0 cannot carry, which
      * nothing refuses, is written as U+FFFD so the response stays well-formed.
