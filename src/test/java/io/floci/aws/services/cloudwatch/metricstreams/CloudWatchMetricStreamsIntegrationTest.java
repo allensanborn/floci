@@ -127,6 +127,14 @@ class CloudWatchMetricStreamsIntegrationTest {
 
         query("GetMetricStream").formParam("Name", "skip-missing")
             .when().post("/").then().statusCode(404);
+
+        putStream("skip-two");
+        json("StopMetricStreams", "{\"Names\": [\"skip-two\", \"skip-missing-2\"]}")
+                .when().post("/").then().statusCode(200);
+        assertState("skip-two", "stopped");
+        json("StartMetricStreams", "{\"Names\": [\"skip-missing-2\", \"skip-two\"]}")
+                .when().post("/").then().statusCode(200);
+        assertState("skip-two", "running");
     }
 
     @Test
