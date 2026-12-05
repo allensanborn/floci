@@ -1,8 +1,7 @@
 package io.floci.aws.services.emr;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.services.ec2.model.Instance;
@@ -14,6 +13,8 @@ import io.floci.aws.services.eventbridge.EventBridgeService;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.testing.InMemoryStorageFactory;
 import io.floci.aws.testing.MutableClock;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -90,6 +91,8 @@ final class EmrServiceFixture {
         final List<Set<String>> kept = new ArrayList<>();
         // Each resize asked for: its cluster and the nodes it wants.
         final List<ClusterStorage.Yarn> resizes = new ArrayList<>();
+        // Each cluster whose Trino workers a resize brought to its nodes.
+        final List<String> trinoResizes = new ArrayList<>();
         boolean refuse;
         Runnable whileCreating = () -> { };
         // Whether a cluster's network has an instance metadata relay, as where its steps have a network of Floci's.
@@ -211,6 +214,11 @@ final class EmrServiceFixture {
         }
 
         @Override
+        public void resizeQueryEngine(String clusterId) {
+            trinoResizes.add(clusterId);
+        }
+
+        @Override
         public void archiveContainerLogs(String clusterId, String accountId, String region, String logFolder) {
             containerLogs.add(List.of(clusterId, logFolder));
         }
@@ -256,14 +264,17 @@ final class EmrServiceFixture {
         static final String IMAGE = "sha256:" + "3".repeat(64);
         // Each image asked for: its release, then the two it is made of, then whether it has Hive, and Pig.
         final List<List<String>> asked = new ArrayList<>();
+        // The Trino image each one asked for has the CLI of, null for none, in the same order.
+        final List<String> trinoImages = new ArrayList<>();
         // Each image released, by id.
         final List<String> released = new ArrayList<>();
         RuntimeException failure;
 
         @Override
         public String image(String releaseLabel, String sparkImage, String hiveImage, boolean withHive,
-                            boolean withPig) {
+                            boolean withPig, EmrQueryEngine engine, String trinoImage) {
             asked.add(List.of(releaseLabel, sparkImage, hiveImage, String.valueOf(withHive), String.valueOf(withPig)));
+            trinoImages.add(trinoImage);
             if (failure != null) {
                 throw failure;
             }
@@ -276,7 +287,7 @@ final class EmrServiceFixture {
         }
     }
 
-    final ObjectMapper objectMapper = new ObjectMapper();
+    final ObjectMapper objectMapper = JacksonConfig.jsonMapper();
     final List<JsonNode> published = new ArrayList<>();
     final MutableClock clock;
     final EmrEventPublisher publisher;
@@ -427,6 +438,35 @@ final class EmrServiceFixture {
                 iam);
     }
 
+    /**
+     * A new service on the same storage and clock, as {@link #restart} builds, with Floci's Trino on at its defaults,
+     * its steps' threads this fixture's, and its events not delivered.
+     */
+    EmrService withTrino() {
+        return withEngines(true, false);
+    }
+
+    /**
+     * A new service on the same storage and clock, as {@link #restart} builds, with Floci's Trino, PrestoDB, both or
+     * neither on at their defaults, its steps' threads this fixture's, and its events not delivered.
+     */
+    EmrService withEngines(boolean trino, boolean presto) {
+        EmulatorConfig config = config(false);
+        when(config.services().emr().trino().enabled()).thenReturn(trino);
+        when(config.services().emr().trino().image()).thenReturn("trinodb/trino:%s");
+        when(config.services().emr().trino().memoryMb()).thenReturn(2048);
+        when(config.services().emr().trino().maxWorkers()).thenReturn(4);
+        when(config.services().emr().trino().workerMemoryMb()).thenReturn(1024);
+        when(config.services().emr().presto().enabled()).thenReturn(presto);
+        when(config.services().emr().presto().image()).thenReturn("prestodb/presto:%s");
+        when(config.services().emr().presto().memoryMb()).thenReturn(2048);
+        when(config.services().emr().presto().maxWorkers()).thenReturn(4);
+        when(config.services().emr().presto().workerMemoryMb()).thenReturn(1024);
+        return new EmrService(storage, config, new RegionResolver(REGION, ACCOUNT), publisher, clock,
+                mock(EmrService.Wakeups.class), runner, bootstrap, clusterStorage, releaseImages, this::handToThread,
+                iam);
+    }
+
     /** A new service on the same storage and clock, as {@link #restart} builds, with this default release label. */
     EmrService withDefaultReleaseLabel(String label) {
         EmulatorConfig config = config(false);
@@ -504,8 +544,8 @@ final class EmrServiceFixture {
         return published.stream().map(event -> {
             JsonNode detail = event.path("detail");
             return detail.has("stepId")
-                    ? detail.path("state").asText() + " " + detail.path("name").asText()
-                    : detail.path("state").asText();
+                    ? detail.path("state").asString() + " " + detail.path("name").asString()
+                    : detail.path("state").asString();
         }).toList();
     }
 

@@ -5,9 +5,9 @@ import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.path.xml.XmlPath;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.postgresql.Driver;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -59,6 +59,9 @@ class RdsPostgresMasterRoleIntegrationTest {
 
                 sql.execute("CREATE ROLE cdc LOGIN");
                 sql.execute("GRANT rds_replication TO cdc");
+                sql.execute("CREATE ROLE dba LOGIN");
+                sql.execute("GRANT rds_superuser TO dba");
+                assertEquals("true", row(sql, "SELECT pg_has_role('dba', 'rds_superuser', 'member')::text"));
                 sql.execute("CREATE ROLE app_user LOGIN");
                 sql.execute("GRANT rds_iam TO app_user");
             }
@@ -136,6 +139,6 @@ class RdsPostgresMasterRoleIntegrationTest {
     }
 
     private static Connection connect(int port, String database, Properties properties) throws SQLException {
-        return DriverManager.getConnection("jdbc:postgresql://localhost:" + port + "/" + database, properties);
+        return new Driver().connect("jdbc:postgresql://localhost:" + port + "/" + database, properties);
     }
 }

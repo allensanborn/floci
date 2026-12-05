@@ -62,6 +62,31 @@ and that is what gets recorded.
 With `floci.tls.enabled`, Floci's own TCP proxy relays every connection to Quarkus, so the source address is the
 loopback address.
 
+## Caller identity
+
+Each record's `userIdentity` describes the caller as CloudTrail's
+[userIdentity element](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-user-identity.html)
+types it:
+
+- `Root` for the account's own credentials (the `test` credential, or an access key ID that is the account ID), and
+  for the credentials the root's `GetSessionToken` issued: `principalId` is the account ID, `arn` the account's
+  `root` ARN, and `userName` the account's alias, absent when it has none, since "the userName field can't contain
+  Root".
+- `IAMUser` for a user's access key, and for the credentials a user's `GetSessionToken` issued, with `userName`.
+- `AssumedRole` for a role session: `principalId` is the role ID and the session name, `arn` the session's
+  `assumed-role` ARN, and `sessionContext.sessionIssuer` the role (`type: Role`). A session opened with
+  `AssumeRoleWithWebIdentity` names its identity provider in `sessionContext.webIdFederationData.federatedProvider`:
+  the IAM OIDC identity provider's ARN when the role's account has one for the token's issuer, the issuer's name
+  otherwise.
+- `FederatedUser` for a federation token, with the root or the IAM user that called `GetFederationToken` as its
+  `sessionContext.sessionIssuer`.
+
+Temporary credentials carry a `sessionContext` with the session's `attributes`: `creationDate`, when they were
+issued, and `mfaAuthenticated`, `true` for a `GetSessionToken` session opened with an MFA code. A session opened with a source
+identity names it in `sessionContext.sourceIdentity`. A long-term key carries no `sessionContext`.
+
+A request IAM enforcement refuses names the same caller in its `errorMessage`.
+
 ## Encryption and CloudWatch Logs settings
 
 `CreateTrail` and `UpdateTrail` record `KmsKeyId`, `CloudWatchLogsLogGroupArn` and `CloudWatchLogsRoleArn`, and `DescribeTrails` returns them, so a Terraform `aws_cloudtrail` with encryption or log delivery reads back what it declared. `UpdateTrail` with an empty value clears one, as on AWS. A log group without a role is refused with `InvalidCloudWatchLogsRoleArnException`, and a role without a log group with `InvalidCloudWatchLogsLogGroupArnException`. The settings are recorded only: log files are not encrypted, events are not delivered to the log group, and `KmsKeyId` is stored as sent (an alias is not resolved to the key ARN, and an unknown key is not refused).
@@ -78,17 +103,24 @@ Both success and `AwsException` paths emit; the latter populates
 `errorCode` / `errorMessage` (`NoSuchKey`, `NoSuchBucketPolicy`, etc.).
 
 If `floci.services.iam.enforcement-enabled` is set, IAM-deny responses also
-emit records with `errorCode: "AccessDenied"`, named after the operation that
-was refused. Besides the ops above, that covers the object ACL and tagging
-operations, `PutObjectRetention`, `GetObjectAttributes`, and the `POST`
-operations `CreateMultipartUpload`, `CompleteMultipartUpload`, `RestoreObject`
-and `SelectObjectContent`. A `POST` is named from the request's
-sub-resource, since `CreateMultipartUpload` and `CompleteMultipartUpload` are
-both checked as `s3:PutObject` and `SelectObjectContent` as `s3:GetObject`. A request
-refused for a permission it needs besides its own, such as
-`s3:PutObjectTagging` for an upload that sets tags, is recorded as the
-operation. A browser `POST` upload, whose credential is in its form fields, is
-recorded as `PostObject` when IAM refuses it.
+emit records with `errorCode: "AccessDenied"`, for every operation CloudTrail
+records as a data event on an object of a general purpose bucket, named as
+CloudTrail names it and marked `readOnly` as it does. The operations, their
+names and their flags come from `src/main/resources/aws/cloudtrail-s3-data-events.json`,
+which `make cloudtrail-s3-data-events-sync` generates from botocore's S3 model,
+the S3 user guide's [data events table](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
+(vendored by `tools/aws/fetch_cloudtrail_s3_data_events.py`) and AWS's S3 service
+reference. A request is named after the operation it matched, so `HeadBucket`,
+`CopyObject`, `UploadPart` and `CreateMultipartUpload` are recorded as themselves
+although they are checked as `s3:ListBucket` or `s3:PutObject`. `ListObjectsV2`
+is recorded as `ListObjects`, the only name the guide lists for a general
+purpose bucket, and `PutObjectRetention` as `PutObjectLockRetention`, as the
+guide says. A request refused for a permission it needs besides its own, such
+as `s3:PutObjectTagging` for an upload that sets tags, is recorded as the
+operation. An operation CloudTrail records as a management event, such as
+`ListBuckets` or `GetBucketPolicy`, is not recorded as a data event. A browser
+`POST` upload, whose credential is in its form fields, is recorded as
+`PostObject` when IAM refuses it.
 
 ## IAM Coverage
 

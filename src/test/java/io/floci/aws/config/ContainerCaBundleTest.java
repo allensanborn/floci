@@ -2,15 +2,19 @@ package io.floci.aws.config;
 
 import com.sun.net.httpserver.HttpsServer;
 import io.floci.aws.core.common.Pem;
+import io.floci.aws.core.common.tls.TlsKeyAlgorithm;
 import io.floci.aws.services.acm.CertificateGenerator;
 import io.floci.aws.services.acm.model.KeyAlgorithm;
 import io.floci.aws.services.lambda.launcher.BootstrapProcess;
 import io.floci.aws.testing.ExtraCaConfigs;
 import io.floci.aws.testing.LocalHttpsServer;
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLHandshakeException;
@@ -53,6 +57,8 @@ import static org.mockito.Mockito.when;
  * The CA bundle handed to every container Floci launches: the JVM's public roots followed by
  * Floci's trust anchor, and the environment entries that make each runtime read it.
  */
+@ResourceLock(ParallelLocks.TLS_CONFIG)
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class ContainerCaBundleTest {
 
     @TempDir
@@ -72,7 +78,7 @@ class ContainerCaBundleTest {
     void endpointTrustIsTheConfiguredCertificatesThenTheLocalCa() throws Exception {
         FlociCertificateAuthority configured = FlociCertificateAuthority.loadOrCreate(tempDir.resolve("configured"));
         CertificateGenerator.GeneratedCertificate leaf = configured.issueServerCertificate("localhost",
-                List.of("localhost"), KeyAlgorithm.RSA_2048, null);
+                List.of("localhost"), TlsKeyAlgorithm.RSA_2048, null);
         Path chain = Files.writeString(tempDir.resolve("chain.pem"),
                 leaf.certificatePem() + leaf.privateKeyPem() + configured.caPem());
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
@@ -152,7 +158,7 @@ class ContainerCaBundleTest {
         Path tlsDir = tempDir.resolve("tls");
         FlociCertificateAuthority ca = FlociCertificateAuthority.loadOrCreate(tlsDir);
         CertificateGenerator.GeneratedCertificate leaf = ca.issueServerCertificate("floci", List.of("floci"),
-                KeyAlgorithm.RSA_2048, null);
+                TlsKeyAlgorithm.RSA_2048, null);
         Path chainFile = Files.writeString(tempDir.resolve("user-chain.pem"),
                 leaf.certificatePem() + leaf.privateKeyPem() + ca.caPem());
 

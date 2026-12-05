@@ -1,8 +1,6 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.RestAssured;
@@ -18,6 +16,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -47,7 +48,7 @@ class DynamoDbVectorSearchIntegrationTest {
 
     private static final String CT = "application/x-amz-json-1.0";
     private static final String TARGET = "DynamoDB_20120810.";
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private static final String DOCS = "VectorSearchDocs";
     private static final String PLAIN = "VectorPlainIndex";
@@ -125,7 +126,7 @@ class DynamoDbVectorSearchIntegrationTest {
     private static List<String> keysOf(JsonNode response) {
         List<String> keys = new ArrayList<>();
         for (JsonNode result : response.path("SearchResults")) {
-            keys.add(result.path("Item").path("pk").path("S").asText());
+            keys.add(result.path("Item").path("pk").path("S").asString());
         }
         return keys;
     }
@@ -141,7 +142,7 @@ class DynamoDbVectorSearchIntegrationTest {
     private static List<String> vectorOf(JsonNode searchResult) {
         List<String> components = new ArrayList<>();
         for (JsonNode component : searchResult.path("Item").path("embedding").path("L")) {
-            components.add(component.path("N").asText());
+            components.add(component.path("N").asString());
         }
         return components;
     }
@@ -376,8 +377,8 @@ class DynamoDbVectorSearchIntegrationTest {
         JsonNode response = json("SearchVectors", search(DOCS, "cosine", 1, ""));
         JsonNode item = response.path("SearchResults").path(0).path("Item");
 
-        assertEquals("a", item.path("pk").path("S").asText());
-        assertEquals("item a", item.path("label").path("S").asText());
+        assertEquals("a", item.path("pk").path("S").asString());
+        assertEquals("item a", item.path("label").path("S").asString());
         assertTrue(item.path("embedding").isMissingNode(), "the vector is not projected by default");
     }
 
@@ -1101,7 +1102,7 @@ class DynamoDbVectorSearchIntegrationTest {
     // AWS refuses a value the expression does not use, so each request sends only its own.
     private static String valuesFor(String expression) throws Exception {
         ObjectNode values = MAPPER.createObjectNode();
-        Iterator<Map.Entry<String, JsonNode>> pool = MAPPER.readTree(FILTER_VALUES).fields();
+        Iterator<Map.Entry<String, JsonNode>> pool = MAPPER.readTree(FILTER_VALUES).properties().iterator();
         while (pool.hasNext()) {
             Map.Entry<String, JsonNode> value = pool.next();
             if (Pattern.compile(Pattern.quote(value.getKey()) + "(?![A-Za-z0-9_])").matcher(expression).find()) {
@@ -1137,6 +1138,13 @@ class DynamoDbVectorSearchIntegrationTest {
         return "Invalid SearchConditionExpression: Incorrect number of operands for operator or "
                 + "function; operator or function: " + function + ", number of operands: 2";
     }
+
+    private static String invalidFunction(String name) {
+        return "Invalid SearchConditionExpression: Invalid function name; function: " + name;
+    }
+
+    private static final String RESERVED_NAME = "Invalid SearchConditionExpression: Attribute name is a "
+            + "reserved keyword; reserved keyword: name";
 
     private static String operandType(String op, String type) {
         return "Invalid SearchConditionExpression: Incorrect operand type for operator or function; "
@@ -1270,6 +1278,26 @@ class DynamoDbVectorSearchIntegrationTest {
                         operandType("<", "BOOL")),
                 Arguments.of("full", "tenant = :t AND attribute_exists(:p)", EXISTS_NEEDS_PATH),
                 Arguments.of("full", "tenant = :t AND attribute_exists(size(price))", EXISTS_NEEDS_PATH),
+                Arguments.of("full", "tenant = :t AND nope(category)", invalidFunction("nope")),
+                Arguments.of("full", "tenant = :t AND ATTRIBUTE_EXISTS(price)", invalidFunction("ATTRIBUTE_EXISTS")),
+                Arguments.of("full", "tenant = :t AND SIZE(category) = :p", invalidFunction("SIZE")),
+                Arguments.of("full", "tenant = :t AND name(category)", invalidFunction("name")),
+                Arguments.of("full", "tenant = :t AND nope(:c)", invalidFunction("nope")),
+                Arguments.of("full", "tenant = :t AND category = nope(price)", invalidFunction("nope")),
+                Arguments.of("full", "tenant = :t AND nope(category) IN (:c)", invalidFunction("nope")),
+                Arguments.of("full", "tenant = :t AND nope(price) BETWEEN :n2 AND :n4", invalidFunction("nope")),
+                Arguments.of("full", "tenant = :t AND attribute_exists(nope(category))", invalidFunction("nope")),
+                Arguments.of("full", "tenant = :t AND nope(category) = :missing", invalidFunction("nope")),
+                Arguments.of("full", "tenant = :t AND size(nope(:missing)) = :p",
+                        "Invalid SearchConditionExpression: An expression attribute value used in "
+                        + "expression is not defined; attribute value: :missing"),
+                Arguments.of("full", "tenant = :t AND nope(name)", RESERVED_NAME),
+                Arguments.of("full", "tenant = :t AND begins_with(category, :a) AND nope(category)",
+                        invalidFunction("nope")),
+                Arguments.of("full", "tenant = :t AND category < :bool AND nope(category)", operandType("<", "BOOL")),
+                Arguments.of("full", "tenant = :t AND nope(category) AND category < :bool", invalidFunction("nope")),
+                Arguments.of("full", "tenant = :t AND nope()",
+                        "Invalid SearchConditionExpression: Syntax error; token: \")\", near: \"()\""),
                 Arguments.of("full", "tenant = :t AND tenant = :u AND zz = :z", HASH_ONCE),
                 Arguments.of("full", "zz = :z AND tenant = :t AND tenant = :u", HASH_ONCE),
                 Arguments.of("full", "tenant = :t AND tenant = :p", HASH_ONCE),
@@ -1322,6 +1350,119 @@ class DynamoDbVectorSearchIntegrationTest {
             "SearchConditionExpression": "%s",
             "ExpressionAttributeValues": %s
             """.formatted(expression, valuesFor(expression))), message);
+    }
+
+    private static final String UNUSED_VALUE_X = "Value provided in ExpressionAttributeValues unused in "
+            + "expressions: keys: {:x}";
+    private static final String UNUSED_NAME_X = "Value provided in ExpressionAttributeNames unused in "
+            + "expressions: keys: {#x}";
+    private static final String EMPTY_NAMES = "ExpressionAttributeNames must not be empty";
+    private static final String EMPTY_VALUES = "ExpressionAttributeValues must not be empty";
+    private static final String VALUES_NEED_EXPRESSION = "ExpressionAttributeValues can only be "
+            + "specified when using expressions";
+    private static final String NAMES_NEED_EXPRESSION = "ExpressionAttributeNames can only be "
+            + "specified when using expressions";
+    private static final String UNDEFINED_ZZ = "Invalid ProjectionExpression: An expression attribute "
+            + "name used in the document path is not defined; attribute name: #zz";
+    private static final String MISSING_TABLE = "VectorNoSuchFilterTable";
+    private static final String TENANT_EQUALS = "\"tenant = :t\"";
+    private static final String T_VALUES = "{\":t\": {\"S\": \"t1\"}}";
+    private static final String TX_VALUES = "{\":t\": {\"S\": \"t1\"}, \":x\": {\"S\": \"x\"}}";
+    private static final String X_VALUES = "{\":x\": {\"S\": \"x\"}}";
+    private static final String X_NAMES = "{\"#x\": \"x\"}";
+    private static final String CX_NAMES = "{\"#c\": \"category\", \"#x\": \"x\"}";
+    private static final String C_NAMES = "{\"#c\": \"category\"}";
+    private static final String LONG_CONDITION = "\"tenant = :t" + " ".repeat(4086) + "\"";
+    private static final String DEEP_CONDITION = "\"" + "NOT ".repeat(25000) + "tenant = :t\"";
+    private static final String LONG_PROJECTION = "\"category" + " ".repeat(4089) + "\"";
+    private static final String CONDITION_TOO_LONG = "Invalid SearchConditionExpression: Expression size "
+            + "has exceeded the maximum allowed size;";
+    private static final String PROJECTION_TOO_LONG = "Invalid ProjectionExpression: Expression size has "
+            + "exceeded the maximum allowed size;";
+
+    private static String members(String condition, String values, String names, String projection) {
+        StringBuilder members = new StringBuilder();
+        if (condition != null) {
+            members.append(",\n\"SearchConditionExpression\": ").append(condition);
+        }
+        if (values != null) {
+            members.append(",\n\"ExpressionAttributeValues\": ").append(values);
+        }
+        if (names != null) {
+            members.append(",\n\"ExpressionAttributeNames\": ").append(names);
+        }
+        if (projection != null) {
+            members.append(",\n\"ProjectionExpression\": ").append(projection);
+        }
+        return members.toString();
+    }
+
+    static Stream<Arguments> searchChecksBeforeTheTableLookup() {
+        return Stream.of(
+                Arguments.of(FILTERS, members(TENANT_EQUALS, TX_VALUES, null, null), UNUSED_VALUE_X),
+                Arguments.of(FILTERS, members(TENANT_EQUALS, T_VALUES, X_NAMES, null), UNUSED_NAME_X),
+                Arguments.of(FILTERS, members(TENANT_EQUALS, TX_VALUES, X_NAMES, null), UNUSED_NAME_X),
+                Arguments.of(FILTERS, members("\"tenant = :t AND attribute_exists(category.x)\"", TX_VALUES,
+                        null, null), NESTED),
+                Arguments.of(FILTERS, members("\"attribute_exists(price)\"", X_VALUES, null, null),
+                        UNUSED_VALUE_X),
+                Arguments.of(FILTERS, members(TENANT_EQUALS, T_VALUES, CX_NAMES, "\"#c\""), UNUSED_NAME_X),
+                Arguments.of(FILTERS, members(TENANT_EQUALS, null, "{}", null), EMPTY_NAMES),
+                Arguments.of(FILTERS, members("\"tenant = :t AND\"", "{}", null, null), EMPTY_VALUES),
+                Arguments.of(FILTERS, members("\"attribute_exists(price)\"", "{}", "{}", null), EMPTY_NAMES),
+                Arguments.of(FILTERS, members("\"attribute_exists(price)\"", "{}", null, "\"#zz\""),
+                        EMPTY_VALUES),
+                Arguments.of(FILTERS, members("\"tenant = :t AND attribute_exists(category.x)\"", T_VALUES,
+                        null, "\"#zz\""), UNDEFINED_ZZ),
+                Arguments.of(FILTERS, members("\"tenant = :t AND\"", null, null, "\"a,,b\""),
+                        "Invalid ProjectionExpression: Syntax error; token: \",\", near: \",,b\""),
+                Arguments.of(FILTERS, members(null, T_VALUES, null, null), VALUES_NEED_EXPRESSION),
+                Arguments.of(FILTERS, members(null, null, X_NAMES, null), NAMES_NEED_EXPRESSION),
+                Arguments.of(FILTERS, members(null, T_VALUES, X_NAMES, null), NAMES_NEED_EXPRESSION),
+                Arguments.of(FILTERS, members(null, T_VALUES, C_NAMES, "\"#c\""), VALUES_NEED_EXPRESSION),
+                Arguments.of(FILTERS, members(null, T_VALUES, null, "\"#zz\""), VALUES_NEED_EXPRESSION),
+                Arguments.of(FILTERS, members(null, null, CX_NAMES, "\"#c\""), UNUSED_NAME_X),
+                Arguments.of(FILTERS, members(null, null, C_NAMES, "\"#c\""), "SearchConditionExpression "
+                        + "must be provided when SearchSchema has a HASH key"),
+                Arguments.of(MISSING_TABLE, members("\"tenant = :t AND nope(category)\"", T_VALUES, null, null),
+                        invalidFunction("nope")),
+                Arguments.of(MISSING_TABLE, members(TENANT_EQUALS, TX_VALUES, null, null), UNUSED_VALUE_X),
+                Arguments.of(MISSING_TABLE, members(TENANT_EQUALS, T_VALUES, null, "\"#zz\""), UNDEFINED_ZZ),
+                Arguments.of(MISSING_TABLE, members("\"attribute_exists(price)\"", "{}", null, null),
+                        EMPTY_VALUES),
+                Arguments.of(MISSING_TABLE, members(null, T_VALUES, null, null), VALUES_NEED_EXPRESSION),
+                Arguments.of(MISSING_TABLE, members(LONG_CONDITION, T_VALUES, null, null), CONDITION_TOO_LONG),
+                Arguments.of(MISSING_TABLE, members(DEEP_CONDITION, T_VALUES, null, null), CONDITION_TOO_LONG),
+                Arguments.of(MISSING_TABLE, members(TENANT_EQUALS, T_VALUES, null, LONG_PROJECTION),
+                        PROJECTION_TOO_LONG),
+                Arguments.of(MISSING_TABLE, members(LONG_CONDITION, T_VALUES, null, LONG_PROJECTION),
+                        PROJECTION_TOO_LONG),
+                Arguments.of(FILTERS, members(LONG_CONDITION, T_VALUES, null, "\"#zz\""), UNDEFINED_ZZ),
+                Arguments.of(FILTERS, members(LONG_CONDITION, "{}", null, null), EMPTY_VALUES));
+    }
+
+    @ParameterizedTest(name = "[{index}] {0}: {2}")
+    @Order(50)
+    @MethodSource("searchChecksBeforeTheTableLookup")
+    void searchVectorsChecksTheExpressionsBeforeItLooksUpTheTable(String table, String extraMembers,
+                                                                  String message) {
+        expectValidation("SearchVectors", search(table, "full", 10, extraMembers), message);
+    }
+
+    @Test
+    @Order(51)
+    void searchVectorsAcceptsAProjectionThatUsesANameAlias() throws Exception {
+        JsonNode response = json("SearchVectors", search(FILTERS, "full", 10,
+                members(TENANT_EQUALS, T_VALUES, C_NAMES, "\"#c\"")));
+        assertFalse(response.path("SearchResults").isEmpty());
+        boolean projected = false;
+        for (JsonNode result : response.path("SearchResults")) {
+            List<String> attributes = new ArrayList<>();
+            result.path("Item").propertyNames().iterator().forEachRemaining(attributes::add);
+            assertTrue(List.of("category").containsAll(attributes));
+            projected |= !attributes.isEmpty();
+        }
+        assertTrue(projected);
     }
 
 }

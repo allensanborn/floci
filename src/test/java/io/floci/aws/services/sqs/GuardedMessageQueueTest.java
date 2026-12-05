@@ -1,7 +1,6 @@
 package io.floci.aws.services.sqs;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.InMemoryStorage;
@@ -12,14 +11,18 @@ import io.floci.aws.services.sqs.GuardedMessageQueue.HandleResult;
 import io.floci.aws.services.sqs.GuardedMessageQueue.MessageCounts;
 import io.floci.aws.services.sqs.model.Message;
 import io.floci.aws.services.sqs.model.MessageAttributeValue;
+import io.floci.aws.testing.ParallelLocks;
 import io.floci.aws.testing.StorageTestBackends;
 import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
 
 import java.nio.file.Path;
 import java.time.Instant;
@@ -51,6 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class GuardedMessageQueueTest {
 
     private static final String KEY = "us-east-1::/000000000000/failure";
@@ -702,7 +706,7 @@ class GuardedMessageQueueTest {
 
             assertThrows(IllegalStateException.class, () -> queue.claimVisibleMessages(1, 900, true, -1, null));
 
-            assertEquals(0, new ObjectMapper().readTree(snapshot.toFile()).path(KEY).get(0).path("receiveCount").asInt());
+            assertEquals(0, JacksonConfig.jsonMapper().readTree(snapshot.toFile()).path(KEY).get(0).path("receiveCount").asInt());
             assertEquals(0, queue.peekAll().getFirst().getReceiveCount());
         } finally {
             store.shutdown();
@@ -992,10 +996,10 @@ class GuardedMessageQueueTest {
 
                 assertEquals(0, stored.getReceiveCount());
                 assertArrayEquals(new byte[] {1, 2, 3}, stored.getMessageAttributes().get("binary").getBinaryValue());
-                assertEquals("acknowledged", new ObjectMapper().readTree(snapshot.toFile())
-                        .path(rawKey).get(0).path("body").asText());
-                assertEquals("Binary", new ObjectMapper().readTree(snapshot.toFile())
-                        .path(rawKey).get(0).path("messageAttributes").path("binary").path("dataType").asText());
+                assertEquals("acknowledged", JacksonConfig.jsonMapper().readTree(snapshot.toFile())
+                        .path(rawKey).get(0).path("body").asString());
+                assertEquals("Binary", JacksonConfig.jsonMapper().readTree(snapshot.toFile())
+                        .path(rawKey).get(0).path("messageAttributes").path("binary").path("dataType").asString());
             }
         } finally {
             StorageTestBackends.close(raw);

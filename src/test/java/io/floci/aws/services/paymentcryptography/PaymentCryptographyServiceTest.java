@@ -185,6 +185,16 @@ class PaymentCryptographyServiceTest {
     }
 
     @Test
+    void aUsageTheReferenceDoesNotListIsRefused() {
+        // A key of a usage the reference does not list is not made, and no key is stored.
+        int before = service.listKeys("us-east-1", null).size();
+        assertValidation(() -> createKey("us-east-1", "AES_256", "SYMMETRIC_KEY",
+                "TR31_ZZ_MADE_UP_KEY", Map.of("Encrypt", Boolean.TRUE)),
+                "is not supported");
+        assertEquals(before, service.listKeys("us-east-1", null).size());
+    }
+
+    @Test
     void aKeyPairCarriesItsOwnHalves() {
         // An RSA key is made of a pair, and the halves are kept with it.
         PaymentCryptographyKey rsa = createKey("us-east-1", "RSA_2048", "ASYMMETRIC_KEY_PAIR",
@@ -816,6 +826,26 @@ class PaymentCryptographyServiceTest {
         assertEquals("ValidationException", bad.getErrorCode());
     }
 
+    /**
+     * A key that carries no usage says nothing about what it is for, so an operation that
+     * needs one refuses it rather than run under a key of an unknown purpose.
+     */
+    @Test
+    void aKeyWithoutAUsageIsRefusedWhereAnOperationNeedsOne() {
+        PaymentCryptographyKey key = new PaymentCryptographyKey();
+        key.setArn("arn:aws:payment-cryptography:us-east-1:000000000000:key/without-a-usage");
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> PaymentCryptographyKeyRules.requireUsage(key,
+                        List.of("TR31_D0_SYMMETRIC_DATA_ENCRYPTION_KEY"), "encrypt data"));
+
+        assertEquals("ValidationException", refused.getErrorCode());
+        // The refusal names the key and says what the operation needs.
+        assertTrue(refused.getMessage().contains(key.getArn()), refused.getMessage());
+        assertTrue(refused.getMessage().contains("no usage"), refused.getMessage());
+        assertTrue(refused.getMessage().contains("encrypt data"), refused.getMessage());
+    }
+
     /** A request naming a state is answered with the keys in that state only. */
     @Test
     void theKeysAreListedByTheirState() {
@@ -1047,13 +1077,11 @@ class PaymentCryptographyServiceTest {
                 new String[] {"TR31_K0_KEY_ENCRYPTION_KEY", "AES_256"},
                 new String[] {"TR31_K1_KEY_BLOCK_PROTECTION_KEY", "AES_256"},
                 // The ISO 9797 MACs are defined over Triple DES.
-                new String[] {"TR31_M0_ISO_16609_MAC_KEY", "TDES_2KEY"},
                 new String[] {"TR31_M1_ISO_9797_1_MAC_KEY", "TDES_2KEY"},
                 new String[] {"TR31_M3_ISO_9797_3_MAC_KEY", "TDES_2KEY"},
                 new String[] {"TR31_M6_ISO_9797_5_CMAC_KEY", "AES_256"},
                 new String[] {"TR31_M7_HMAC_KEY", "AES_256"},
                 new String[] {"TR31_P0_PIN_ENCRYPTION_KEY", "AES_256"},
-                new String[] {"TR31_P1_PIN_GENERATION_KEY", "AES_256"},
                 new String[] {"TR31_V1_IBM3624_PIN_VERIFICATION_KEY", "AES_256"},
                 new String[] {"TR31_V2_VISA_PIN_VERIFICATION_KEY", "AES_256"});
 
