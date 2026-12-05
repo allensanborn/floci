@@ -150,6 +150,20 @@ class CloudWatchMetricStreamsHandlerTest {
         }
     }
 
+    /** AwsQueryLists reads every numbered member in order, with no stop at a gap; Names must too. */
+    @Test
+    void queryStartAndStopReadEveryNameAcrossAGapInTheNumbering() {
+        query("PutMetricStream", putParams("gap-a"));
+        query("PutMetricStream", putParams("gap-b"));
+
+        MultivaluedMap<String, String> names = new MultivaluedHashMap<>();
+        names.add("Names.member.1", "gap-a");
+        names.add("Names.member.3", "gap-b");
+        assertTrue(query("StopMetricStreams", names).contains("<StopMetricStreamsResult"));
+        assertEquals(MetricStream.STATE_STOPPED, streamsService.getMetricStream("gap-a", REGION).getState());
+        assertEquals(MetricStream.STATE_STOPPED, streamsService.getMetricStream("gap-b", REGION).getState());
+    }
+
     @Test
     void bothProtocolsPageTheListWithMaxResultsAndNextToken() throws Exception {
         query("PutMetricStream", putParams("page-a"));
