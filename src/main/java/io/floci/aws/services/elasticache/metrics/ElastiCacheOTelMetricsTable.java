@@ -9,6 +9,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,23 +27,29 @@ final class ElastiCacheOTelMetricsTable {
     static final String RESOURCE_NAME = "aws/elasticache-otel-metrics.json";
 
     private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
+    /** A gigabit a second, 10^9 bits, in bytes. */
+    private static final BigDecimal BYTES_PER_SECOND_PER_GBPS = BigDecimal.valueOf(125_000_000);
     private static final Map<String, Instrument> INSTRUMENTS = Map.of("Counter", Instrument.COUNTER,
-            "UpDownCounter", Instrument.UP_DOWN_COUNTER, "Gauge", Instrument.GAUGE);
-    private static final String HISTOGRAM = "ExponentialHistogram";
+            "UpDownCounter", Instrument.UP_DOWN_COUNTER, "Gauge", Instrument.GAUGE,
+            "ExponentialHistogram", Instrument.EXPONENTIAL_HISTOGRAM);
 
     /**
      * A metric: its name, whether it is vended ("Emitted automatically") rather than detailed only ("Emitted only
-     * while the metric is selected in a resource metrics configuration"), the instrument it is emitted as (null for an
-     * exponential histogram), its unit, the INFO field it is collected from (null where the page gives none), the
-     * names of its additional attributes, and the value the page fixes for any of them, as {@code system.memory.usage}
-     * is documented with {@code system.memory.state} {@code free}.
+     * while the metric is selected in a resource metrics configuration"), the instrument it is emitted as, its unit,
+     * the INFO field it is collected from (null where the page gives none), the names of its additional attributes,
+     * and the value the page fixes for any of them, as {@code system.memory.usage} is documented with
+     * {@code system.memory.state} {@code free}.
      */
     record Row(String metric, boolean vended, Instrument instrument, String unit, String infoField,
                List<String> attributes, Map<String, String> fixedValues) {
     }
 
-    /** The scope's name and version, the metrics, and each attribute's values. */
-    record Table(String scopeName, String scopeVersion, List<Row> rows, Map<String, List<String>> values) {
+    /**
+     * The scope's name and version, the metrics, each attribute's values, and each node type's baseline bandwidth in
+     * bytes a second, the page's Gbps of decimal gigabits a second.
+     */
+    record Table(String scopeName, String scopeVersion, List<Row> rows, Map<String, List<String>> values,
+                 Map<String, Double> bandwidthLimits) {
     }
 
     private static final class Holder {
@@ -67,7 +74,7 @@ final class ElastiCacheOTelMetricsTable {
         List<Row> rows = new ArrayList<>();
         for (JsonNode metric : root.path("metrics")) {
             String type = JsonNodes.asText(metric.path("type"));
-            if (!INSTRUMENTS.containsKey(type) && !HISTOGRAM.equals(type)) {
+            if (!INSTRUMENTS.containsKey(type)) {
                 throw new IllegalStateException(RESOURCE_NAME + " gives " + metric.path("metric") + " the type "
                         + type + ", which is not an OpenTelemetry instrument");
             }
@@ -92,6 +99,9 @@ final class ElastiCacheOTelMetricsTable {
         Map<String, List<String>> values = new LinkedHashMap<>();
         root.path("attributeValues").properties().forEach(attribute -> values.put(attribute.getKey(),
                 attribute.getValue().valueStream().map(JsonNodes::asText).toList()));
-        return new Table(scopeName, scopeVersion, List.copyOf(rows), Map.copyOf(values));
+        Map<String, Double> bandwidthLimits = new LinkedHashMap<>();
+        root.path("baselineBandwidthGbps").properties().forEach(nodeType -> bandwidthLimits.put(nodeType.getKey(),
+                nodeType.getValue().decimalValue().multiply(BYTES_PER_SECOND_PER_GBPS).doubleValue()));
+        return new Table(scopeName, scopeVersion, List.copyOf(rows), Map.copyOf(values), Map.copyOf(bandwidthLimits));
     }
 }
