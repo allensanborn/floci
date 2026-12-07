@@ -3790,12 +3790,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             if (!isGatewayOf(attachment.getAccepterTgwInfo(), callerAccountId(), region)) {
                 throw peeringAttachmentNotFound(attachmentId);
             }
-            // Same account and Region as the caller is not by itself the requester: that also
-            // covers an ordinary intra-account, intra-Region peering between two distinct gateways,
-            // which AWS allows. Only the literal same gateway on both sides is the caller's own
-            // request, which isGatewayOf's account+Region test alone cannot tell apart.
-            if (isGateway(attachment.getRequesterTgwInfo(), region,
-                    attachment.getAccepterTgwInfo().getTransitGatewayId())) {
+            if (isGatewayOf(attachment.getRequesterTgwInfo(), callerAccountId(), region)) {
                 throw new AwsException("InvalidParameterValue",
                         "Cannot accept " + attachmentId + " as the source of the peering request.", 400);
             }

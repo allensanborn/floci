@@ -146,11 +146,7 @@ class Ec2TransitGatewayValidationIntegrationTest {
 
     @Test
     void theRequesterCannotAcceptItsOwnPeeringAndTheAttachmentStaysPending() {
-        // The literal same gateway named on both sides: this is the one case accept must refuse.
-        // Two distinct gateways in the same account and Region is an ordinary peering AWS allows
-        // the owner to accept (Ec2TransitGatewayPeeringAttachmentIntegrationTest covers that).
-        String gateway = createGateway();
-        String attachmentId = createPeering(gateway, gateway);
+        String attachmentId = createPeering(createGateway(), createGateway());
 
         refused(call("AcceptTransitGatewayPeeringAttachment", "TransitGatewayAttachmentId", attachmentId),
                 "InvalidParameterValue",
