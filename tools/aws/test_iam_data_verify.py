@@ -1,6 +1,8 @@
 """Exercise IAM gate selection without contacting the live AWS reference."""
+import importlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -71,6 +73,35 @@ class IamDataVerifyTest(unittest.TestCase):
         result, calls = self.run_gate(self.changed_file("tools/aws/regen_elasticache_otel_metrics.py\n"))
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(["elasticache-otel-metrics-verify"], calls)
+
+    def assert_covers_every_source_vendored(self, generator_name, check, fetcher_expected):
+        """Each module the generator imports to vendor an AWS source, with its vendored file and its tests, selects the
+        generator's check and is a path the workflow runs on, and its tests run with the generator's."""
+        root = Path(__file__).resolve().parents[2]
+        generator = (root / f"tools/aws/{generator_name}.py").read_text(encoding="utf-8")
+        workflow = (root / ".github/workflows/iam-data-drift.yml").read_text(encoding="utf-8")
+        fetchers = re.findall(r"^import (fetch_\w+)$", generator, re.M)
+        self.assertIn(fetcher_expected, fetchers)
+        tests = subprocess.run(["make", "--no-print-directory", "-n", f"{check}-test"], cwd=root,
+                               text=True, capture_output=True, check=True).stdout.split()
+        self.assertIn(f"tools/aws/test_{generator_name}.py", tests)
+        for fetcher in fetchers:
+            output = Path(importlib.import_module(fetcher).OUTPUT).resolve().relative_to(root)
+            for path in (str(output), f"tools/aws/{fetcher}.py", f"tools/aws/test_{fetcher}.py"):
+                self.calls.unlink(missing_ok=True)
+                result, calls = self.run_gate(self.changed_file(path + "\n"))
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn(f"{check}-verify", calls, path)
+                self.assertIn(f"      - '{path}'\n", workflow, path)
+            self.assertIn(f"tools/aws/test_{fetcher}.py", tests, fetcher)
+
+    def test_the_request_resources_check_covers_every_page_its_generator_vendors(self):
+        self.assert_covers_every_source_vendored("regen_iam_request_resources", "iam-request-resources",
+                                                 "fetch_dms_tag_keys")
+
+    def test_the_tag_on_create_check_covers_every_source_its_generator_vendors(self):
+        self.assert_covers_every_source_vendored("regen_iam_tag_on_create", "iam-tag-on-create",
+                                                 "fetch_tag_member_descriptions")
 
     def test_legacy_changed_argument_still_selects(self):
         result, calls = self.run_gate("CHANGED=  tools/aws/regen_service_namespaces.py  ")

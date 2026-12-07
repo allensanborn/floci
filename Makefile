@@ -33,6 +33,8 @@
 # by tools/aws/regen_athena_shapes.py.
 # src/main/resources/aws/cur-request-shapes.json, the Cost and Usage Reports request constraints
 # for every operation, is generated from botocore's CUR model by tools/aws/regen_cur_shapes.py.
+# src/main/resources/aws/pricing-request-shapes.json, the Price List Service request constraints for
+# every operation, is generated from botocore's pricing model by tools/aws/regen_pricing_shapes.py.
 # src/main/resources/aws/emr-containers-request-shapes.json, the EMR on EKS request constraints for
 # every operation, is generated from botocore's emr-containers model by
 # tools/aws/regen_emr_containers_shapes.py.
@@ -65,6 +67,9 @@
 # check fails until the actions of no resource type list the model's scope.
 # src/main/resources/aws/iam-paginators.json, what each paged IAM list pages by, is generated
 # from botocore's IAM model and paginators by tools/aws/regen_iam_paginators.py.
+# src/main/resources/aws/iam-no-auth-operations.json, the operations AWS serves without credentials,
+# which IamEnforcementFilter does not refuse an unsigned call on, is generated from every botocore
+# model's noAuth trait by tools/aws/regen_iam_no_auth_operations.py.
 # src/main/resources/aws/iam-cloudtrail-shapes.json, how a CloudTrail record names and types an IAM
 # call's members and errors, is generated from botocore's IAM model by
 # tools/aws/regen_iam_cloudtrail_shapes.py.
@@ -320,6 +325,7 @@ aws-data-sync-botocore: ## Regenerate only the AWS data derived from botocore, s
 	$(PYTHON) tools/aws/regen_lambda_microvm_shapes.py
 	$(PYTHON) tools/aws/regen_athena_shapes.py
 	$(PYTHON) tools/aws/regen_cur_shapes.py
+	$(PYTHON) tools/aws/regen_pricing_shapes.py
 	$(PYTHON) tools/aws/regen_emr_containers_shapes.py
 	$(PYTHON) tools/aws/regen_account_shapes.py
 	$(PYTHON) tools/aws/regen_kinesisvideo_shapes.py
@@ -345,6 +351,7 @@ aws-data-sync-botocore: ## Regenerate only the AWS data derived from botocore, s
 	$(PYTHON) tools/aws/regen_query_services.py
 	$(PYTHON) tools/aws/regen_rest_routes.py
 	$(PYTHON) tools/aws/regen_iam_paginators.py
+	$(PYTHON) tools/aws/regen_iam_no_auth_operations.py
 	$(PYTHON) tools/aws/regen_iam_cloudtrail_shapes.py
 
 aws-data-check: aws-data-check-botocore ## CI gate: the vendored AWS data must match a fresh generation
@@ -434,6 +441,10 @@ aws-data-check-botocore: ## The AWS data derived from botocore must match a fres
 	}
 	@$(PYTHON) tools/aws/regen_cur_shapes.py --check || { \
 		echo "error: CUR request shapes are out of date; run 'make aws-data-sync'."; \
+		exit 1; \
+	}
+	@$(PYTHON) tools/aws/regen_pricing_shapes.py --check || { \
+		echo "error: Pricing request shapes are out of date; run 'make aws-data-sync'."; \
 		exit 1; \
 	}
 	@$(PYTHON) tools/aws/regen_emr_containers_shapes.py --check || { \
@@ -554,6 +565,12 @@ aws-data-check-botocore: ## The AWS data derived from botocore must match a fres
 		echo "       Run 'make aws-data-sync' and commit the result."; \
 		exit 1; \
 	}
+	@$(PYTHON) tools/aws/regen_iam_no_auth_operations.py --check || { \
+		echo ""; \
+		echo "error: src/main/resources/aws/iam-no-auth-operations.json is out of date."; \
+		echo "       Run 'make aws-data-sync' and commit the result."; \
+		exit 1; \
+	}
 	@$(PYTHON) tools/aws/regen_iam_cloudtrail_shapes.py --check || { \
 		echo ""; \
 		echo "error: src/main/resources/aws/iam-cloudtrail-shapes.json is out of date."; \
@@ -644,6 +661,8 @@ IAM_AUTHORIZED_ACTIONS_PATHS := src/main/resources/aws/iam-authorized-actions.js
 	tools/aws/sources/sts-source-identity.json tools/aws/fetch_sts_source_identity.py \
 	tools/aws/test_fetch_sts_source_identity.py tools/aws/sources/sts-session-tags.json \
 	tools/aws/fetch_sts_session_tags.py tools/aws/test_fetch_sts_session_tags.py \
+	tools/aws/sources/sts-oidc-claim-keys.json tools/aws/fetch_sts_oidc_claim_keys.py \
+	tools/aws/test_fetch_sts_oidc_claim_keys.py \
 	tools/aws/sources/secretsmanager-required-permissions.json tools/aws/fetch_secretsmanager_required_permissions.py \
 	tools/aws/test_fetch_secretsmanager_required_permissions.py \
 	tools/aws/sources/lambda-response-permissions.json tools/aws/fetch_lambda_response_permissions.py \
@@ -659,13 +678,31 @@ IAM_PASSED_ROLES_PATHS := src/main/resources/aws/iam-passed-roles.json $(IAM_PAS
 	tools/aws/test_fetch_backup_roles.py tools/aws/sources/bedrock-agentcore-roles.json \
 	tools/aws/fetch_bedrock_agentcore_roles.py tools/aws/test_fetch_bedrock_agentcore_roles.py \
 	tools/aws/sources/observabilityadmin-roles.json \
-	tools/aws/fetch_observabilityadmin_roles.py tools/aws/test_fetch_observabilityadmin_roles.py
+	tools/aws/fetch_observabilityadmin_roles.py tools/aws/test_fetch_observabilityadmin_roles.py \
+	tools/aws/sources/autoscaling-roles.json \
+	tools/aws/sources/cloudformation-roles.json \
+	tools/aws/sources/budgets-roles.json tools/aws/sources/codepipeline-roles.json \
+	tools/aws/sources/cognito-idp-roles.json tools/aws/sources/dms-roles.json tools/aws/sources/ec2-roles.json \
+	tools/aws/sources/ecs-roles.json tools/aws/sources/es-roles.json \
+	tools/aws/sources/firehose-roles.json tools/aws/sources/glue-roles.json tools/aws/sources/logs-roles.json \
+	tools/aws/sources/pipes-roles.json \
+	tools/aws/sources/rds-roles.json \
+	tools/aws/sources/redshift-roles.json tools/aws/sources/redshift-serverless-roles.json \
+	tools/aws/sources/sagemaker-roles.json \
+	tools/aws/sources/servicecatalog-roles.json tools/aws/sources/sns-roles.json tools/aws/sources/ssm-roles.json \
+	tools/aws/fetch_member_roles.py \
+	tools/aws/test_fetch_member_roles.py
 IAM_PASSED_NETWORK_CONNECTORS_PATHS := src/main/resources/aws/iam-passed-network-connectors.json \
 	tools/aws/regen_iam_passed_network_connectors.py $(IAM_PASSED_ROLES_GENERATOR) \
 	tools/aws/test_regen_iam_passed_network_connectors.py
 IAM_TAG_ON_CREATE_PATHS := src/main/resources/aws/iam-tag-on-create.json tools/aws/regen_iam_tag_on_create.py \
 	$(IAM_PASSED_ROLES_GENERATOR) tools/aws/test_regen_iam_tag_on_create.py tools/aws/sources/rds-tag-actions.json \
-	tools/aws/fetch_rds_tag_actions.py tools/aws/test_fetch_rds_tag_actions.py
+	tools/aws/fetch_rds_tag_actions.py tools/aws/test_fetch_rds_tag_actions.py tools/aws/sources/s3tables-tag-keys.json \
+	tools/aws/fetch_s3tables_tag_keys.py tools/aws/test_fetch_s3tables_tag_keys.py \
+	tools/aws/sources/tag-member-descriptions.json tools/aws/fetch_tag_member_descriptions.py \
+	tools/aws/test_fetch_tag_member_descriptions.py tools/aws/fetch_eks_conditions.py \
+	tools/aws/sources/query-member-names.json tools/aws/fetch_query_member_names.py \
+	tools/aws/test_fetch_query_member_names.py tools/aws/regen_rest_routes.py
 DYNAMODB_CONDITION_KEYS_PATHS := src/main/resources/aws/dynamodb-condition-keys.json \
 	tools/aws/regen_dynamodb_condition_keys.py tools/aws/test_regen_dynamodb_condition_keys.py \
 	tools/aws/regen_partitions.py tools/aws/regen_query_services.py
@@ -674,19 +711,27 @@ IAM_CONDITION_KEYS_PATHS := src/main/resources/aws/iam-condition-keys.json \
 	tools/aws/regen_iam_condition_keys.py tools/aws/test_regen_iam_condition_keys.py \
 	tools/aws/fetch_iam_account_property_namespaces.py tools/aws/sources/iam-account-property-namespaces.json \
 	tools/aws/test_fetch_iam_account_property_namespaces.py \
+	tools/aws/fetch_iam_condition_key_members.py tools/aws/sources/iam-condition-key-members.json \
+	tools/aws/test_fetch_iam_condition_key_members.py tools/aws/fetch_eks_conditions.py \
 	tools/aws/regen_partitions.py tools/aws/regen_query_services.py
 S3CONTROL_TAG_CONDITION_KEYS_PATHS := src/main/resources/aws/s3control-tag-condition-keys.json \
 	tools/aws/regen_s3control_tag_condition_keys.py tools/aws/test_regen_s3control_tag_condition_keys.py \
 	tools/aws/regen_iam_tag_on_create.py $(IAM_PASSED_ROLES_GENERATOR)
 REQUEST_CONDITION_KEYS_PATHS := src/main/resources/aws/request-condition-keys.json \
 	tools/aws/regen_request_condition_keys.py tools/aws/test_regen_request_condition_keys.py \
+	tools/aws/regen_iam_no_auth_operations.py \
 	tools/aws/regen_dynamodb_condition_keys.py tools/aws/regen_iam_tag_on_create.py $(IAM_PASSED_ROLES_GENERATOR) \
 	tools/aws/sources/eventbridge-condition-keys.json tools/aws/fetch_eventbridge_conditions.py \
 	tools/aws/test_fetch_eventbridge_conditions.py tools/aws/sources/eks-condition-keys.json \
 	tools/aws/fetch_eks_conditions.py tools/aws/test_fetch_eks_conditions.py \
 	tools/aws/sources/route53-condition-keys.json tools/aws/fetch_route53_conditions.py \
 	tools/aws/test_fetch_route53_conditions.py tools/aws/sources/sts-source-identity.json \
-	tools/aws/fetch_sts_source_identity.py tools/aws/test_fetch_sts_source_identity.py
+	tools/aws/fetch_sts_source_identity.py tools/aws/test_fetch_sts_source_identity.py \
+	tools/aws/sources/lambda-condition-keys.json tools/aws/fetch_lambda_conditions.py \
+	tools/aws/test_fetch_lambda_conditions.py tools/aws/sources/ec2-instance-connect-tunnel-parameters.json \
+	tools/aws/fetch_eic_tunnel_parameters.py tools/aws/test_fetch_eic_tunnel_parameters.py \
+	src/main/resources/aws/iam-request-resources.json src/main/resources/aws/iam-condition-keys.json \
+	src/main/resources/aws/dynamodb-condition-keys.json
 DOCUMENTED_ROUTES_PATHS := src/main/resources/aws/rest-routes.json tools/aws/regen_rest_routes.py \
 	tools/aws/test_regen_rest_routes.py tools/aws/regen_partitions.py tools/aws/regen_query_services.py
 IAM_REQUEST_RESOURCES_PATHS := src/main/resources/aws/iam-request-resources.json \
@@ -701,6 +746,8 @@ IAM_REQUEST_RESOURCES_PATHS := src/main/resources/aws/iam-request-resources.json
 	tools/aws/fetch_dynamodb_permissions.py tools/aws/test_fetch_dynamodb_permissions.py \
 	tools/aws/sources/iam-identifiers.json tools/aws/fetch_iam_identifiers.py tools/aws/test_fetch_iam_identifiers.py \
 	tools/aws/sources/ec2-id-examples.json tools/aws/fetch_ec2_id_examples.py tools/aws/test_fetch_ec2_id_examples.py \
+	tools/aws/sources/ec2-request-samples.json tools/aws/fetch_ec2_request_samples.py \
+	tools/aws/test_fetch_ec2_request_samples.py \
 	tools/aws/sources/ssm-session-permissions.json tools/aws/fetch_ssm_session_permissions.py \
 	tools/aws/test_fetch_ssm_session_permissions.py \
 	tools/aws/sources/sqs-redrive-permissions.json tools/aws/fetch_sqs_redrive_permissions.py \
@@ -712,7 +759,18 @@ IAM_REQUEST_RESOURCES_PATHS := src/main/resources/aws/iam-request-resources.json
 	tools/aws/sources/rds-cluster-group-permissions.json tools/aws/fetch_rds_cluster_group_permissions.py \
 	tools/aws/test_fetch_rds_cluster_group_permissions.py \
 	tools/aws/sources/required-resource-types.json tools/aws/fetch_required_resource_types.py \
-	tools/aws/test_fetch_required_resource_types.py
+	tools/aws/test_fetch_required_resource_types.py \
+	tools/aws/sources/apigateway-tag-inheritance.json tools/aws/fetch_apigateway_tag_inheritance.py \
+	tools/aws/test_fetch_apigateway_tag_inheritance.py \
+	tools/aws/sources/s3-tag-inheritance.json tools/aws/fetch_s3_tag_inheritance.py \
+	tools/aws/test_fetch_s3_tag_inheritance.py \
+	tools/aws/sources/backup-arn-formats.json tools/aws/fetch_backup_arn_formats.py \
+	tools/aws/test_fetch_backup_arn_formats.py \
+	tools/aws/sources/dms-arn-formats.json tools/aws/fetch_dms_arn_formats.py \
+	tools/aws/test_fetch_dms_arn_formats.py \
+	tools/aws/sources/dms-tag-keys.json tools/aws/fetch_dms_tag_keys.py tools/aws/test_fetch_dms_tag_keys.py \
+	tools/aws/sources/codeartifact-permissions.json tools/aws/fetch_codeartifact_permissions.py \
+	tools/aws/test_fetch_codeartifact_permissions.py
 CLOUDTRAIL_S3_DATA_EVENTS_PATHS := src/main/resources/aws/cloudtrail-s3-data-events.json \
 	tools/aws/sources/cloudtrail-s3-data-events.json tools/aws/fetch_cloudtrail_s3_data_events.py \
 	tools/aws/test_fetch_cloudtrail_s3_data_events.py tools/aws/regen_cloudtrail_s3_data_events.py \
@@ -927,8 +985,8 @@ iam-tag-on-create-verify: ## CI gate (online): every vendored operation must sti
 		exit 1; \
 	fi
 
-iam-tag-on-create-test: ## Run the IAM tag-on-create generator's unit tests
-	$(PYTHON) -m pytest tools/aws/test_regen_iam_tag_on_create.py -q
+iam-tag-on-create-test: ## Run the IAM tag-on-create generator's unit tests and those of each source it vendors
+	$(PYTHON) -m pytest $(filter tools/aws/test_regen_iam_tag_on_create.py tools/aws/test_fetch_%.py,$(IAM_TAG_ON_CREATE_PATHS)) -q
 
 iam-request-resources-sync: ## Regenerate src/main/resources/aws/iam-request-resources.json from AWS and botocore (commit the result)
 	$(PYTHON) tools/aws/regen_iam_request_resources.py
@@ -955,8 +1013,8 @@ iam-request-resources-verify: ## CI gate (online): every vendored operation must
 		exit 1; \
 	fi
 
-iam-request-resources-test: ## Run the IAM request resource generator's unit tests
-	$(PYTHON) -m pytest tools/aws/test_regen_iam_request_resources.py tools/aws/test_fetch_ec2_id_examples.py tools/aws/test_fetch_ssm_session_permissions.py -q
+iam-request-resources-test: ## Run the IAM request resource generator's unit tests and those of each page it vendors
+	$(PYTHON) -m pytest $(filter tools/aws/test_%.py,$(IAM_REQUEST_RESOURCES_PATHS)) -q
 
 cfn-property-types-sync: ## Regenerate src/main/resources/aws/cfn-property-types.json from AWS's resource schemas (commit the result)
 	$(PYTHON) tools/aws/regen_cfn_property_types.py
@@ -1048,7 +1106,7 @@ s3control-tag-condition-keys-verify: ## Check the S3 Control tag condition actio
 	$(PYTHON) tools/aws/regen_s3control_tag_condition_keys.py --verify
 
 .PHONY: request-condition-keys-sync request-condition-keys-check request-condition-keys-verify
-request-condition-keys-sync: ## Regenerate the EKS, EventBridge, Lambda Web, Redshift, Route 53 and STS request condition keys from AWS and botocore
+request-condition-keys-sync: ## Regenerate the condition keys read from requests, by name and from vendored pages, from AWS and botocore
 	$(PYTHON) tools/aws/regen_request_condition_keys.py
 request-condition-keys-check: ## Check the request condition key members against pinned botocore
 	$(PYTHON) tools/aws/regen_request_condition_keys.py --check

@@ -29,6 +29,7 @@ import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerReconciler;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
+import io.floci.aws.core.common.docker.DockerStatsNetworks;
 import io.floci.aws.core.common.docker.LaunchImage;
 import io.floci.aws.core.common.docker.RetryingTarCopier;
 import io.floci.aws.services.common.container.LaunchedContainerAwsEnv;
@@ -69,6 +70,7 @@ import io.floci.aws.services.secretsmanager.SecretsManagerService;
 import io.floci.aws.services.secretsmanager.model.SecretVersion;
 import io.floci.aws.services.ssm.SsmService;
 import io.floci.aws.services.ssm.model.Parameter;
+import io.floci.core.docker.LabelAliases;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
@@ -79,7 +81,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
@@ -95,7 +96,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
@@ -996,51 +996,13 @@ public class EcsContainerManager implements DnsClientVpcSource {
             return Optional.of(new ContainerStats(latest, null, null));
         }
         Statistics earlier = samples.getFirst();
-        double seconds = secondsBetween(earlier.getRead(), latest.getRead());
-        Long rxDelta = byteDelta(earlier, latest, StatisticNetworksConfig::getRxBytes);
-        Long txDelta = byteDelta(earlier, latest, StatisticNetworksConfig::getTxBytes);
+        double seconds = DockerStatsNetworks.secondsBetween(earlier.getRead(), latest.getRead());
+        Long rxDelta = DockerStatsNetworks.delta(earlier, latest, StatisticNetworksConfig::getRxBytes);
+        Long txDelta = DockerStatsNetworks.delta(earlier, latest, StatisticNetworksConfig::getTxBytes);
         if (seconds <= 0 || rxDelta == null || txDelta == null) {
             return Optional.of(new ContainerStats(latest, null, null));
         }
         return Optional.of(new ContainerStats(latest, rxDelta / seconds, txDelta / seconds));
-    }
-
-    /** The counter's movement across the two samples, or null when neither reports an interface. */
-    private static Long byteDelta(Statistics earlier, Statistics latest,
-                                  Function<StatisticNetworksConfig, Long> counter) {
-        Long earlierBytes = totalBytes(earlier, counter);
-        Long latestBytes = totalBytes(latest, counter);
-        if (earlierBytes == null || latestBytes == null) {
-            return null;
-        }
-        return Math.max(0, latestBytes - earlierBytes);
-    }
-
-    private static Long totalBytes(Statistics statistics,
-                                   Function<StatisticNetworksConfig, Long> counter) {
-        Map<String, StatisticNetworksConfig> networks = statistics.getNetworks();
-        if (networks == null || networks.isEmpty()) {
-            return null;
-        }
-        long total = 0;
-        for (StatisticNetworksConfig network : networks.values()) {
-            Long bytes = counter.apply(network);
-            total += bytes != null ? bytes : 0;
-        }
-        return total;
-    }
-
-    /** The interval between two Docker read timestamps, or 0 when either cannot be read. */
-    private static double secondsBetween(String earlier, String latest) {
-        if (earlier == null || latest == null) {
-            return 0;
-        }
-        try {
-            return Duration.between(Instant.parse(earlier), Instant.parse(latest)).toNanos() / 1_000_000_000.0;
-        } catch (DateTimeParseException e) {
-            LOG.debugv("Docker stats carried an unreadable read timestamp: {0}", e.getMessage());
-            return 0;
-        }
     }
 
     /** Docker's stats stream never ends on its own; this takes the first two samples and stops. */
@@ -1411,7 +1373,7 @@ public class EcsContainerManager implements DnsClientVpcSource {
     /** {@link #removeLeftoverTaskVolumes()} keeping volumes of {@code currentRunId}. */
     public boolean removeLeftoverTaskVolumes(String currentRunId) {
         String owner = ContainerStorageHelper.ownerIdentity(config);
-        ContainerStorageHelper.LabelAliases aliases = ContainerStorageHelper.CONTAINER_LABEL_ALIASES;
+        LabelAliases aliases = ContainerStorageHelper.CONTAINER_LABEL_ALIASES;
         try {
             List<InspectVolumeResponse> volumes = aliases.listByLabels(
                     Map.of(ContainerStorageHelper.SERVICE_LABEL, "ecs", ContainerStorageHelper.OWNER_LABEL, owner),
