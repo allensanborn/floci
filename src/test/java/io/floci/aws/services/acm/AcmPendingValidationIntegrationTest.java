@@ -101,6 +101,20 @@ class AcmPendingValidationIntegrationTest {
     }
 
     @Test
+    void updateCertificateOptionsRepeatingTheSameExportValueIsNotAnExportChange() {
+        String arn = request("update-pending-export-it.example.com",
+            ",\"ValidationMethod\":\"EMAIL\",\"Options\":{\"Export\":\"ENABLED\"}");
+        acm("DescribeCertificate", "{\"CertificateArn\":\"" + arn + "\"}")
+            .body("Certificate.Options.Export", equalTo("ENABLED"));
+
+        acm("UpdateCertificateOptions", "{\"CertificateArn\":\"" + arn
+                + "\",\"Options\":{\"Export\":\"ENABLED\"}}")
+            .statusCode(400)
+            .body("__type", equalTo("InvalidStateException"))
+            .body("message", equalTo("The selected certificate is not Issued and/or Valid."));
+    }
+
+    @Test
     void listCertificateDomainValidationsReportsEachNameAndPages() {
         String arn = request("lcdv-it.example.com", ",\"SubjectAlternativeNames\":[\"*.lcdv-it.example.com\",\"www.lcdv-it.example.com\"]");
 
@@ -146,6 +160,14 @@ class AcmPendingValidationIntegrationTest {
     @Test
     void searchCertificatesRefusesAFilterItDoesNotUnderstand() {
         acm("SearchCertificates", "{\"FilterStatement\":{\"Filter\":{\"X509AttributeFilter\":{}}}}")
+            .statusCode(400).body("__type", equalTo("ValidationException"));
+    }
+
+    @Test
+    void searchCertificatesRefusesAFilterStatementThatIsNotAnObject() {
+        acm("SearchCertificates", "{\"FilterStatement\":[]}")
+            .statusCode(400).body("__type", equalTo("ValidationException"));
+        acm("SearchCertificates", "{\"FilterStatement\":\"nope\"}")
             .statusCode(400).body("__type", equalTo("ValidationException"));
     }
 

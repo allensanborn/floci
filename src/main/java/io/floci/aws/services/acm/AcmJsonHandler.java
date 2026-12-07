@@ -141,9 +141,13 @@ public class AcmJsonHandler {
                 SmithyValidationErrors.outOfRange("maxResults", limit, 1, 500));
         }
         boolean descending = "DESCENDING".equals(request.path("SortOrder").asText(null));
+        if (!statement.isMissingNode() && !statement.isNull() && !statement.isObject()) {
+            throw unsupportedFilter();
+        }
         ListResult result = service.searchCertificates(
             statement.isObject() ? searchPredicate(statement) : c -> true, region, limit,
             request.path("NextToken").asText(null), descending);
+        Map<String, List<String>> consumers = service.certificateInUseBy(result.certificates());
         ArrayNode results = objectMapper.createArrayNode();
         for (Certificate cert : result.certificates()) {
             ObjectNode meta = objectMapper.createObjectNode();
@@ -156,7 +160,7 @@ public class AcmJsonHandler {
             if (cert.getIssuedAt() != null) {
                 meta.put("IssuedAt", EpochSeconds.fromInstant(cert.getIssuedAt()));
             }
-            meta.put("InUse", !service.certificateInUseBy(cert).isEmpty());
+            meta.put("InUse", !consumers.get(cert.getArn()).isEmpty());
             meta.put("Status", cert.getStatus().name());
             meta.put("Type", cert.getType().name());
             if (cert.getValidationMethod() != null) {
