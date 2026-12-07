@@ -2245,6 +2245,20 @@ class GlueServiceTest {
     }
 
     @Test
+    void batchDeleteConnectionTreatsABlankNameAsAnOrdinaryMissRatherThanAbortingTheBatch() {
+        glueService.createConnection(jdbcConnection("keep-a"), null, REGION);
+        glueService.createConnection(jdbcConnection("keep-b"), null, REGION);
+
+        GlueService.BatchDeleteConnectionResult result =
+                glueService.batchDeleteConnections(List.of("keep-a", "", "keep-b"), REGION);
+
+        assertEquals(List.of("keep-a", "keep-b"), result.succeeded());
+        assertEquals(1, result.errors().size());
+        assertEquals("InternalException", result.errors().get("").errorCode());
+        assertTrue(glueService.getConnections(null, null, null, false, null, null).items().isEmpty());
+    }
+
+    @Test
     void testConnectionAcceptsAnExistingNameOrAWellFormedInlineDefinition() {
         glueService.createConnection(jdbcConnection("probe"), null, REGION);
         glueService.testConnection("probe", null, null);

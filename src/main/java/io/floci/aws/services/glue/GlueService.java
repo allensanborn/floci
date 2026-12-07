@@ -2990,7 +2990,9 @@ public class GlueService {
         List<String> succeeded = new ArrayList<>();
         Map<String, ErrorDetail> errors = new LinkedHashMap<>();
         for (String name : names) {
-            validateRequired(name, "ConnectionName");
+            // No per-entry validation, matching the Rust reference: a blank or malformed name
+            // simply never matches a stored connection, so it lands as an ordinary per-entry
+            // miss below rather than aborting the batch before later entries are tried.
             if (removeConnection(name, region)) {
                 succeeded.add(name);
             } else {
