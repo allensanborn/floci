@@ -40,7 +40,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 /** Code.ResolvedImageUri pins an image function's repository to the digest its tag had at deployment. */
@@ -137,7 +139,7 @@ class LambdaResolvedImageUriTest {
         CountDownLatch halfUpdated = new CountDownLatch(1);
         CountDownLatch releaseUpdater = new CountDownLatch(1);
         Thread updater = new Thread(() -> {
-            synchronized (service.lockForConcurrencyOp(fn.getFunctionArn())) {
+            synchronized (service.lockForImageUriPair(fn.getFunctionArn())) {
                 fn.setImageUri(newUri);
                 halfUpdated.countDown();
                 try {
@@ -170,6 +172,53 @@ class LambdaResolvedImageUriTest {
         } finally {
             releaseUpdater.countDown();
             readers.shutdownNow();
+        }
+    }
+
+    @Test
+    void getFunctionDoesNotWaitForTheRestOfAnUpdateAfterThePairIsWritten() throws Exception {
+        StorageFactory storageFactory = mock(StorageFactory.class);
+        when(storageFactory.create(anyString(), anyString(), any()))
+                .thenAnswer(inv -> AccountAwareStorageBackend.inMemory("000000000000"));
+        RegionResolver regionResolver = new RegionResolver(REGION, "000000000000");
+        WarmPool warmPool = spy(new WarmPool());
+        LambdaService localService = new LambdaService(new LambdaFunctionStore(new InMemoryStorage<String, LambdaFunction>()),
+                warmPool, new CodeStore(Path.of("target/test-data/lambda-code")), new ZipExtractor(), null,
+                regionResolver, storageFactory);
+        localService.ecrService = ecr;
+        LambdaController localController = new LambdaController(localService, regionResolver, new ObjectMapper(), null, null);
+
+        imageHasDigest(DIGEST);
+        localService.createFunction(REGION, imageRequest(REPO_URI + ":v1"));
+        String other = "sha256:" + "cd".repeat(32);
+        imageHasDigest(other);
+
+        CountDownLatch pairWritten = new CountDownLatch(1);
+        CountDownLatch releaseDrain = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            pairWritten.countDown();
+            assertTrue(releaseDrain.await(5, TimeUnit.SECONDS));
+            return invocation.callRealMethod();
+        }).when(warmPool).drainEnvironment(any());
+
+        ExecutorService workers = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> update = workers.submit(() ->
+                    localService.updateFunctionCode(REGION, "img-fn", new HashMap<>(Map.of("ImageUri", REPO_URI + ":v2"))));
+            assertTrue(pairWritten.await(5, TimeUnit.SECONDS));
+
+            Response response = localController.getFunction(mock(HttpHeaders.class), mock(UriInfo.class), "img-fn", null);
+            JsonNode code = new ObjectMapper().valueToTree(response.getEntity()).get("Code");
+            assertEquals(REPO_URI + ":v2", code.get("ImageUri").asText(),
+                    "GetFunction must not wait behind warm-container drain once the ImageUri/ResolvedImageUri pair "
+                            + "is already written");
+            assertEquals(REPO_URI + "@" + other, code.get("ResolvedImageUri").asText());
+
+            releaseDrain.countDown();
+            update.get(5, TimeUnit.SECONDS);
+        } finally {
+            releaseDrain.countDown();
+            workers.shutdownNow();
         }
     }
 

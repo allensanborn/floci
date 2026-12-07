@@ -1035,8 +1035,13 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             fn.setS3Key(null);
         }
         if (imageUri != null) {
-            fn.setImageUri(imageUri);
-            fn.setResolvedImageUri(resolvedImageUri);
+            // Narrower than the lockForConcurrencyOp block this already runs inside: a reader taking
+            // only this lock (LambdaController.getFunction) is never held up by the rest of this
+            // method's S3 extraction or warm-container drain, just by this pair's own assignment.
+            synchronized (lockForImageUriPair(fn.getFunctionArn())) {
+                fn.setImageUri(imageUri);
+                fn.setResolvedImageUri(resolvedImageUri);
+            }
         }
         if (s3Bucket != null && s3Key != null) {
             if ("hot-reload".equals(s3Bucket)) {
@@ -4004,6 +4009,11 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
     /** Package-private (not private) so tests can hold this lock to prove a critical section waits for it. */
     Object lockForConcurrencyOp(String functionArn) {
         return functionStore.lockForConcurrencyOp(functionArn);
+    }
+
+    /** Package-private so LambdaController can read ImageUri/ResolvedImageUri as a consistent pair. */
+    Object lockForImageUriPair(String functionArn) {
+        return functionStore.lockForImageUriPair(functionArn);
     }
 
     public LambdaFunction getFunctionByUrlId(String urlId) {

@@ -111,12 +111,14 @@ public class LambdaController {
         ObjectNode root = objectMapper.createObjectNode();
         root.set("Configuration", objectMapper.valueToTree(buildReadConfiguration(fn, effectiveQualifier)));
         ObjectNode code = root.putObject("Code");
-        // Read together under UpdateFunctionCode's own lock: taken separately, a concurrent
-        // update can land between them and pair the old ImageUri with the new ResolvedImageUri,
-        // or null one out mid-update.
+        // Read together under the same narrow lock UpdateFunctionCode sets this pair under: taken
+        // separately, a concurrent update can land between them and pair the old ImageUri with the
+        // new ResolvedImageUri, or null one out mid-update. Not lockForConcurrencyOp, which an update
+        // holds for its whole body (S3 extraction, warm-container drain) -- this lock is held only
+        // across the pair's own assignment, so a GetFunction never waits on the rest of an update.
         String imageUri;
         String resolvedImageUri;
-        synchronized (lambdaService.lockForConcurrencyOp(fn.getFunctionArn())) {
+        synchronized (lambdaService.lockForImageUriPair(fn.getFunctionArn())) {
             imageUri = fn.getImageUri();
             resolvedImageUri = fn.getResolvedImageUri();
         }
