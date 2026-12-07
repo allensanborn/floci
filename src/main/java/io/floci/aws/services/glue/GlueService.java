@@ -2990,10 +2990,13 @@ public class GlueService {
         List<String> succeeded = new ArrayList<>();
         Map<String, ErrorDetail> errors = new LinkedHashMap<>();
         for (String name : names) {
-            // No per-entry validation, matching the Rust reference: a blank or malformed name
-            // simply never matches a stored connection, so it lands as an ordinary per-entry
-            // miss below rather than aborting the batch before later entries are tried.
-            if (removeConnection(name, region)) {
+            // Beyond the null check, no per-entry validation, matching the Rust reference: a
+            // blank name simply never matches a stored connection, so it lands as an ordinary
+            // per-entry miss below rather than aborting the batch before later entries are
+            // tried. A null name needs its own check first: the store builds its key as
+            // region-prefix + key, and string concatenation turns a null key into the literal
+            // "null", which would collide with a connection actually named "null".
+            if (name != null && removeConnection(name, region)) {
                 succeeded.add(name);
             } else {
                 errors.put(name, GlueErrors.batchConnectionMiss(name, regionResolver.getAccountId()));

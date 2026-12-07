@@ -56,6 +56,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -2274,6 +2275,21 @@ class GlueServiceTest {
         assertEquals(1, result.errors().size());
         assertEquals("InternalException", result.errors().get("").errorCode());
         assertTrue(glueService.getConnections(null, null, null, false, null, null).items().isEmpty());
+    }
+
+    @Test
+    void batchDeleteConnectionRejectsANullMemberRatherThanDeletingAConnectionLiterallyNamedNull() {
+        glueService.createConnection(jdbcConnection("keep-a"), null, REGION);
+        glueService.createConnection(jdbcConnection("null"), null, REGION);
+
+        GlueService.BatchDeleteConnectionResult result = glueService.batchDeleteConnections(
+                Arrays.asList("keep-a", null, "keep-b"), REGION);
+
+        assertEquals(List.of("keep-a"), result.succeeded());
+        assertEquals(2, result.errors().size());
+        assertTrue(result.errors().containsKey(null));
+        assertEquals("InternalException", result.errors().get(null).errorCode());
+        assertNotNull(glueService.getConnection("null", false), "the connection named 'null' must survive");
     }
 
     @Test
