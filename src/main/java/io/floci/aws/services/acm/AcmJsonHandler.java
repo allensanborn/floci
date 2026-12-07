@@ -142,7 +142,8 @@ public class AcmJsonHandler {
         }
         boolean descending = "DESCENDING".equals(request.path("SortOrder").asText(null));
         if (!statement.isMissingNode() && !statement.isNull() && !statement.isObject()) {
-            throw unsupportedFilter();
+            throw SmithyValidationErrors.validationException(
+                "Value at 'filterStatement' failed to satisfy constraint: Member must be a structure");
         }
         ListResult result = service.searchCertificates(
             statement.isObject() ? searchPredicate(statement) : c -> true, region, limit,
