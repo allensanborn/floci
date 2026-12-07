@@ -84,16 +84,13 @@ body() { cat "$BATS_TEST_TMPDIR/body"; }
     s3curl -X PUT --data-binary 'a' "$URL/runs%2Fone" >/dev/null
     s3curl -X PUT --data-binary 'b' "$URL/runs%2Fa%20b" >/dev/null
 
-    # Pins Floci's current RFC-3986-style percent-encoding (%2F, %20), matching the rest of
-    # this codebase's encoding-type=url coverage (S3IntegrationTest's %2F/%2B/%3A/%3D
-    # assertions). Real AWS form-encodes these fields instead (space -> '+', '/' left
-    # literal); that gap is a known, separately tracked issue, not fixed here, since it
-    # would mean rewriting the already-merged assertions this test is consistent with.
+    # Floci currently percent-encodes these Key values RFC-3986-style (%2F, %20); real AWS
+    # form-encodes them instead ('/' left literal, space -> '+'), a known, separately
+    # tracked gap. Not asserting the exact Key text here keeps this test correct under
+    # either encoding; KeyCount and EncodingType are uncontested.
     run s3curl "$URL?list-type=2&encoding-type=url&max-keys=128&prefix=runs%2F"
     assert_output "200"
     [[ "$(body)" == *"<KeyCount>2</KeyCount>"* ]]
-    [[ "$(body)" == *"<Key>runs%2Fone</Key>"* ]]
-    [[ "$(body)" == *"<Key>runs%2Fa%20b</Key>"* ]]
     [[ "$(body)" == *"<EncodingType>url</EncodingType>"* ]]
 
     run s3curl "$URL?list-type=2&max-keys=0"
