@@ -3021,9 +3021,7 @@ class Ec2ServiceTest {
      */
     @Test
     void aSuppliedNetworkInterfaceRefusesMaxCountAboveOne() {
-        Ec2Service service = new Ec2Service(mockConfig(true), mock(Ec2ContainerManager.class),
-                mock(Ec2PortForwardManager.class), mock(AmiImageResolver.class), mock(Ec2ImageCatalog.class),
-                new Ec2InstanceTypeCatalog(), new InMemoryStorageFactory());
+        Ec2Service service = mockModeService();
         String subnetId = service.describeSubnets("us-east-1", List.of(), Map.of())
                 .getFirst().getSubnetId();
         NetworkInterface eni = service.createNetworkInterface("us-east-1", subnetId, null,
