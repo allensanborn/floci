@@ -1954,6 +1954,24 @@ class GlueServiceTest {
     }
 
     @Test
+    void aTableWithNoVersionIdYetReportsAMissInsteadOfCrashingOnAVersionLookup() {
+        // VersionId is set on create/update (see updateTableIncrementsMissingVersionId); a table
+        // restored from an older on-disk format with no such field would still have none.
+        Table noVersionYet = namedTable("plain");
+        noVersionYet.setDatabaseName("db1");
+        tableStore.put("db1:plain", noVersionYet);
+
+        AwsException missing = assertThrows(AwsException.class,
+                () -> glueService.getTableVersion("db1", "plain", "9"));
+        assertEquals("EntityNotFoundException", missing.getErrorCode());
+        assertEquals("Version not found.", missing.getMessage());
+
+        List<GlueService.TableVersionError> errors =
+                glueService.batchDeleteTableVersions("db1", "plain", List.of("9"));
+        assertEquals("EntityNotFoundException", errors.get(0).errorDetail().errorCode());
+    }
+
+    @Test
     void batchDeletePartitionDeletesWhatExistsAndReportsTheRest() {
         Table table = namedTable("events");
         table.setPartitionKeys(List.of(new Column("dt", "string")));

@@ -63,7 +63,11 @@ final class GlueErrors {
      * version not found."; an id above it never existed, so it reads "Version not found.".
      */
     static AwsException tableVersionMiss(String currentVersionId, String requestedVersionId) {
-        boolean minted = Long.parseLong(requestedVersionId) <= Long.parseLong(currentVersionId);
+        // A table whose VersionId was never incremented (predates the counter, or restored from
+        // an older on-disk format with no such field) has none minted yet: no requested id can be
+        // at or below it.
+        boolean minted = currentVersionId != null
+                && Long.parseLong(requestedVersionId) <= Long.parseLong(currentVersionId);
         return notFound(minted ? "Table version not found." : "Version not found.");
     }
 
