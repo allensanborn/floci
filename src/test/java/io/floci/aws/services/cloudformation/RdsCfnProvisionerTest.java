@@ -2372,22 +2372,27 @@ class RdsCfnProvisionerTest {
         assertFalse(r.getAttributes().containsKey(IN_PLACE_ATTR));
     }
 
-    /** A cluster record of an update that kept the cluster, saved with {@code roles} on it. */
-    private StackResource clusterAfterUpdate(String roles) {
+    /**
+     * A cluster record of an update that kept the cluster, saved with the roles that update itself
+     * added and removed (not a before-snapshot to diff against).
+     */
+    private StackResource clusterAfterUpdate(String rolesAdded, String rolesRemoved) {
         StackResource r = new StackResource();
         r.setLogicalId("Cluster");
         r.setResourceType("AWS::RDS::DBCluster");
         r.setPhysicalId("cluster");
         r.getAttributes().put(IN_PLACE_ATTR, "{\"region\":\"us-east-1\",\"cluster\":true,"
                 + "\"otherChanges\":false,\"httpEndpoint\":false,\"vpcSecurityGroups\":[],"
-                + "\"min\":null,\"max\":null,\"autoPause\":null,\"roles\":" + roles + "}");
+                + "\"min\":null,\"max\":null,\"autoPause\":null,\"rolesAdded\":" + rolesAdded
+                + ",\"rolesRemoved\":" + rolesRemoved + "}");
         when(rdsService.getDbCluster("cluster", "us-east-1")).thenReturn(new DbCluster());
         return r;
     }
 
     @Test
     void aRoleTheRollbackCannotPutBackFailsItAndKeepsTheRecordForARetry() {
-        StackResource r = clusterAfterUpdate("[{\"RoleArn\":\"arn:role/a\"}]");
+        // the update removed arn:role/a; the rollback restores it
+        StackResource r = clusterAfterUpdate("[]", "[{\"RoleArn\":\"arn:role/a\"}]");
         when(rdsService.addRoleToDbCluster("us-east-1", "cluster", "arn:role/a", null))
                 .thenThrow(new AwsException("InvalidDBClusterStateFault", "not available", 400));
 
@@ -2397,6 +2402,22 @@ class RdsCfnProvisionerTest {
         doReturn(null).when(rdsService).addRoleToDbCluster("us-east-1", "cluster", "arn:role/a", null);
         assertTrue(provisioner.rollbackUpdate(r));
         assertFalse(r.getAttributes().containsKey(IN_PLACE_ATTR));
+    }
+
+    @Test
+    void aRoleAssociatedOutsideTheUpdateIsLeftAloneOnRollback() {
+        // the update added arn:role/a; a third party also associated arn:role/outside, which this
+        // update never touched and the rollback must not remove
+        StackResource r = clusterAfterUpdate("[{\"RoleArn\":\"arn:role/a\"}]", "[]");
+        DbCluster withBoth = new DbCluster();
+        withBoth.setAssociatedRoles(List.of(new DbRoleAssociation("arn:role/a", null),
+                new DbRoleAssociation("arn:role/outside", null)));
+        when(rdsService.getDbCluster("cluster", "us-east-1")).thenReturn(withBoth);
+
+        assertTrue(provisioner.rollbackUpdate(r));
+
+        verify(rdsService).removeRoleFromDbCluster("us-east-1", "cluster", "arn:role/a", null);
+        verify(rdsService, never()).removeRoleFromDbCluster("us-east-1", "cluster", "arn:role/outside", null);
     }
 
     @Test

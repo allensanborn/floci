@@ -630,7 +630,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                                          Double maxCapacity, Integer secondsUntilAutoPause,
                                          List<String> vpcSecurityGroups, String backupWindow,
                                          String maintenanceWindow, boolean deletionProtection,
-                                         boolean httpEndpoint, List<DbRoleAssociation> roles) {
+                                         boolean httpEndpoint) {
 
         private static final List<String> DECLARED_RESTORED = List.of("MasterUserPassword",
                 "EnableIAMDatabaseAuthentication", "DeletionProtection", "PreferredBackupWindow", "PreferredMaintenanceWindow");
@@ -640,11 +640,11 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                     c.getServerlessV2MinCapacity(), c.getServerlessV2MaxCapacity(),
                     c.getServerlessV2SecondsUntilAutoPause(), List.copyOf(c.getVpcSecurityGroupIds()),
                     c.getPreferredBackupWindow(), c.getPreferredMaintenanceWindow(), c.isDeletionProtection(),
-                    c.isHttpEndpointEnabled(), c.getAssociatedRoles().stream()
-                            .map(r -> new DbRoleAssociation(r.getRoleArn(), r.getFeatureName())).toList());
+                    c.isHttpEndpointEnabled());
         }
 
-        ObjectNode record(String region, ProvisionContext ctx) {
+        ObjectNode record(String region, ProvisionContext ctx, List<DbRoleAssociation> rolesAdded,
+                          List<DbRoleAssociation> rolesRemoved) {
             ObjectNode n = MAPPER.createObjectNode().put("region", region).put("cluster", true)
                     .put("otherChanges", false).put("password", masterPassword)
                     .put("iam", iamAuthentication).put("deletionProtection", deletionProtection)
@@ -657,8 +657,14 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                     .put("backupWindow", backupWindow).put("maintenanceWindow", maintenanceWindow);
             ArrayNode groups = n.putArray("vpcSecurityGroups");
             vpcSecurityGroups.forEach(groups::add);
-            ArrayNode saved = n.putArray("roles");
-            roles.forEach(role -> saved.addObject().put("RoleArn", role.getRoleArn())
+            // What this update itself added or removed, not a before-snapshot: restore() undoes
+            // exactly that, so a role a third party associates while a sibling resource's failure
+            // is still unwinding the stack is left alone rather than read as "not in the snapshot".
+            ArrayNode added = n.putArray("rolesAdded");
+            rolesAdded.forEach(role -> added.addObject().put("RoleArn", role.getRoleArn())
+                    .put("FeatureName", role.getFeatureName()));
+            ArrayNode removed = n.putArray("rolesRemoved");
+            rolesRemoved.forEach(role -> removed.addObject().put("RoleArn", role.getRoleArn())
                     .put("FeatureName", role.getFeatureName()));
             return n;
         }
@@ -686,21 +692,20 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             if (rds.getDbCluster(id, region).isHttpEndpointEnabled() != JsonNodes.asBoolean(p.path("httpEndpoint"), false)) {
                 rds.setHttpEndpoint(region, id, JsonNodes.asBoolean(p.path("httpEndpoint"), false));
             }
-            // the roles the update added come off and the ones it removed go back, as AWS's handler does
+            // the roles this update itself added come off and the ones it removed go back; a role
+            // a third party associates or drops while a sibling resource's failure is still
+            // unwinding the stack is left alone, as it was never this update's to touch
             boolean restored = true;
-            if (p.has("roles")) {
-                List<DbRoleAssociation> prior = readAssociatedRoles(p.path("roles").toString());
-                for (DbRoleAssociation role : new ArrayList<>(rds.getDbCluster(id, region).getAssociatedRoles())) {
-                    if (!containsRole(prior, role)) {
-                        restored &= undoStep(() -> rds.removeRoleFromDbCluster(region, id, role.getRoleArn(),
-                                role.getFeatureName()), "remove", role, "DB cluster", id);
-                    }
+            for (DbRoleAssociation role : readAssociatedRoles(p.path("rolesAdded").toString())) {
+                if (containsRole(rds.getDbCluster(id, region).getAssociatedRoles(), role)) {
+                    restored &= undoStep(() -> rds.removeRoleFromDbCluster(region, id, role.getRoleArn(),
+                            role.getFeatureName()), "remove", role, "DB cluster", id);
                 }
-                for (DbRoleAssociation role : prior) {
-                    if (!containsRole(rds.getDbCluster(id, region).getAssociatedRoles(), role)) {
-                        restored &= undoStep(() -> rds.addRoleToDbCluster(region, id, role.getRoleArn(),
-                                role.getFeatureName()), "restore", role, "DB cluster", id);
-                    }
+            }
+            for (DbRoleAssociation role : readAssociatedRoles(p.path("rolesRemoved").toString())) {
+                if (!containsRole(rds.getDbCluster(id, region).getAssociatedRoles(), role)) {
+                    restored &= undoStep(() -> rds.addRoleToDbCluster(region, id, role.getRoleArn(),
+                            role.getFeatureName()), "restore", role, "DB cluster", id);
                 }
             }
             return restored;
@@ -818,9 +823,6 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                     false, null, engineMode, storageEncrypted, null, deletionProtection);
         }
         r.getAttributes().remove(DB_INSTANCE_PRIOR_IN_PLACE_ATTR);
-        if (!created) {
-            r.getAttributes().put(DB_INSTANCE_PRIOR_IN_PLACE_ATTR, stateBefore.record(region, ctx).toString());
-        }
         if (securityGroupIds.isEmpty()) {
             // A list the previous template declared and this one drops puts the cluster on its VPC's
             // default group, as AWS's handler does, and leaves them when there is none. Groups the
@@ -832,7 +834,15 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         }
         rdsService.setDbClusterRequestSettings(cluster.getDbClusterIdentifier(), region,
                 securityGroupIds, backupWindow, maintenanceWindow);
-        cluster = reconcileClusterRoles(r, cluster, roles, created, region);
+        RoleReconcile roleChange = reconcileClusterRoles(r, cluster, roles, created, region);
+        cluster = roleChange.cluster();
+        if (!created) {
+            // Recorded after the roles settle, not before: restore() undoes exactly what this
+            // update added or removed, not a diff against a prior snapshot a third party could
+            // have changed by the time a sibling resource's failure triggers a stack rollback.
+            r.getAttributes().put(DB_INSTANCE_PRIOR_IN_PLACE_ATTR,
+                    stateBefore.record(region, ctx, roleChange.added(), roleChange.removed()).toString());
+        }
         ASSOCIATED_ROLES.record(r, ctx, attributesBefore, associatedRolesRecord(roles));
         // EnableHttpEndpoint updates with no interruption; a template that leaves it out wants it off.
         if (httpEndpoint != cluster.isHttpEndpointEnabled()) {
@@ -903,8 +913,8 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
      * update the roles the last template declared and this one does not are removed, and the ones
      * this template adds are associated.
      */
-    private DbCluster reconcileClusterRoles(StackResource r, DbCluster cluster, List<DbRoleAssociation> roles,
-                                            boolean created, String region) {
+    private RoleReconcile reconcileClusterRoles(StackResource r, DbCluster cluster, List<DbRoleAssociation> roles,
+                                                boolean created, String region) {
         String id = cluster.getDbClusterIdentifier();
         if (created) {
             if (!roles.isEmpty()) {
@@ -915,34 +925,38 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                     throw e;
                 }
             }
-        } else {
-            List<DbRoleAssociation> removed = new ArrayList<>();
-            List<DbRoleAssociation> added = new ArrayList<>();
-            try {
-                List<DbRoleAssociation> current = cluster.getAssociatedRoles();
-                for (DbRoleAssociation dropped : droppedRoles(r, roles)) {
-                    if (containsRole(current, dropped)) {
-                        cluster = rdsService.removeRoleFromDbCluster(region, id, dropped.getRoleArn(),
-                                dropped.getFeatureName());
-                        removed.add(dropped);
-                    }
-                }
-                // A role the last template already declared is left as it is. One the template newly
-                // declares is always added, so a role attached by hand first fails the update with
-                // DBClusterRoleAlreadyExists, as it does on AWS.
-                List<DbRoleAssociation> declared = readAssociatedRoles(ASSOCIATED_ROLES.read(r.getAttributes()));
-                for (DbRoleAssociation role : roles) {
-                    if (!containsRole(declared, role) || !containsRole(cluster.getAssociatedRoles(), role)) {
-                        cluster = rdsService.addRoleToDbCluster(region, id, role.getRoleArn(), role.getFeatureName());
-                        added.add(role);
-                    }
-                }
-            } catch (AwsException e) {
-                undoClusterRoleChanges(id, region, added, removed);
-                throw e;
-            }
+            return new RoleReconcile(cluster, List.of(), List.of());
         }
-        return cluster;
+        List<DbRoleAssociation> removed = new ArrayList<>();
+        List<DbRoleAssociation> added = new ArrayList<>();
+        try {
+            List<DbRoleAssociation> current = cluster.getAssociatedRoles();
+            for (DbRoleAssociation dropped : droppedRoles(r, roles)) {
+                if (containsRole(current, dropped)) {
+                    cluster = rdsService.removeRoleFromDbCluster(region, id, dropped.getRoleArn(),
+                            dropped.getFeatureName());
+                    removed.add(dropped);
+                }
+            }
+            // A role the last template already declared is left as it is. One the template newly
+            // declares is always added, so a role attached by hand first fails the update with
+            // DBClusterRoleAlreadyExists, as it does on AWS.
+            List<DbRoleAssociation> declared = readAssociatedRoles(ASSOCIATED_ROLES.read(r.getAttributes()));
+            for (DbRoleAssociation role : roles) {
+                if (!containsRole(declared, role) || !containsRole(cluster.getAssociatedRoles(), role)) {
+                    cluster = rdsService.addRoleToDbCluster(region, id, role.getRoleArn(), role.getFeatureName());
+                    added.add(role);
+                }
+            }
+        } catch (AwsException e) {
+            undoClusterRoleChanges(id, region, added, removed);
+            throw e;
+        }
+        return new RoleReconcile(cluster, added, removed);
+    }
+
+    /** What {@link #reconcileClusterRoles} actually did: the roles it added and the ones it removed. */
+    private record RoleReconcile(DbCluster cluster, List<DbRoleAssociation> added, List<DbRoleAssociation> removed) {
     }
 
     /** As {@link #reconcileClusterRoles}, for an instance; each role is added on its own. */
