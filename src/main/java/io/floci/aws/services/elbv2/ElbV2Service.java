@@ -14,7 +14,6 @@ import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackedMap;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.acm.AcmCertificateReferenceProvider.CertificateReference;
 import io.floci.aws.services.ec2.Ec2Service;
@@ -23,6 +22,7 @@ import io.floci.aws.services.ec2.VpcDependencyProvider;
 import io.floci.aws.services.ec2.model.Subnet;
 import io.floci.aws.services.elbv2.model.*;
 import io.floci.aws.services.iam.ServerCertificateReferenceProvider;
+import io.floci.core.storage.StorageBackedMap;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -235,7 +235,7 @@ public class ElbV2Service implements ResourceProvider, ServerCertificateReferenc
 
     /**
      * Brings the data plane and health checks back up for state restored from disk. Invoked from
-     * {@code EmulatorLifecycle} once the bean is fully constructed, alongside the other services that
+     * {@link ElbV2StartupHook} once the bean is fully constructed, alongside the other services that
      * restore persisted runtime after {@code storageFactory.loadAll()}. Startup has no request, so each
      * account that stored anything is restored as itself rather than as the default account.
      */

@@ -209,6 +209,8 @@
     "PermissionModel",
     "StackSetName"
   ],
+  "AWS::CloudFormation::WaitCondition": [],
+  "AWS::CloudFormation::WaitConditionHandle": [],
   "AWS::CloudFront::CachePolicy": [],
   "AWS::CloudFront::ConnectionGroup": [
     "Name"
@@ -236,6 +238,10 @@
   ],
   "AWS::CloudWatch::Dashboard": [
     "DashboardName"
+  ],
+  "AWS::CloudWatch::OTelEnrichment": [],
+  "AWS::CloudWatch::ResourceMetricsConfiguration": [
+    "ResourceArn"
   ],
   "AWS::CodeBuild::Project": [
     "Name"
@@ -336,6 +342,7 @@
   ],
   "AWS::EC2::Instance": [
     "AvailabilityZone",
+    "AvailabilityZoneId",
     "CpuOptions",
     "ElasticGpuSpecifications",
     "ElasticInferenceAccelerators",
@@ -869,6 +876,9 @@
   "AWS::Logs::MetricFilter": [
     "FilterName",
     "LogGroupName"
+  ],
+  "AWS::ObservabilityAdmin::TelemetryEnrichment": [
+    "Scope"
   ],
   "AWS::Organizations::Account": [],
   "AWS::Organizations::Organization": [],
