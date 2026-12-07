@@ -4689,7 +4689,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         // subnet/VPC/security-groups and can only ever back a single instance.
         NetworkInterface suppliedEni = null;
         if (networkInterfaceId != null && !networkInterfaceId.isBlank()) {
-            if (Math.max(minCount, 1) > 1) {
+            if (Math.max(minCount, 1) > 1 || Math.max(maxCount, 1) > 1) {
                 throw new AwsException("InvalidParameterCombination",
                         "Network interfaces may only be specified for a single instance.", 400);
             }
@@ -4841,6 +4841,18 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 throw dryRunOperation();
             }
             synchronized (attachmentTopologyLock(region)) {
+                if (suppliedEni != null) {
+                    // Re-fetched and re-checked here, before any launch write (including the instance
+                    // tags below): takeNetworkInterfaceForLaunch's own check ran unlocked, so a
+                    // holdNetworkInterfaceForService could have landed on this interface in between.
+                    NetworkInterface current = networkInterfaces
+                            .get(key(region, suppliedEni.getNetworkInterfaceId())).orElse(suppliedEni);
+                    if (isTaken(current)) {
+                        throw new AwsException("InvalidNetworkInterface.InUse",
+                                "Interface: '" + suppliedEni.getNetworkInterfaceId()
+                                        + "' is currently in use.", 400);
+                    }
+                }
                 if (finalSubnetId != null) {
                     requireSubnet(region, finalSubnetId);
                 }
@@ -4944,16 +4956,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                             eni.setDeleteOnTermination(suppliedEni == null);
                             inst.getNetworkInterfaces().add(eni);
                             if (suppliedEni != null) {
-                                // Re-fetched and re-checked under attachmentTopologyLock: takeNetworkInterfaceForLaunch's
-                                // own check ran unlocked, so a holdNetworkInterfaceForService could have landed on
-                                // this interface (and persisted its own copy) in between.
-                                NetworkInterface current = networkInterfaces
-                                        .get(key(region, suppliedEni.getNetworkInterfaceId())).orElse(suppliedEni);
-                                if (isTaken(current)) {
-                                    throw new AwsException("InvalidNetworkInterface.InUse",
-                                            "Interface: '" + suppliedEni.getNetworkInterfaceId()
-                                                    + "' is currently in use.", 400);
-                                }
+                                // isTaken was already re-checked under attachmentTopologyLock at the top of
+                                // this block, before the tags above were persisted.
                                 // The standalone record stays authoritative rather than being folded into the
                                 // instance: AWS defaults deleteOnTermination to false for an interface the caller
                                 // created and handed to a launch, so it outlives the instance and returns to

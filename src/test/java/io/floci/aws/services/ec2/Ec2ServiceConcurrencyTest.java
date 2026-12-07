@@ -266,11 +266,14 @@ class Ec2ServiceConcurrencyTest {
                 }
                 return null;
             });
-            start.countDown();
-            hold.get(30, TimeUnit.SECONDS);
-            launch.get(30, TimeUnit.SECONDS);
-            pool.shutdownNow();
-            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            try {
+                start.countDown();
+                hold.get(30, TimeUnit.SECONDS);
+                launch.get(30, TimeUnit.SECONDS);
+            } finally {
+                pool.shutdownNow();
+                assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            }
 
             assertEquals(1, holdsWon.get() + launchesWon.get(),
                     "trial " + trial + ": exactly one of the service hold and the launch may claim the interface");

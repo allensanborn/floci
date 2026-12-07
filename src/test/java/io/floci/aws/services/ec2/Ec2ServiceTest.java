@@ -3014,6 +3014,29 @@ class Ec2ServiceTest {
         assertEquals(instanceId, after.getAttachment().getInstanceId());
     }
 
+    /**
+     * A caller-supplied ENI can only ever back one instance, so MaxCount must be
+     * rejected too, not just MinCount: with quota admission allowed to admit more than MinCount,
+     * a second instance would try to attach the same already-attached interface.
+     */
+    @Test
+    void aSuppliedNetworkInterfaceRefusesMaxCountAboveOne() {
+        Ec2Service service = new Ec2Service(mockConfig(true), mock(Ec2ContainerManager.class),
+                mock(Ec2PortForwardManager.class), mock(AmiImageResolver.class), mock(Ec2ImageCatalog.class),
+                new Ec2InstanceTypeCatalog(), new InMemoryStorageFactory());
+        String subnetId = service.describeSubnets("us-east-1", List.of(), Map.of())
+                .getFirst().getSubnetId();
+        NetworkInterface eni = service.createNetworkInterface("us-east-1", subnetId, null,
+                null, List.of(), List.of(), List.of());
+
+        AwsException error = assertThrows(AwsException.class, () -> service.runInstances("us-east-1",
+                "ami-1234567890abcdef0", "t3.micro", 1, 2, null, List.of(), null, null, List.of(), null, null, null,
+                eni.getNetworkInterfaceId(), 0));
+        assertEquals("InvalidParameterCombination", error.getErrorCode());
+        assertEquals("Network interfaces may only be specified for a single instance.", error.getMessage());
+        assertEquals("available", readInterface(service, eni.getNetworkInterfaceId()).getStatus());
+    }
+
     private static NetworkInterface readInterface(Ec2Service service, String networkInterfaceId) {
         return service.describeNetworkInterfaces("us-east-1", List.of(networkInterfaceId), Map.of(), 0, null)
                 .networkInterfaces().getFirst();
