@@ -8803,6 +8803,40 @@ class RdsServiceTest {
     }
 
     @Test
+    void clusterSnapshotAfterARestartWithNoDaemonIsRefusedNotTakenEmpty(@TempDir Path tempDir) {
+        Path clusterFile = tempDir.resolve("clusters.json");
+        PersistentStorage<String, DbCluster> clusters =
+                new PersistentStorage<>(clusterFile, new TypeReference<Map<String, DbCluster>>() {});
+        RdsService first = newService(containerManager, proxyManager, new InMemoryStorage<>(), clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        first.createDbCluster("restart-cluster", "aurora-postgresql", "16.3", "admin", "password",
+                "dbname", false, null);
+        assertNotNull(clusters.get("us-east-1::restart-cluster").orElseThrow().getContainerId());
+
+        // Fresh storage read back from disk, as a real restart would see it: containerId is
+        // transient so it never round-trips, same as if the daemon just hadn't answered yet.
+        PersistentStorage<String, DbCluster> reloadedClusters =
+                new PersistentStorage<>(clusterFile, new TypeReference<Map<String, DbCluster>>() {});
+        reloadedClusters.load();
+        RdsContainerManager daemonDown = mock(RdsContainerManager.class);
+        when(daemonDown.tryStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(null);
+        RdsService restarted = newService(daemonDown, proxyManager, new InMemoryStorage<>(), reloadedClusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        restarted.restorePersistedRuntime();
+        DbCluster restoredCluster = restarted.getDbCluster("restart-cluster");
+        assertNull(restoredCluster.getContainerId());
+        assertEquals(DbInstanceStatus.AVAILABLE, restoredCluster.getStatus());
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> restarted.createDbClusterSnapshot("after-restart-snap", "restart-cluster", Map.of()));
+
+        assertEquals("InvalidDBClusterStateFault", refused.getErrorCode());
+        assertTrue(restarted.describeDbClusterSnapshots(null, null, null).isEmpty());
+        verify(daemonDown, never()).createPostgresSnapshot(any(), any());
+    }
+
+    @Test
     void clusterSnapshotOfAMysqlClusterWithNoContainerOutsideMockModeHoldsNoData() {
         createClusterWithoutContainer("bare-mysql", "aurora-mysql");
         when(config.services().rds().mock()).thenReturn(false);

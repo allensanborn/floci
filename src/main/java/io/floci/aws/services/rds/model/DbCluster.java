@@ -69,6 +69,11 @@ public class DbCluster {
     private String containerStorageResourceId;
     private boolean backendCleanupRequired;
     private boolean managedSecretCleanupRequired;
+    // True once a backing container has started at least once. containerId itself is transient,
+    // so after a restart with no reachable daemon it reads null on a volume that may still hold
+    // real data; this field (persisted) is how a later snapshot tells that apart from a cluster
+    // whose volume genuinely never held anything.
+    private boolean containerEverStarted;
 
     // Aurora Serverless v2 scaling (ACUs). Null when the cluster is not Serverless v2.
     private Double serverlessV2MinCapacity;
@@ -257,6 +262,11 @@ public class DbCluster {
     public boolean isBackendCleanupRequired() { return backendCleanupRequired; }
     public void setBackendCleanupRequired(boolean backendCleanupRequired) {
         this.backendCleanupRequired = backendCleanupRequired;
+    }
+
+    public boolean isContainerEverStarted() { return containerEverStarted; }
+    public void setContainerEverStarted(boolean containerEverStarted) {
+        this.containerEverStarted = containerEverStarted;
     }
 
     public boolean isManagedSecretCleanupRequired() { return managedSecretCleanupRequired; }
