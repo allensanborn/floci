@@ -34,7 +34,7 @@ body() { cat "$BATS_TEST_TMPDIR/body"; }
     assert_output "200"
     [[ "$(body)" == "hello" ]]
 
-    run curl -sS -I --aws-sigv4 "aws:amz:$AWS_DEFAULT_REGION:s3" \
+    run curl -sS -I --fail --aws-sigv4 "aws:amz:$AWS_DEFAULT_REGION:s3" \
         -u "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" "$URL/dir%2Fkey"
     assert_success
     assert_output --regexp $'[Cc]ontent-[Ll]ength: 5\r'
