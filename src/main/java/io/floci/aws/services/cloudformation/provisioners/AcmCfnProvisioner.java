@@ -66,7 +66,9 @@ public class AcmCfnProvisioner implements CfnResourceProvisioner {
         }
         List<String> sans = ctx.resolveStringList(props, "SubjectAlternativeNames");
         String method = ctx.resolveOptional(props, "ValidationMethod");
-        ValidationMethod validationMethod = method == null ? ValidationMethod.DNS : ValidationMethod.valueOf(method);
+        ValidationMethod validationMethod = method == null
+                ? ValidationMethod.DNS
+                : ValidationMethod.requestable(method);
         KeyAlgorithm keyAlgorithm = KeyAlgorithm.fromAwsName(ctx.resolveOptional(props, "KeyAlgorithm"));
         Map<String, String> tags = ctx.resolveTags(props, "Tags");
         String export = optionValue(ctx, props, "CertificateExport", "DISABLED");
@@ -85,6 +87,10 @@ public class AcmCfnProvisioner implements CfnResourceProvisioner {
         } else {
             arn = acmService.requestCertificate(domainName, sans, validationMethod, null,
                     keyAlgorithm, null, options, tags, ctx.region()).getArn();
+            // CloudFormation holds this resource until the certificate is issued and a stack's
+            // dependents (a listener, a distribution) are only created after that, which this
+            // engine, creating resources in one step, stands in for by completing validation.
+            acmService.completeValidation(arn, ctx.region());
         }
         r.setPhysicalId(arn);
         r.getAttributes().put("CertificateArn", arn);

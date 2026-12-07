@@ -6,13 +6,13 @@ import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.CertificateMaterialException;
 import io.floci.aws.core.common.Digests;
+import io.floci.aws.core.common.EpochSeconds;
 import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.Pem;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.acm.CertificateGenerator;
 import io.floci.aws.services.cloudwatch.logs.CloudWatchLogsService;
@@ -43,6 +43,7 @@ import io.floci.aws.services.lambda.model.InvocationType;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.sns.SnsService;
 import io.floci.aws.services.sqs.SqsService;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
@@ -51,6 +52,7 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
@@ -666,37 +668,86 @@ public class IotService {
     }
 
     /**
-     * The policy variables AWS IoT defines for a connection: the basic ones (client id, source
-     * address, the domain name the client connected to) and the thing ones, which resolve only when
-     * the client id names a thing attached to the certificate, as on AWS.
+     * The policy variables AWS IoT Core gives a device's connection, where {@link IotPolicyVariables} reads each: the
+     * basic ones from the connection's fields and address, and the thing ones, which resolve only when the thing the
+     * connection names is attached to the certificate, as on AWS, whether it is attached being a variable of its own.
      */
     private Map<String, String> connectionVariables(RegisteredDevice device, String clientId, String sourceIp, String domainName) {
-        Map<String, String> variables = basicConnectionVariables(clientId, sourceIp, domainName);
-        Optional<Thing> thing = getInAccount(thingStore, device.accountId(), thingKey(device.region(), clientId));
+        ObjectNode event = IotCustomAuthorizer.protocolData(domainName, clientId, null, null, null);
+        String thingName = IotPolicyVariables.thingName(event);
+        Optional<Thing> thing = thingName == null ? Optional.empty()
+                : getInAccount(thingStore, device.accountId(), thingKey(device.region(), thingName));
         boolean attached = thing.isPresent()
-                && getInAccount(thingPrincipalStore, device.accountId(), thingPrincipalKey(device.region(), clientId))
+                && getInAccount(thingPrincipalStore, device.accountId(), thingPrincipalKey(device.region(), thingName))
                         .orElse(Set.of()).contains(device.certificate().getCertificateArn());
-        variables.put("iot:Connection.Thing.IsAttached", Boolean.toString(attached));
+        Map<String, JsonNode> outputs = new LinkedHashMap<>(connectionOutputs(sourceIp));
         if (attached) {
-            variables.put("iot:Connection.Thing.ThingName", clientId);
-            if (thing.get().getThingTypeName() != null) {
-                variables.put("iot:Connection.Thing.ThingTypeName", thing.get().getThingTypeName());
-            }
-            thing.get().getAttributes().forEach((name, value) -> variables.put("iot:Connection.Thing.Attributes[" + name + "]", value));
+            outputs.put("DescribeThing", thingDescription(thing.get()));
         }
-        return variables;
+        return IotPolicyVariables.of(event, outputs, Map.of("AttachThingPrincipal", attached));
     }
 
+    /** The policy variables of a connection that presented no certificate: the basic ones only. */
     private static Map<String, String> basicConnectionVariables(String clientId, String sourceIp, String domainName) {
-        Map<String, String> variables = new LinkedHashMap<>();
-        variables.put("iot:ClientId", clientId);
+        return IotPolicyVariables.of(IotCustomAuthorizer.protocolData(domainName, clientId, null, null, null),
+                connectionOutputs(sourceIp), Map.of());
+    }
+
+    /** The connection's socket information, as GetThingConnectivityData's output gives it, by that operation. */
+    private static Map<String, JsonNode> connectionOutputs(String sourceIp) {
+        ObjectNode connectivity = JsonNodeFactory.instance.objectNode();
         if (sourceIp != null) {
-            variables.put("aws:SourceIp", sourceIp);
+            connectivity.put("sourceIp", sourceIp);
         }
-        if (domainName != null) {
-            variables.put("iot:DomainName", domainName);
+        return Map.of("GetThingConnectivityData", connectivity);
+    }
+
+    /**
+     * The tags IoT keeps on the policy or topic rule an ARN names, read in place in the ARN's account and Region, which
+     * IAM's {@code aws:ResourceTag} keys take; empty for any other ARN or one IoT does not hold. The Service Reference
+     * gives no such key to a thing or a certificate.
+     */
+    public Map<String, String> storedTags(String arn) {
+        if (!AwsArnUtils.isArnFor(arn, "iot")) {
+            return Map.of();
         }
-        return variables;
+        AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
+        String account = parsed.accountId();
+        String region = parsed.region();
+        String resource = parsed.resource();
+        int slash = resource.indexOf('/');
+        if (slash < 0) {
+            return Map.of();
+        }
+        String id = resource.substring(slash + 1);
+        Optional<Map<String, String>> tags = switch (resource.substring(0, slash)) {
+            case "policy" -> AccountAwareStorageBackend.readInAccount(policyStore, account, policyKey(region, id))
+                    .filter(policy -> arn.equals(policy.getPolicyArn()))
+                    .map(IotPolicy::getTags);
+            case "rule" -> AccountAwareStorageBackend.readInAccount(topicRuleStore, account, topicRuleKey(region, id))
+                    .filter(rule -> arn.equals(rule.getRuleArn()))
+                    .map(IotTopicRule::getTags);
+            default -> Optional.empty();
+        };
+        return tags.<Map<String, String>>map(LinkedHashMap::new).orElse(Map.of());
+    }
+
+    /** DescribeThing's output for the thing. */
+    public ObjectNode thingDescription(Thing thing) {
+        ObjectNode response = objectMapper.createObjectNode();
+        response.put("thingName", thing.getThingName());
+        response.put("thingArn", thing.getThingArn());
+        response.put("thingId", thing.getThingId());
+        response.put("thingTypeName", thing.getThingTypeName());
+        response.set("attributes", objectMapper.valueToTree(thing.getAttributes()));
+        response.put("version", thing.getVersion());
+        if (thing.getCreationDate() != null) {
+            response.put("creationDate", EpochSeconds.fromInstant(thing.getCreationDate()));
+        }
+        if (thing.getLastModifiedDate() != null) {
+            response.put("lastModifiedDate", EpochSeconds.fromInstant(thing.getLastModifiedDate()));
+        }
+        return response;
     }
 
     private List<AccountAwareStorageBackend.AccountEntry<IotCertificate>> registeredCertificates(Predicate<String> keyFilter) {

@@ -162,7 +162,7 @@ class TagOnCreateTest {
         Tagging json = TagOnCreate.of("sqs:CreateQueue", json("{\"QueueName\":\"q\",\"tags\":{\"team\":\"blue\"}}"))
                 .orElseThrow();
         assertEquals(new Tagging(List.of("sqs:TagQueue"), List.of(set(Map.of("team", "blue"))), List.of(), false, true,
-                false), json);
+                List.of(), false, false), json);
         assertEquals(json, TagOnCreate.of("sqs:CreateQueue",
                 form("Action=CreateQueue&QueueName=q&Tag.1.Key=team&Tag.1.Value=blue")).orElseThrow());
     }
@@ -181,7 +181,8 @@ class TagOnCreateTest {
                 + "&TagSpecifications.1.Tag.1.Value=dev")).orElseThrow();
         assertEquals(new Tagging(List.of("ec2:CreateTags"),
                 List.of(new TagSet("instance", Map.of("team", "red", "env", "dev")),
-                        new TagSet("volume", Map.of("team", "blue"))), List.of(), true, true, false), tagging);
+                        new TagSet("volume", Map.of("team", "blue"))), List.of(), true, true, List.of(), false, false),
+                tagging);
         Map<String, List<String>> context = TagOnCreate.conditionContext(tagging, "ec2:CreateTags",
                 tagging.sets().getFirst(), "ec2:RunInstances");
         assertEquals(List.of("RunInstances"), context.get("ec2:CreateAction"));
@@ -202,7 +203,8 @@ class TagOnCreateTest {
     @Test
     void aSpecificationsTagsGoToTheResourceOfItsTypeAndOtherTagsToTheOperationsResources() {
         List<String> checked = List.of("arn:aws:sns:us-east-1:000000000000:t");
-        Tagging tagging = new Tagging(List.of("ec2:CreateTags"), List.of(), List.of(), true, true, false);
+        Tagging tagging = new Tagging(List.of("ec2:CreateTags"), List.of(), List.of(), true, true, List.of(), false,
+                false);
         assertEquals(List.of("arn:aws:ec2:us-east-1:000000000000:instance/*"), TagOnCreate.resources(tagging,
                 "ec2:RunInstances", new TagSet("instance", Map.of()), "aws", "us-east-1", "000000000000", checked));
         assertEquals(List.of("arn:aws-cn:ec2:cn-north-1::image/*"), TagOnCreate.resources(tagging,
@@ -272,7 +274,7 @@ class TagOnCreateTest {
                 "Tags", List.of(Map.of("Key", "team", "Value", "blue"))));
         Tagging tagging = TagOnCreate.of("cloudwatch:PutMetricAlarm", request("application/cbor", body)).orElseThrow();
         assertEquals(new Tagging(List.of("cloudwatch:TagResource"), List.of(set(Map.of("team", "blue"))), List.of(),
-                false, true, false), tagging);
+                false, true, List.of(), false, false), tagging);
         assertFalse(TagOnCreate.conditionContext(tagging, "cloudwatch:TagResource", tagging.sets().getFirst(),
                 "cloudwatch:PutMetricAlarm").keySet().stream().anyMatch(key -> key.endsWith(":CreateAction")));
     }
@@ -297,11 +299,30 @@ class TagOnCreateTest {
                 + "&TagSpecifications.item.1.Tags.Tag.1.Value=blue")).orElseThrow().requestTags());
     }
 
+    /**
+     * A table bucket's create gives its tags as {@code s3tables:TableBucketTag} too, to its own action and to the
+     * tagging action, as the S3 User Guide says the key acts on the tags in the request then; a table's create does
+     * not, the key being its table bucket's tags.
+     */
     @Test
-    void anOperationTheTableDoesNotReadOrChecksByHandNeedsNothingHere() {
+    void aTableBucketsCreateGivesItsTagsAsTheTableBucketTagKeyToo() {
+        Tagging bucket = TagOnCreate.of("s3tables:CreateTableBucket",
+                json("{\"name\":\"b\",\"tags\":{\"team\":\"blue\"}}")).orElseThrow();
+        assertEquals(List.of("s3tables:TableBucketTag/"), bucket.requestTagKeys());
+        Map<String, List<String>> tagged = Map.of("aws:RequestTag/team", List.of("blue"),
+                "s3tables:TableBucketTag/team", List.of("blue"), "aws:TagKeys", List.of("team"));
+        assertEquals(List.of(tagged), TagOnCreate.requestTagContexts(bucket));
+        assertEquals(tagged, TagOnCreate.conditionContext(bucket, "s3tables:TagResource", bucket.sets().getFirst(),
+                "s3tables:CreateTableBucket"));
+        Tagging table = TagOnCreate.of("s3tables:CreateTable",
+                json("{\"name\":\"t\",\"tags\":{\"team\":\"blue\"}}")).orElseThrow();
+        assertEquals(List.of(Map.of("aws:RequestTag/team", List.of("blue"), "aws:TagKeys", List.of("team"))),
+                TagOnCreate.requestTagContexts(table));
+    }
+
+    @Test
+    void anOperationTheTableDoesNotReadOrARequestCarryingNoTagsNeedsNothingHere() {
         assertEquals(Optional.empty(), TagOnCreate.of("sqs:SendMessage", json("{\"tags\":{\"a\":\"b\"}}")));
-        assertEquals(Optional.empty(), TagOnCreate.of("logs:CreateLogGroup", json(
-                "{\"logGroupName\":\"g\",\"tags\":{\"a\":\"b\"}}")));
         assertEquals(Optional.empty(), TagOnCreate.of("dynamodb:CreateTable", json("{\"Tags\":[]}")));
         // A tags member of the other shape is none the handler reads, though the tagging action is checked for it.
         assertEquals(List.of(), sets("dynamodb:CreateTable", json("{\"Tags\":{\"a\":\"b\"}}")));
