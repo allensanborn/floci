@@ -197,18 +197,23 @@ class LambdaResolvedImageUriTest {
         CountDownLatch releaseDrain = new CountDownLatch(1);
         doAnswer(invocation -> {
             pairWritten.countDown();
-            assertTrue(releaseDrain.await(5, TimeUnit.SECONDS));
+            assertTrue(releaseDrain.await(30, TimeUnit.SECONDS));
             return invocation.callRealMethod();
         }).when(warmPool).drainEnvironment(any());
 
-        ExecutorService workers = Executors.newSingleThreadExecutor();
+        ExecutorService updateWorker = Executors.newSingleThreadExecutor();
+        ExecutorService readWorker = Executors.newSingleThreadExecutor();
         try {
-            Future<?> update = workers.submit(() ->
+            Future<?> update = updateWorker.submit(() ->
                     localService.updateFunctionCode(REGION, "img-fn", new HashMap<>(Map.of("ImageUri", REPO_URI + ":v2"))));
             assertTrue(pairWritten.await(5, TimeUnit.SECONDS));
 
-            Response response = localController.getFunction(mock(HttpHeaders.class), mock(UriInfo.class), "img-fn", null);
-            JsonNode code = new ObjectMapper().valueToTree(response.getEntity()).get("Code");
+            // drainEnvironment is still mid-call, parked on releaseDrain, with the update's outer
+            // lockForConcurrencyOp still held. If getFunction took that lock it would block for the
+            // same 30s; bounding the read's own wait to 1s proves it did not, directly rather than
+            // via the drain's own timeout eventually firing.
+            Future<JsonNode> read = readWorker.submit(() -> getFunctionCodeOf(localController));
+            JsonNode code = read.get(1, TimeUnit.SECONDS);
             assertEquals(REPO_URI + ":v2", code.get("ImageUri").asText(),
                     "GetFunction must not wait behind warm-container drain once the ImageUri/ResolvedImageUri pair "
                             + "is already written");
@@ -218,8 +223,14 @@ class LambdaResolvedImageUriTest {
             update.get(5, TimeUnit.SECONDS);
         } finally {
             releaseDrain.countDown();
-            workers.shutdownNow();
+            updateWorker.shutdownNow();
+            readWorker.shutdownNow();
         }
+    }
+
+    private static JsonNode getFunctionCodeOf(LambdaController localController) throws Exception {
+        Response response = localController.getFunction(mock(HttpHeaders.class), mock(UriInfo.class), "img-fn", null);
+        return new ObjectMapper().valueToTree(response.getEntity()).get("Code");
     }
 
     @Test
