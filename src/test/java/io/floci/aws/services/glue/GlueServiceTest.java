@@ -2279,14 +2279,15 @@ class GlueServiceTest {
     }
 
     @Test
-    void batchDeleteConnectionRejectsANullMemberRatherThanDeletingAConnectionLiterallyNamedNull() {
-        GlueService.BatchDeleteConnectionResult result = batchDeleteAfterCreating(
-                List.of("keep-a", "null"), Arrays.asList("keep-a", null, "absent"));
+    void batchDeleteConnectionRejectsANullMemberBeforeDeletingAnything() {
+        glueService.createConnection(jdbcConnection("keep-a"), null, REGION);
+        glueService.createConnection(jdbcConnection("null"), null, REGION);
 
-        assertEquals(List.of("keep-a"), result.succeeded());
-        assertEquals(2, result.errors().size());
-        assertTrue(result.errors().containsKey(null));
-        assertEquals("InternalException", result.errors().get(null).errorCode());
+        AwsException rejected = assertThrows(AwsException.class, () -> glueService.batchDeleteConnections(
+                Arrays.asList("keep-a", null, "absent"), REGION));
+
+        assertEquals("SerializationException", rejected.getErrorCode());
+        assertNotNull(glueService.getConnection("keep-a", false), "nothing is deleted once any member is null");
         assertNotNull(glueService.getConnection("null", false), "the connection named 'null' must survive");
     }
 

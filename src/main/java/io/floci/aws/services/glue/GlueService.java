@@ -3021,6 +3021,18 @@ public class GlueService {
             throw new AwsException("InvalidInputException",
                     "ConnectionNameList must have at most " + MAX_BATCH_DELETE_CONNECTIONS + " items.", 400);
         }
+        // Checked here, before anything is deleted, not left to the per-entry loop: a null
+        // member reaching that loop would still be rejected without touching the store (the
+        // name != null guard there), but the error map it builds then carries a null key, which
+        // this response's own JSON writer refuses to serialize -- turning a request that deleted
+        // nothing it shouldn't have into one that reports a server error after a real delete.
+        // Rejecting the whole request up front, the way a malformed JSON type normally is here,
+        // avoids ever reaching that state. Wording unverified against real AWS; no suite check
+        // covers a null list member.
+        if (names.stream().anyMatch(Objects::isNull)) {
+            throw new AwsException("SerializationException", "ConnectionNameList must not contain a null element.",
+                    400);
+        }
     }
 
     /**
