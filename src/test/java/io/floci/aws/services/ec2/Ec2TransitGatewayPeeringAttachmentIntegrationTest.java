@@ -154,7 +154,7 @@ class Ec2TransitGatewayPeeringAttachmentIntegrationTest {
 
     @Test
     @Order(5)
-    void deleteRemovesIt() {
+    void deleteLeavesItDescribableAsDeleted() {
         given()
             .formParam("Action", "DeleteTransitGatewayPeeringAttachment")
             .formParam("TransitGatewayAttachmentId", attachmentId)
@@ -169,8 +169,9 @@ class Ec2TransitGatewayPeeringAttachmentIntegrationTest {
             .formParam("TransitGatewayAttachmentIds.1", attachmentId)
             .header("Authorization", EAST)
         .when().post("/")
-        .then().statusCode(400)
-            .body("Response.Errors.Error.Code", equalTo("InvalidTransitGatewayAttachmentID.NotFound"));
+        .then().statusCode(200)
+            .body("DescribeTransitGatewayPeeringAttachmentsResponse.transitGatewayPeeringAttachments.item.state",
+                    equalTo("deleted"));
     }
 
     @Test
@@ -368,8 +369,9 @@ class Ec2TransitGatewayPeeringAttachmentIntegrationTest {
             .formParam("TransitGatewayAttachmentIds.1", id)
             .header("Authorization", EAST)
         .when().post("/")
-        .then().statusCode(400)
-            .body("Response.Errors.Error.Code", equalTo("InvalidTransitGatewayAttachmentID.NotFound"));
+        .then().statusCode(200)
+            .body("DescribeTransitGatewayPeeringAttachmentsResponse.transitGatewayPeeringAttachments.item.state",
+                    equalTo("deleted"));
     }
 
     /**
@@ -480,6 +482,41 @@ class Ec2TransitGatewayPeeringAttachmentIntegrationTest {
             .header("Authorization", PEER_ACCOUNT)
         .when().post("/")
         .then().statusCode(200);
+    }
+
+    /** The accepter deleting and describing must never see, or leave behind, the requester's tags. */
+    @Test
+    @Order(13)
+    void theAccepterNeverSeesTheRequestersTagsOnDeleteOrRepeatDelete() {
+        String peerTgw = createTransitGateway(PEER_ACCOUNT);
+        String id = createPeering(EAST, requesterTgw, peerTgw, "000000000002");
+        accept(PEER_ACCOUNT, id);
+        given()
+            .formParam("Action", "CreateTags")
+            .formParam("ResourceId.1", id)
+            .formParam("Tag.1.Key", "side")
+            .formParam("Tag.1.Value", "requester")
+            .header("Authorization", EAST)
+        .when().post("/")
+        .then().statusCode(200);
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            given()
+                .formParam("Action", "DeleteTransitGatewayPeeringAttachment")
+                .formParam("TransitGatewayAttachmentId", id)
+                .header("Authorization", PEER_ACCOUNT)
+            .when().post("/")
+            .then().statusCode(200)
+                .body("DeleteTransitGatewayPeeringAttachmentResponse.transitGatewayPeeringAttachment.tagSet",
+                        equalTo(""));
+        }
+        given()
+            .formParam("Action", "DescribeTransitGatewayPeeringAttachments")
+            .formParam("TransitGatewayAttachmentIds.1", id)
+            .header("Authorization", EAST)
+        .when().post("/")
+        .then().statusCode(200)
+            .body(ITEM + ".tagSet", equalTo(""));
     }
 
     /**
