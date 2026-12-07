@@ -16,8 +16,6 @@ import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackedMap;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.cloudwatch.metrics.CloudWatchMetricsService;
 import io.floci.aws.services.cloudwatch.metrics.model.Dimension;
@@ -78,6 +76,8 @@ import io.floci.aws.services.ecs.model.UpdateServiceRequest;
 import io.floci.aws.services.ecs.model.Volume;
 import io.floci.aws.services.iam.PassedRoleLookup;
 import io.floci.aws.services.ssmmessages.DataChannelRouter;
+import io.floci.core.storage.StorageBackedMap;
+import io.floci.core.storage.StorageBackend;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -612,7 +612,7 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
 
     /**
      * Brings persisted services back to their desired count after a restart. Invoked from
-     * {@code EmulatorLifecycle} once storage is loaded. The bean is created lazily, so without this
+     * {@link EcsStartupHook} once storage is loaded. The bean is created lazily, so without this
      * call neither the ECS stores nor the reconciler start until the first ECS request, and every
      * persisted service stays without tasks until then. Creating the bean loads the stores and
      * schedules the reconciler; this reports what that reconciler picks up.

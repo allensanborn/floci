@@ -22,7 +22,6 @@ import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.core.storage.WriteProfile;
 import io.floci.aws.services.apigateway.model.Account;
@@ -52,6 +51,7 @@ import io.floci.aws.services.apigateway.model.UsagePlanKey;
 import io.floci.aws.services.apigateway.model.VpcLink;
 import io.floci.aws.services.apigatewayv2.ApiGatewayV2Service;
 import io.floci.aws.services.iam.PassedRoleLookup;
+import io.floci.core.storage.StorageBackend;
 import io.swagger.parser.OpenAPIParser;
 import io.swagger.v3.core.util.Json;
 import io.swagger.v3.oas.models.OpenAPI;
@@ -456,15 +456,11 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
         }
     }
 
-    /** An endpoint configuration of {@code type}: a PRIVATE API needs a VPC endpoint, the other types take none. */
+    /** An endpoint configuration of {@code type}: only PRIVATE APIs can associate VPC endpoints. */
     private static EndpointConfiguration endpointConfigurationOf(EndpointType type, List<String> vpcEndpointIds) {
         EndpointConfiguration endpointConfiguration = new EndpointConfiguration();
         endpointConfiguration.setTypes(new ArrayList<>(List.of(type)));
         if (EndpointType.PRIVATE.equals(type)) {
-            if (vpcEndpointIds.isEmpty()) {
-                throw new AwsException("BadRequestException",
-                        "At least one vpcEndpointId is required for PRIVATE APIs.", 400);
-            }
             endpointConfiguration.setVpcEndpointIds(new ArrayList<>(vpcEndpointIds));
         }
         return endpointConfiguration;
@@ -3072,6 +3068,10 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
     public List<CustomDomain> getDomainNames(String region) {
         String prefix = region + "::";
         return domainStore.scan(k -> k.startsWith(prefix));
+    }
+
+    public PaginatedResult<CustomDomain> getDomainNamePage(String region, Integer limit, String position) {
+        return pageById(getDomainNames(region), CustomDomain::getDomainName, limit, position);
     }
 
     public void deleteDomainName(String region, String domainName) {
