@@ -3035,6 +3035,61 @@ class Ec2ServiceTest {
         assertEquals("available", readInterface(service, eni.getNetworkInterfaceId()).getStatus());
     }
 
+    /**
+     * takeNetworkInterfaceForLaunch's lookup self-heals a stale attachment whose instance it
+     * can't find (releaseIfHostIsGone): an unlocked call let a second concurrent launch for the
+     * same supplied interface treat the first launch's just-written attachment as released,
+     * because the first launch had not yet stored its instance.
+     */
+    @Test
+    void aSecondLaunchForTheSameSuppliedInterfaceWaitsForTheFirstToStoreItsInstance() throws Exception {
+        AccountAwareStorageBackend<Instance> instancesStore = spy(AccountAwareStorageBackend.<Instance>inMemory("000000000000"));
+        Ec2Service service = tagTestService(new InMemoryStorageFactory(Map.of("ec2-instances.json", instancesStore)));
+        String subnetId = service.describeSubnets("us-east-1", List.of(), Map.of()).getFirst().getSubnetId();
+        String eniId = service.createNetworkInterface("us-east-1", subnetId, null,
+                null, List.of(), List.of(), List.of()).getNetworkInterfaceId();
+
+        CountDownLatch attachmentWritten = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        doAnswer(call -> {
+            attachmentWritten.countDown();
+            assertTrue(resume.await(15, TimeUnit.SECONDS));
+            return call.callRealMethod();
+        }).when(instancesStore).put(anyString(), any(Instance.class));
+
+        AtomicReference<Thread> secondLaunching = new AtomicReference<>();
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            Future<Reservation> first = workers.submit(() -> service.runInstances("us-east-1",
+                    "ami-1234567890abcdef0", "t3.micro", 1, 1, null, List.of(), null, null, List.of(), null, null,
+                    null, eniId, 0));
+            assertTrue(attachmentWritten.await(5, TimeUnit.SECONDS));
+
+            Future<AwsException> second = workers.submit(() -> {
+                secondLaunching.set(Thread.currentThread());
+                return assertThrows(AwsException.class, () -> service.runInstances("us-east-1",
+                        "ami-1234567890abcdef0", "t3.micro", 1, 1, null, List.of(), null, null, List.of(), null,
+                        null, null, eniId, 0));
+            });
+            awaitBlockedOrDone(secondLaunching, second);
+            assertFalse(second.isDone(), "the second launch must wait for the first to finish storing its instance");
+            resume.countDown();
+
+            Reservation firstReservation = first.get(5, TimeUnit.SECONDS);
+            AwsException secondError = second.get(5, TimeUnit.SECONDS);
+            assertEquals("InvalidNetworkInterface.InUse", secondError.getErrorCode());
+
+            NetworkInterface after = readInterface(service, eniId);
+            assertEquals("in-use", after.getStatus());
+            assertEquals(firstReservation.getInstances().getFirst().getInstanceId(),
+                    after.getAttachment().getInstanceId());
+        } finally {
+            resume.countDown();
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
     private static NetworkInterface readInterface(Ec2Service service, String networkInterfaceId) {
         return service.describeNetworkInterfaces("us-east-1", List.of(networkInterfaceId), Map.of(), 0, null)
                 .networkInterfaces().getFirst();
