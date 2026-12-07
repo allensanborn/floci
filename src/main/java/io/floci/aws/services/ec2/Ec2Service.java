@@ -18197,7 +18197,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             NetworkInterface ni = requireStandaloneNetworkInterface(region, networkInterfaceId);
             if (isTaken(ni)) {
                 throw new AwsException("InvalidParameterValue",
-                        "Network interface '" + networkInterfaceId + "' is currently in use", 400);
+                        "Network interface '" + networkInterfaceId + "' is currently in use.", 400);
             }
             releaseInterfaceAddresses(region, networkInterfaceId, true);
             networkInterfaces.delete(key(region, networkInterfaceId));
