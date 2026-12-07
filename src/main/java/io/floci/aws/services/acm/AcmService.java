@@ -1,6 +1,5 @@
 package io.floci.aws.services.acm;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.config.FlociCertificateAuthority;
 import io.floci.aws.core.common.AwsArnUtils;
@@ -14,23 +13,25 @@ import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.acm.model.Certificate;
 import io.floci.aws.services.acm.model.CertificateOptions;
 import io.floci.aws.services.acm.model.CertificateStatus;
 import io.floci.aws.services.acm.model.CertificateType;
 import io.floci.aws.services.acm.model.DomainValidation;
+import io.floci.aws.services.acm.model.HttpRedirect;
 import io.floci.aws.services.acm.model.IdempotencyTokenEntry;
 import io.floci.aws.services.acm.model.KeyAlgorithm;
 import io.floci.aws.services.acm.model.ListResult;
 import io.floci.aws.services.acm.model.ResourceRecord;
 import io.floci.aws.services.acm.model.RevocationReason;
 import io.floci.aws.services.acm.model.ValidationMethod;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
@@ -161,6 +162,28 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
                                           String certAuthorityArn, CertificateOptions options,
                                           Map<String, String> tags, Map<String, String> validationDomains,
                                           String region) {
+        return requestCertificate(domainName, sans, validationMethod, idempotencyToken, keyAlgorithm,
+            certAuthorityArn, options, tags, validationDomains, region, null);
+    }
+
+    /**
+     * The certificate CloudFront requests for a distribution tenant's domains: Amazon-issued, validated over HTTP
+     * and managed by CloudFront ({@code ManagedBy: CLOUDFRONT}), with the private key not exportable. It is issued
+     * as any Amazon-issued certificate is, at once or after the configured validation wait.
+     *
+     * @param transparencyLogging {@code ENABLED} or {@code DISABLED}
+     */
+    public Certificate requestCloudFrontManagedCertificate(String domainName, List<String> sans,
+                                                           String transparencyLogging, String region) {
+        return requestCertificate(domainName, sans, ValidationMethod.HTTP, null, null, null,
+            new CertificateOptions(transparencyLogging, "DISABLED"), Map.of(), Map.of(), region, "CLOUDFRONT");
+    }
+
+    private Certificate requestCertificate(String domainName, List<String> sans, ValidationMethod validationMethod,
+                                           String idempotencyToken, KeyAlgorithm keyAlgorithm,
+                                           String certAuthorityArn, CertificateOptions options,
+                                           Map<String, String> tags, Map<String, String> validationDomains,
+                                           String region, String managedBy) {
         logSecurityWarningOnce();
         validateDomainName(domainName);
         validateSans(sans);
@@ -216,6 +239,7 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
         cert.setStatus(status);
         cert.setType(type);
         cert.setValidationMethod(method);
+        cert.setManagedBy(managedBy);
         cert.setCreatedAt(now);
         cert.setIssuedAt(status == CertificateStatus.ISSUED ? now : null);
         cert.setKeyAlgorithm(alg);
@@ -223,7 +247,8 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
             // A server leaf signed by the local CA, so Certificate plus CertificateChain from
             // GetCertificate validate the way an ACM certificate and its chain do on AWS. A pending
             // certificate has signed nothing yet: it is issued when it leaves PENDING_VALIDATION.
-            applyIssuedMaterial(cert, alg, certificateAuthority.issueServerCertificate(domainName, sans, alg, null));
+            applyIssuedMaterial(cert, alg,
+                certificateAuthority.issueServerCertificate(domainName, sans, alg.toCore(), null));
         }
         cert.setCertOptions(options != null ? options : CertificateOptions.defaultOptions());
         cert.setCertAuthorityArn(certAuthorityArn);
@@ -233,7 +258,7 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
         List<DomainValidation> validations = new ArrayList<>();
         for (String san : allSans) {
             validations.add(generateDomainValidation(san, requestedValidationDomains.get(san.toLowerCase(Locale.ROOT)),
-                method, status));
+                method, status, region));
         }
         cert.setDomainValidationOptions(validations);
 
@@ -727,7 +752,7 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
                 }
             }
             CertificateGenerator.GeneratedCertificate generated = certificateAuthority.issueServerCertificate(
-                cert.getDomainName(), sans, alg, null);
+                cert.getDomainName(), sans, alg.toCore(), null);
 
             renewed = new Certificate();
             renewed.setArn(cert.getArn());
@@ -807,6 +832,11 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
             }
             throw new AwsException("InvalidStateException", "The selected certificate is not Issued and/or Valid.", 400);
         }
+        // "You cannot update the value of Export after the certificate is created" (CertificateOptions in the
+        // model), which also keeps a CloudFront-managed certificate's private key where CloudFront holds it.
+        if (options.export() != null && !options.export().equals(current.export())) {
+            throw new AwsException("ValidationException", "Export option for certificates cannot be updated", 400);
+        }
         cert.setCertOptions(new CertificateOptions(
             options.certificateTransparencyLoggingPreference() != null
                 ? options.certificateTransparencyLoggingPreference()
@@ -865,7 +895,8 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
                 .allMatch(validation -> "SUCCESS".equals(validation.validationStatus()))) {
             cert.setDomainValidationOptions(cert.getDomainValidationOptions().stream()
                 .map(validation -> new DomainValidation(validation.domainName(), validation.validationDomain(),
-                    "SUCCESS", validation.validationMethod(), validation.resourceRecord(), validation.validationEmails()))
+                    "SUCCESS", validation.validationMethod(), validation.resourceRecord(),
+                    validation.validationEmails(), validation.httpRedirect()))
                 .toList());
             changed = true;
         }
@@ -880,7 +911,7 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
         List<String> sans = new ArrayList<>(cert.getSubjectAlternativeNames());
         sans.remove(cert.getDomainName());
         applyIssuedMaterial(cert, cert.getKeyAlgorithm(),
-            certificateAuthority.issueServerCertificate(cert.getDomainName(), sans, cert.getKeyAlgorithm(), null));
+            certificateAuthority.issueServerCertificate(cert.getDomainName(), sans, cert.getKeyAlgorithm().toCore(), null));
         cert.setStatus(CertificateStatus.ISSUED);
         cert.setIssuedAt(Instant.now());
     }
@@ -1067,13 +1098,18 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
      *                                  domain for EMAIL, since there is no mailbox at {@code *.})
      */
     private DomainValidation generateDomainValidation(String domain, String requestedValidationDomain,
-                                                      ValidationMethod method, CertificateStatus status) {
+                                                      ValidationMethod method, CertificateStatus status,
+                                                      String region) {
         String validationStatus = status == CertificateStatus.ISSUED ? "SUCCESS" : "PENDING_VALIDATION";
 
         if (method == ValidationMethod.EMAIL) {
             String validationDomain = requestedValidationDomain != null ? requestedValidationDomain : baseDomain(domain);
             return new DomainValidation(domain, validationDomain, validationStatus, method.name(), null,
-                validationEmails(validationDomain));
+                validationEmails(validationDomain), null);
+        }
+        if (method == ValidationMethod.HTTP) {
+            return new DomainValidation(domain, domain, validationStatus, method.name(), null, null,
+                httpRedirect(domain, region));
         }
 
         String validationToken = generateValidationToken(domain);
@@ -1090,8 +1126,20 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
             validationStatus,
             method.name(),
             resourceRecord,
+            null,
             null
         );
+    }
+
+    /**
+     * The HTTP validation redirect the ACM User Guide shows: a file under {@code /.well-known/pki-validation/} on
+     * the domain, redirected to the same file under an ACM-controlled host and a 12-hex identifier ACM generates.
+     */
+    private HttpRedirect httpRedirect(String domain, String region) {
+        String token = generateValidationToken(domain);
+        String file = "/.well-known/pki-validation/" + token.substring(0, 32) + ".txt";
+        return new HttpRedirect("http://" + domain.toLowerCase(Locale.ROOT) + file,
+            "https://validation." + region + ".acm-validations.aws/" + token.substring(32, 44) + file);
     }
 
     /** The mailboxes ACM always sends the approval mail to, in the order the console lists them. */
