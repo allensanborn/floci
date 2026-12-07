@@ -233,6 +233,51 @@ class Ec2ServiceConcurrencyTest {
     }
 
     @Test
+    void concurrentServiceHoldAndLaunchNeverBothClaimTheSameInterface() throws Exception {
+        for (int trial = 0; trial < TRIALS; trial++) {
+            String region = "race-eni-hold-" + trial;
+            Ec2Service service = newService();
+            String subnetId = service.describeSubnets(region, List.of(), Map.of()).getFirst().getSubnetId();
+            String eniId = service.createNetworkInterface(region, subnetId, null,
+                    null, List.of(), List.of(), List.of()).getNetworkInterfaceId();
+
+            AtomicInteger holdsWon = new AtomicInteger();
+            AtomicInteger launchesWon = new AtomicInteger();
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            CountDownLatch start = new CountDownLatch(1);
+            Future<?> hold = pool.submit(() -> {
+                start.await();
+                try {
+                    service.holdNetworkInterfaceForService(region, eniId);
+                    holdsWon.incrementAndGet();
+                } catch (AwsException e) {
+                    assertEquals("InvalidNetworkInterface.InUse", e.getErrorCode());
+                }
+                return null;
+            });
+            Future<?> launch = pool.submit(() -> {
+                start.await();
+                try {
+                    service.runInstances(region, "ami-1234567890abcdef0", "t3.micro", 1, 1, null,
+                            List.of(), null, null, List.of(), null, null, null, eniId, 0);
+                    launchesWon.incrementAndGet();
+                } catch (AwsException e) {
+                    assertEquals("InvalidNetworkInterface.InUse", e.getErrorCode());
+                }
+                return null;
+            });
+            start.countDown();
+            hold.get(30, TimeUnit.SECONDS);
+            launch.get(30, TimeUnit.SECONDS);
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+
+            assertEquals(1, holdsWon.get() + launchesWon.get(),
+                    "trial " + trial + ": exactly one of the service hold and the launch may claim the interface");
+        }
+    }
+
+    @Test
     void concurrentCreateTagsNeverPassTheFiftyTagLimit() throws Exception {
         for (int trial = 0; trial < TRIALS; trial++) {
             String region = "race-tag-limit-" + trial;

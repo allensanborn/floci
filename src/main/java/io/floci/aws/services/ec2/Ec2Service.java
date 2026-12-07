@@ -4944,6 +4944,16 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                             eni.setDeleteOnTermination(suppliedEni == null);
                             inst.getNetworkInterfaces().add(eni);
                             if (suppliedEni != null) {
+                                // Re-fetched and re-checked under attachmentTopologyLock: takeNetworkInterfaceForLaunch's
+                                // own check ran unlocked, so a holdNetworkInterfaceForService could have landed on
+                                // this interface (and persisted its own copy) in between.
+                                NetworkInterface current = networkInterfaces
+                                        .get(key(region, suppliedEni.getNetworkInterfaceId())).orElse(suppliedEni);
+                                if (isTaken(current)) {
+                                    throw new AwsException("InvalidNetworkInterface.InUse",
+                                            "Interface: '" + suppliedEni.getNetworkInterfaceId()
+                                                    + "' is currently in use.", 400);
+                                }
                                 // The standalone record stays authoritative rather than being folded into the
                                 // instance: AWS defaults deleteOnTermination to false for an interface the caller
                                 // created and handed to a launch, so it outlives the instance and returns to
@@ -18210,13 +18220,15 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      * instance in the account to name there.
      */
     public void holdNetworkInterfaceForService(String region, String networkInterfaceId) {
-        NetworkInterface ni = requireStandaloneNetworkInterface(region, networkInterfaceId);
-        if (ni.getAttachment() != null) {
-            throw new AwsException("InvalidNetworkInterface.InUse",
-                    "Interface: '" + networkInterfaceId + "' is currently in use.", 400);
+        synchronized (attachmentTopologyLock(region)) {
+            NetworkInterface ni = requireStandaloneNetworkInterface(region, networkInterfaceId);
+            if (ni.getAttachment() != null) {
+                throw new AwsException("InvalidNetworkInterface.InUse",
+                        "Interface: '" + networkInterfaceId + "' is currently in use.", 400);
+            }
+            ni.setStatus("in-use");
+            networkInterfaces.put(key(region, networkInterfaceId), ni);
         }
-        ni.setStatus("in-use");
-        networkInterfaces.put(key(region, networkInterfaceId), ni);
     }
 
     /**
