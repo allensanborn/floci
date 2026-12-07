@@ -111,10 +111,21 @@ public class LambdaController {
         ObjectNode root = objectMapper.createObjectNode();
         root.set("Configuration", objectMapper.valueToTree(buildReadConfiguration(fn, effectiveQualifier)));
         ObjectNode code = root.putObject("Code");
-        if ("Image".equals(fn.getPackageType()) && fn.getImageUri() != null) {
+        // Read together under the same narrow lock UpdateFunctionCode sets this pair under: taken
+        // separately, a concurrent update can land between them and pair the old ImageUri with the
+        // new ResolvedImageUri, or null one out mid-update. Not lockForConcurrencyOp, which an update
+        // holds for its whole body (S3 extraction, warm-container drain) -- this lock is held only
+        // across the pair's own assignment, so a GetFunction never waits on the rest of an update.
+        String imageUri;
+        String resolvedImageUri;
+        synchronized (lambdaService.lockForImageUriPair(fn.getFunctionArn())) {
+            imageUri = fn.getImageUri();
+            resolvedImageUri = fn.getResolvedImageUri();
+        }
+        if ("Image".equals(fn.getPackageType()) && imageUri != null) {
             code.put("RepositoryType", "ECR");
-            code.put("ImageUri", fn.getImageUri());
-            code.put("ResolvedImageUri", fn.getImageUri());
+            code.put("ImageUri", imageUri);
+            code.put("ResolvedImageUri", resolvedImageUri != null ? resolvedImageUri : imageUri);
         } else {
             String base = uriInfo.getBaseUri().toString();
             if (base.endsWith("/")) {
@@ -737,9 +748,11 @@ public class LambdaController {
     private Map<String, Double> extractRoutingConfig(Map<String, Object> rc) {
         if (rc == null) return null;
         Object weights = rc.get("AdditionalVersionWeights");
-        if (!(weights instanceof Map)) return null;
-        Map<String, Object> raw = (Map<String, Object>) weights;
-        if (raw.isEmpty()) return null;
+        if (weights != null && !(weights instanceof Map)) {
+            throw new AwsException("InvalidParameterValueException", "AdditionalVersionWeights must be an object", 400);
+        }
+        // A present RoutingConfig without weights is the SDK's spelling of "clear": it skips a nil map.
+        Map<String, Object> raw = weights instanceof Map ? (Map<String, Object>) weights : Map.of();
         Map<String, Double> result = new HashMap<>();
         raw.forEach((k, v) -> result.put(k, ((Number) v).doubleValue()));
         return result;

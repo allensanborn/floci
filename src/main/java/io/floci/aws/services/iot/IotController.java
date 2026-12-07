@@ -78,7 +78,7 @@ public class IotController {
                                 String body) {
         String region = regionResolver.resolveRegion(headers);
         Thing thing = iotService.createThing(thingName, parseAttributes(body), parseThingTypeName(body), region);
-        return Response.ok(buildThingResponse(thing)).build();
+        return Response.ok(iotService.thingDescription(thing)).build();
     }
 
     @GET
@@ -86,7 +86,7 @@ public class IotController {
     public Response describeThing(@PathParam("thingName") String thingName,
                                   @Context HttpHeaders headers) {
         String region = regionResolver.resolveRegion(headers);
-        return Response.ok(buildThingResponse(iotService.describeThing(thingName, region))).build();
+        return Response.ok(iotService.thingDescription(iotService.describeThing(thingName, region))).build();
     }
 
     @GET
@@ -807,8 +807,7 @@ public class IotController {
                                      String body) {
         try {
             JsonNode request = objectMapper.readTree(body == null || body.isBlank() ? "{}" : body);
-            JsonNode payload = request.has("topicRulePayload") ? request.path("topicRulePayload") : request;
-            IotTopicRule rule = iotService.replaceTopicRule(ruleName, payload, regionResolver.resolveRegion(headers));
+            IotTopicRule rule = iotService.replaceTopicRule(ruleName, request, regionResolver.resolveRegion(headers));
             ObjectNode response = objectMapper.createObjectNode();
             response.put("ruleArn", rule.getRuleArn());
             response.put("ruleName", rule.getRuleName());
@@ -821,8 +820,7 @@ public class IotController {
     private Response createTopicRuleResponse(HttpHeaders headers, String ruleName, String body) {
         try {
             JsonNode request = objectMapper.readTree(body == null || body.isBlank() ? "{}" : body);
-            JsonNode payload = request.has("topicRulePayload") ? request.path("topicRulePayload") : request;
-            IotTopicRule rule = iotService.createTopicRule(ruleName, payload, regionResolver.resolveRegion(headers));
+            IotTopicRule rule = iotService.createTopicRule(ruleName, request, regionResolver.resolveRegion(headers));
             ObjectNode response = objectMapper.createObjectNode();
             response.put("ruleArn", rule.getRuleArn());
             response.put("ruleName", rule.getRuleName());
@@ -970,19 +968,6 @@ public class IotController {
             node.properties().iterator().forEachRemaining(entry -> details.put(entry.getKey(), JsonNodes.asText(entry.getValue())));
         }
         return details;
-    }
-
-    private ObjectNode buildThingResponse(Thing thing) {
-        ObjectNode response = objectMapper.createObjectNode();
-        response.put("thingName", thing.getThingName());
-        response.put("thingArn", thing.getThingArn());
-        response.put("thingId", thing.getThingId());
-        response.put("thingTypeName", thing.getThingTypeName());
-        response.set("attributes", objectMapper.valueToTree(thing.getAttributes()));
-        response.put("version", thing.getVersion());
-        putEpoch(response, "creationDate", thing.getCreationDate());
-        putEpoch(response, "lastModifiedDate", thing.getLastModifiedDate());
-        return response;
     }
 
     private ObjectNode buildThingPrincipalPage(IotService.Page<String> page, String arrayName, String itemField) {

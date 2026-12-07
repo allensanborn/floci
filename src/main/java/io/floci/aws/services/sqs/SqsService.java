@@ -18,13 +18,13 @@ import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.sns.SnsService;
 import io.floci.aws.services.sqs.model.Message;
 import io.floci.aws.services.sqs.model.MessageAttributeValue;
 import io.floci.aws.services.sqs.model.Queue;
+import io.floci.core.storage.StorageBackend;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
@@ -2572,6 +2572,14 @@ public class SqsService implements Resettable, ResourceProvider {
             }
         }
         return queueStore.get(storageKey);
+    }
+
+    /**
+     * The account a queue URL names, read the way this service keys a queue: the first of the last two
+     * path segments, when it is a twelve-digit account id. Null when the URL names none.
+     */
+    public static String queueAccount(String queueUrl) {
+        return accountFromQueueUrl(queueUrl);
     }
 
     private static String accountFromQueueUrl(String queueUrl) {

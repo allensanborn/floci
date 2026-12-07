@@ -17,12 +17,15 @@ import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
-import io.floci.aws.core.storage.StorageBackedMap;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.VpcDependencyProvider;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import io.floci.aws.services.ec2.model.Subnet;
+import io.floci.aws.services.ecr.EcrService;
+import io.floci.aws.services.ecr.model.ImageDetail;
+import io.floci.aws.services.ecr.model.ImageIdentifier;
+import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.iam.AccessDeniedMessages.PolicyType;
 import io.floci.aws.services.lambda.durable.DurableExecutionService;
 import io.floci.aws.services.lambda.durable.DurableWire;
@@ -45,6 +48,7 @@ import io.floci.aws.services.lambda.zip.ZipExtractor;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3ObjectUpdatedEvent;
 import io.floci.aws.services.sqs.SqsService;
+import io.floci.core.storage.StorageBackedMap;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
@@ -329,6 +333,10 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
                 kinesisPoller, dynamodbStreamsPoller, storageFactory, layerService, ec2Service,
                 customResourceLiveness, durableExecutionService, objectMapper, null);
     }
+
+    // Floci's ECR, which an image function's tag is resolved to a digest through; none in a test without it.
+    @Inject
+    EcrService ecrService;
 
     @Inject
     public LambdaService(LambdaFunctionStore functionStore,
@@ -685,6 +693,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             String imageUri = (String) code.get("ImageUri");
             if (imageUri != null) {
                 fn.setImageUri(imageUri);
+                fn.setResolvedImageUri(resolveImageUri(imageUri));
             }
             String zipFileBase64 = (String) code.get("ZipFile");
             if (zipFileBase64 != null) {
@@ -962,13 +971,53 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         // identifies neither state (issue #3007). The monitor is reentrant and per function ARN, so
         // the nested acquisitions further down, and publishVersion's own when Publish is set, are
         // no-ops rather than a second lock.
+        // The registry lookup can take seconds, so it runs before the lock rather than holding other updaters.
+        String imageUri = (String) request.get("ImageUri");
+        String resolvedImageUri = imageUri == null ? null : resolveImageUri(imageUri);
         synchronized (lockForConcurrencyOp(fn.getFunctionArn())) {
-            return updateFunctionCodeLocked(region, fn, request);
+            return updateFunctionCodeLocked(region, fn, request, resolvedImageUri);
         }
     }
 
+    /**
+     * The image's repository pinned to the digest Floci's ECR holds for its tag, which is what AWS records as
+     * Code.ResolvedImageUri when the image is deployed. Null where the image is not in Floci's ECR or its digest
+     * cannot be read (no Docker, no such tag): GetFunction then reports the URI as given.
+     */
+    private String resolveImageUri(String imageUri) {
+        Optional<EcrRegistryManager.EcrImage> image = EcrRegistryManager.ecrImage(imageUri);
+        if (image.isEmpty() || ecrService == null) {
+            return null;
+        }
+        String tag = image.get().tag();
+        String digest = image.get().digest();
+        try {
+            if (digest == null) {
+                List<ImageDetail> details = ecrService.describeImages(image.get().repository(),
+                        List.of(new ImageIdentifier(tag, null)), image.get().registryId(),
+                        image.get().region()).imageDetails();
+                if (details.isEmpty()) {
+                    return null;
+                }
+                digest = details.getFirst().getImageDigest();
+            }
+        } catch (AwsException e) {
+            LOG.debugv("Image {0} has no digest in Floci's ECR ({1}); ResolvedImageUri keeps the URI as given",
+                    imageUri, e.getMessage());
+            return null;
+        }
+        String uri = imageUri;
+        int at = uri.indexOf('@');
+        if (at >= 0) {
+            uri = uri.substring(0, at);
+        } else if (uri.endsWith(":" + tag)) {
+            uri = uri.substring(0, uri.length() - tag.length() - 1);
+        }
+        return uri + "@" + digest;
+    }
+
     private LambdaFunction updateFunctionCodeLocked(String region, LambdaFunction fn,
-                                                    Map<String, Object> request) {
+                                                    Map<String, Object> request, String resolvedImageUri) {
         String functionName = fn.getFunctionName();
         List<String> architectures = validateArchitectures(request.get("Architectures"));
 
@@ -986,7 +1035,13 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             fn.setS3Key(null);
         }
         if (imageUri != null) {
-            fn.setImageUri(imageUri);
+            // Narrower than the lockForConcurrencyOp block this already runs inside: a reader taking
+            // only this lock (LambdaController.getFunction) is never held up by the rest of this
+            // method's S3 extraction or warm-container drain, just by this pair's own assignment.
+            synchronized (lockForImageUriPair(fn.getFunctionArn())) {
+                fn.setImageUri(imageUri);
+                fn.setResolvedImageUri(resolvedImageUri);
+            }
         }
         if (s3Bucket != null && s3Key != null) {
             if ("hot-reload".equals(s3Bucket)) {
@@ -2777,6 +2832,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             snapshot.setS3Key(fn.getS3Key());
             snapshot.setHotReloadHostPath(fn.getHotReloadHostPath());
             snapshot.setImageUri(fn.getImageUri());
+            snapshot.setResolvedImageUri(fn.getResolvedImageUri());
             snapshot.setImageConfigCommand(fn.getImageConfigCommand());
             snapshot.setImageConfigEntryPoint(fn.getImageConfigEntryPoint());
             snapshot.setImageConfigWorkingDirectory(fn.getImageConfigWorkingDirectory());
@@ -3474,7 +3530,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         alias.setFunctionName(functionName);
         alias.setFunctionVersion(functionVersion != null ? functionVersion : "$LATEST");
         alias.setDescription(description);
-        alias.setRoutingConfig(routingConfig);
+        alias.setRoutingConfig(routingConfig == null || routingConfig.isEmpty() ? null : routingConfig);
         alias.setAliasArn(fn.getFunctionArn() + ":" + aliasName);
         long now = System.currentTimeMillis() / 1000L;
         alias.setCreatedDate(now);
@@ -3953,6 +4009,11 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
     /** Package-private (not private) so tests can hold this lock to prove a critical section waits for it. */
     Object lockForConcurrencyOp(String functionArn) {
         return functionStore.lockForConcurrencyOp(functionArn);
+    }
+
+    /** Package-private so LambdaController can read ImageUri/ResolvedImageUri as a consistent pair. */
+    Object lockForImageUriPair(String functionArn) {
+        return functionStore.lockForImageUriPair(functionArn);
     }
 
     public LambdaFunction getFunctionByUrlId(String urlId) {
