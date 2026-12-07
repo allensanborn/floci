@@ -3043,51 +3043,31 @@ class Ec2ServiceTest {
      */
     @Test
     void aSecondLaunchForTheSameSuppliedInterfaceWaitsForTheFirstToStoreItsInstance() throws Exception {
-        AccountAwareStorageBackend<Instance> instancesStore = spy(AccountAwareStorageBackend.<Instance>inMemory("000000000000"));
-        Ec2Service service = tagTestService(new InMemoryStorageFactory(Map.of("ec2-instances.json", instancesStore)));
+        ParkingStore<Instance> instancesStore = new ParkingStore<>();
+        AccountAwareStorageBackend<Instance> instancesBackend =
+                new AccountAwareStorageBackend<>(instancesStore, null, "000000000000");
+        Ec2Service service = tagTestService(new InMemoryStorageFactory(Map.of("ec2-instances.json", instancesBackend)));
         String subnetId = service.describeSubnets("us-east-1", List.of(), Map.of()).getFirst().getSubnetId();
         String eniId = service.createNetworkInterface("us-east-1", subnetId, null,
                 null, List.of(), List.of(), List.of()).getNetworkInterfaceId();
 
-        CountDownLatch attachmentWritten = new CountDownLatch(1);
-        CountDownLatch resume = new CountDownLatch(1);
-        doAnswer(call -> {
-            attachmentWritten.countDown();
-            assertTrue(resume.await(15, TimeUnit.SECONDS));
-            return call.callRealMethod();
-        }).when(instancesStore).put(anyString(), any(Instance.class));
+        AtomicReference<Reservation> firstReservation = new AtomicReference<>();
+        AtomicReference<AwsException> secondError = new AtomicReference<>();
+        Runnable firstLaunch = () -> firstReservation.set(service.runInstances("us-east-1",
+                "ami-1234567890abcdef0", "t3.micro", 1, 1, null, List.of(), null, null, List.of(), null, null,
+                null, eniId, 0));
+        Runnable secondLaunch = () -> secondError.set(assertThrows(AwsException.class, () -> service.runInstances(
+                "us-east-1", "ami-1234567890abcdef0", "t3.micro", 1, 1, null, List.of(), null, null, List.of(),
+                null, null, null, eniId, 0)));
+        instancesStore.parkNextWrite();
 
-        AtomicReference<Thread> secondLaunching = new AtomicReference<>();
-        ExecutorService workers = Executors.newFixedThreadPool(2);
-        try {
-            Future<Reservation> first = workers.submit(() -> service.runInstances("us-east-1",
-                    "ami-1234567890abcdef0", "t3.micro", 1, 1, null, List.of(), null, null, List.of(), null, null,
-                    null, eniId, 0));
-            assertTrue(attachmentWritten.await(5, TimeUnit.SECONDS));
+        assertOperationWaitsForParkedStore(instancesStore, firstLaunch, secondLaunch);
 
-            Future<AwsException> second = workers.submit(() -> {
-                secondLaunching.set(Thread.currentThread());
-                return assertThrows(AwsException.class, () -> service.runInstances("us-east-1",
-                        "ami-1234567890abcdef0", "t3.micro", 1, 1, null, List.of(), null, null, List.of(), null,
-                        null, null, eniId, 0));
-            });
-            awaitBlockedOrDone(secondLaunching, second);
-            assertFalse(second.isDone(), "the second launch must wait for the first to finish storing its instance");
-            resume.countDown();
-
-            Reservation firstReservation = first.get(5, TimeUnit.SECONDS);
-            AwsException secondError = second.get(5, TimeUnit.SECONDS);
-            assertEquals("InvalidNetworkInterface.InUse", secondError.getErrorCode());
-
-            NetworkInterface after = readInterface(service, eniId);
-            assertEquals("in-use", after.getStatus());
-            assertEquals(firstReservation.getInstances().getFirst().getInstanceId(),
-                    after.getAttachment().getInstanceId());
-        } finally {
-            resume.countDown();
-            workers.shutdownNow();
-            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
-        }
+        assertEquals("InvalidNetworkInterface.InUse", secondError.get().getErrorCode());
+        NetworkInterface after = readInterface(service, eniId);
+        assertEquals("in-use", after.getStatus());
+        assertEquals(firstReservation.get().getInstances().getFirst().getInstanceId(),
+                after.getAttachment().getInstanceId());
     }
 
     private static NetworkInterface readInterface(Ec2Service service, String networkInterfaceId) {
