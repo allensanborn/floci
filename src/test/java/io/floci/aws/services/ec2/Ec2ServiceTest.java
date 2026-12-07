@@ -2975,6 +2975,7 @@ class Ec2ServiceTest {
         AwsException inUse = assertThrows(AwsException.class,
                 () -> service.deleteNetworkInterface("us-east-1", eniId));
         assertEquals("InvalidParameterValue", inUse.getErrorCode());
+        assertEquals("Network interface '" + eniId + "' is currently in use.", inUse.getMessage());
 
         service.releaseNetworkInterfaceFromService("us-east-1", eniId);
 
