@@ -1,11 +1,8 @@
 package io.floci.aws.services.lambda;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ecr.EcrService;
 import io.floci.aws.services.ecr.EcrService.DescribeImagesResult;
@@ -13,19 +10,31 @@ import io.floci.aws.services.ecr.model.ImageDetail;
 import io.floci.aws.services.lambda.model.LambdaFunction;
 import io.floci.aws.services.lambda.zip.CodeStore;
 import io.floci.aws.services.lambda.zip.ZipExtractor;
+import io.floci.core.storage.InMemoryStorage;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static io.floci.aws.testing.ThreadStates.awaitBlockedOrDone;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -112,6 +121,52 @@ class LambdaResolvedImageUriTest {
 
         assertEquals(REPO_URI + "@" + other, getFunctionCode().get("ResolvedImageUri").asText());
         assertEquals(REPO_URI + "@" + DIGEST, getFunctionCode("1").get("ResolvedImageUri").asText());
+    }
+
+    @Test
+    void getFunctionReadsImageUriAndResolvedImageUriAsAConsistentPair() throws Exception {
+        imageHasDigest(DIGEST);
+        LambdaFunction fn = service.createFunction(REGION, imageRequest(REPO_URI + ":v1"));
+        String newUri = REPO_URI + ":v2";
+        String newDigest = REPO_URI + "@" + "sha256:" + "cd".repeat(32);
+
+        CountDownLatch halfUpdated = new CountDownLatch(1);
+        CountDownLatch releaseUpdater = new CountDownLatch(1);
+        Thread updater = new Thread(() -> {
+            synchronized (service.lockForConcurrencyOp(fn.getFunctionArn())) {
+                fn.setImageUri(newUri);
+                halfUpdated.countDown();
+                try {
+                    assertTrue(releaseUpdater.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                fn.setResolvedImageUri(newDigest);
+            }
+        });
+        ExecutorService readers = Executors.newSingleThreadExecutor();
+        try {
+            updater.start();
+            assertTrue(halfUpdated.await(5, TimeUnit.SECONDS));
+
+            AtomicReference<Thread> readerThread = new AtomicReference<>();
+            Future<JsonNode> read = readers.submit(() -> {
+                readerThread.set(Thread.currentThread());
+                return getFunctionCode();
+            });
+            awaitBlockedOrDone(readerThread, read);
+            assertFalse(read.isDone(), "getFunction must wait for the in-flight ImageUri/ResolvedImageUri update "
+                    + "rather than read the pair half-written");
+
+            releaseUpdater.countDown();
+            updater.join(5_000);
+            JsonNode code = read.get(5, TimeUnit.SECONDS);
+            assertEquals(newUri, code.get("ImageUri").asText());
+            assertEquals(newDigest, code.get("ResolvedImageUri").asText());
+        } finally {
+            releaseUpdater.countDown();
+            readers.shutdownNow();
+        }
     }
 
     @Test

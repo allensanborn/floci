@@ -111,11 +111,19 @@ public class LambdaController {
         ObjectNode root = objectMapper.createObjectNode();
         root.set("Configuration", objectMapper.valueToTree(buildReadConfiguration(fn, effectiveQualifier)));
         ObjectNode code = root.putObject("Code");
-        if ("Image".equals(fn.getPackageType()) && fn.getImageUri() != null) {
+        // Read together under UpdateFunctionCode's own lock: taken separately, a concurrent
+        // update can land between them and pair the old ImageUri with the new ResolvedImageUri,
+        // or null one out mid-update.
+        String imageUri;
+        String resolvedImageUri;
+        synchronized (lambdaService.lockForConcurrencyOp(fn.getFunctionArn())) {
+            imageUri = fn.getImageUri();
+            resolvedImageUri = fn.getResolvedImageUri();
+        }
+        if ("Image".equals(fn.getPackageType()) && imageUri != null) {
             code.put("RepositoryType", "ECR");
-            code.put("ImageUri", fn.getImageUri());
-            code.put("ResolvedImageUri",
-                    fn.getResolvedImageUri() != null ? fn.getResolvedImageUri() : fn.getImageUri());
+            code.put("ImageUri", imageUri);
+            code.put("ResolvedImageUri", resolvedImageUri != null ? resolvedImageUri : imageUri);
         } else {
             String base = uriInfo.getBaseUri().toString();
             if (base.endsWith("/")) {
