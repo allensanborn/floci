@@ -2244,13 +2244,17 @@ class GlueServiceTest {
         assertNull(second.nextToken());
     }
 
+    /** Creates one connection per name, then runs BatchDeleteConnection with namesToDelete. */
+    private GlueService.BatchDeleteConnectionResult batchDeleteAfterCreating(
+            List<String> toCreate, List<String> namesToDelete) {
+        toCreate.forEach(name -> glueService.createConnection(jdbcConnection(name), null, REGION));
+        return glueService.batchDeleteConnections(namesToDelete, REGION);
+    }
+
     @Test
     void batchDeleteConnectionReportsTheMissingNamesAndDeletesTheRest() {
-        glueService.createConnection(jdbcConnection("keep-a"), null, REGION);
-        glueService.createConnection(jdbcConnection("keep-b"), null, REGION);
-
-        GlueService.BatchDeleteConnectionResult result =
-                glueService.batchDeleteConnections(List.of("keep-a", "absent", "keep-b"), REGION);
+        GlueService.BatchDeleteConnectionResult result = batchDeleteAfterCreating(
+                List.of("keep-a", "keep-b"), List.of("keep-a", "absent", "keep-b"));
 
         assertEquals(List.of("keep-a", "keep-b"), result.succeeded());
         assertEquals(1, result.errors().size());
@@ -2265,11 +2269,8 @@ class GlueServiceTest {
 
     @Test
     void batchDeleteConnectionTreatsABlankNameAsAnOrdinaryMissRatherThanAbortingTheBatch() {
-        glueService.createConnection(jdbcConnection("keep-a"), null, REGION);
-        glueService.createConnection(jdbcConnection("keep-b"), null, REGION);
-
-        GlueService.BatchDeleteConnectionResult result =
-                glueService.batchDeleteConnections(List.of("keep-a", "", "keep-b"), REGION);
+        GlueService.BatchDeleteConnectionResult result = batchDeleteAfterCreating(
+                List.of("keep-a", "keep-b"), List.of("keep-a", "", "keep-b"));
 
         assertEquals(List.of("keep-a", "keep-b"), result.succeeded());
         assertEquals(1, result.errors().size());
@@ -2279,11 +2280,8 @@ class GlueServiceTest {
 
     @Test
     void batchDeleteConnectionRejectsANullMemberRatherThanDeletingAConnectionLiterallyNamedNull() {
-        glueService.createConnection(jdbcConnection("keep-a"), null, REGION);
-        glueService.createConnection(jdbcConnection("null"), null, REGION);
-
-        GlueService.BatchDeleteConnectionResult result = glueService.batchDeleteConnections(
-                Arrays.asList("keep-a", null, "keep-b"), REGION);
+        GlueService.BatchDeleteConnectionResult result = batchDeleteAfterCreating(
+                List.of("keep-a", "null"), Arrays.asList("keep-a", null, "absent"));
 
         assertEquals(List.of("keep-a"), result.succeeded());
         assertEquals(2, result.errors().size());
