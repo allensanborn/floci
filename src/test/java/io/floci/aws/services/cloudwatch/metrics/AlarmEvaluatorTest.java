@@ -355,4 +355,29 @@ class AlarmEvaluatorTest {
                 anyString(), anyString(), anyString(), any(), anyString());
         verify(handler).handle(eq(POLICY_ARN), eq(alarm), eq(80.0), eq(REGION));
     }
+
+    /**
+     * A SetAlarmState call can land, and hold, between this evaluation's read of the alarm and its
+     * own write: the stored state stays whatever that call set, not this tick's computed newState.
+     * Dispatch must follow the stored state, not the local variable the held write never reached.
+     */
+    @Test
+    void aHoldThatLandsDuringEvaluationSuppressesDispatchToo() {
+        MetricAlarm alarm = alarm();
+        when(handlers.iterator()).thenAnswer(inv -> List.of(handler).iterator());
+        when(handler.supports(POLICY_ARN)).thenReturn(true);
+        doAnswer(invocation -> {
+            // simulates a client's SetAlarmState landing after evaluate()'s initial stateHeld
+            // check but before its own write further down.
+            metricsService.forceAlarmState(alarm.getAlarmName(), "OK", "raced", null, REGION);
+            return datapoints(80, 85, 90);
+        }).when(metricsService).getMetricStatistics(
+                any(), any(), any(), any(), any(), anyInt(), any(), any(), anyString());
+
+        evaluator.evaluate(alarm);
+
+        assertEquals("OK", metricsService.describeAlarms(List.of(alarm.getAlarmName()), null, REGION)
+                .getFirst().getStateValue());
+        verify(handler, never()).handle(anyString(), any(), anyDouble(), anyString());
+    }
 }

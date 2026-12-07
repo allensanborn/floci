@@ -224,6 +224,9 @@ public class AlarmEvaluator {
         }
         String region = alarm.getRegion();
         int period = alarm.getPeriod();
+        if (alarm.stateHeld(Instant.now().getEpochSecond())) {
+            return; // SetAlarmState holds until the next evaluation
+        }
         int evaluationPeriods = alarm.getEvaluationPeriods();
         int range = evaluationRange(evaluationPeriods);
         long nowBucket = (Instant.now().getEpochSecond() / period) * period;
@@ -296,11 +299,11 @@ public class AlarmEvaluator {
             metricsService.setAlarmState(alarm.getAlarmName(), newState, reason, null, region);
         }
 
-        if ("ALARM".equals(newState)) {
-            Optional<MetricAlarm> current = metricsService.enabledMetricAlarm(alarm.getAlarmName(), region);
-            if (current.isPresent()) {
-                dispatch(current.get(), latestValue, region);
-            }
+        // Read back rather than trust the local newState: a concurrent SetAlarmState can hold the
+        // write above, and dispatch must follow what actually landed, not what this tick computed.
+        Optional<MetricAlarm> current = metricsService.enabledMetricAlarm(alarm.getAlarmName(), region);
+        if (current.isPresent() && "ALARM".equals(current.get().getStateValue())) {
+            dispatch(current.get(), latestValue, region);
         }
     }
 
