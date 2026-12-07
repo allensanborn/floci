@@ -1,15 +1,12 @@
 package io.floci.aws.services.appconfig;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.RegionScopedStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
-import io.floci.aws.core.storage.StorageJson;
 import io.floci.aws.core.storage.StorageOperations;
 import io.floci.aws.services.appconfig.model.Application;
 import io.floci.aws.services.appconfig.model.ConfigurationProfile;
@@ -20,9 +17,12 @@ import io.floci.aws.services.appconfig.model.Environment;
 import io.floci.aws.services.appconfig.model.HostedConfigurationVersion;
 import io.floci.aws.services.appconfig.model.HostedConfigurationVersionSummary;
 import io.floci.aws.services.appconfig.model.Monitor;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageJson;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -419,16 +419,26 @@ public class AppConfigService {
 
     // ──────────────────────────── Hosted Configuration Version ────────────────────────────
 
-    public HostedConfigurationVersion createHostedConfigurationVersion(String applicationIdentifier,
-                                                                         String profileIdentifier,
-                                                                         byte[] content,
-                                                                         String contentType,
-                                                                         String description) {
+    public HostedConfigurationVersion createHostedConfigurationVersion(
+            String applicationIdentifier, String profileIdentifier, byte[] content, String contentType, String description) {
+        return createHostedConfigurationVersion(applicationIdentifier, profileIdentifier, content, contentType,
+                description, null);
+    }
+
+    public synchronized HostedConfigurationVersion createHostedConfigurationVersion(
+            String applicationIdentifier, String profileIdentifier, byte[] content, String contentType,
+            String description, Integer latestVersionNumber) {
         String appId = resolveApplication(applicationIdentifier).getId();
         String profileId = resolveConfigurationProfile(appId, profileIdentifier).getId();
         String prefix = appId + "::" + profileId + "::";
-        int nextVersion = versionStore.scan(k -> k.startsWith(prefix))
-                .stream().mapToInt(HostedConfigurationVersion::getVersionNumber).max().orElse(0) + 1;
+        int currentVersion = versionStore.scan(k -> k.startsWith(prefix))
+                .stream().mapToInt(HostedConfigurationVersion::getVersionNumber).max().orElse(0);
+        if (latestVersionNumber != null && latestVersionNumber != currentVersion) {
+            String message = "Expected latest version " + latestVersionNumber
+                    + " does not match actual latest version " + currentVersion;
+            throw new AwsException("ConflictException", message, 409);
+        }
+        int nextVersion = currentVersion + 1;
 
         HostedConfigurationVersion version = new HostedConfigurationVersion();
         version.setApplicationId(appId);
