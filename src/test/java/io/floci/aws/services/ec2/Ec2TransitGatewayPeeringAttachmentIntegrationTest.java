@@ -572,6 +572,54 @@ class Ec2TransitGatewayPeeringAttachmentIntegrationTest {
         .then().statusCode(200);
     }
 
+    @Test
+    @Order(14)
+    void acceptSucceedsBetweenDistinctGatewaysInTheSameAccountAndRegion() {
+        // Same account, same Region, but two different gateways: AWS allows this intra-Region
+        // peering, and the requester-identity check must not mistake "same account and Region as
+        // the caller" for "the literal gateway making this request."
+        String id = createPeering(EAST, requesterTgw, accepterTgw, "000000000000");
+        accept(EAST, id);
+
+        given()
+            .formParam("Action", "DescribeTransitGatewayPeeringAttachments")
+            .formParam("TransitGatewayAttachmentIds.1", id)
+            .header("Authorization", EAST)
+        .when().post("/")
+        .then().statusCode(200)
+            .body(ITEM + ".state", equalTo("available"));
+    }
+
+    @Test
+    @Order(15)
+    void repeatedDeleteOfAPeeringSucceedsFromEitherParticipant() {
+        String requesterOwnTgw = createTransitGateway(EAST);
+        String accepterOwnTgw = createTransitGateway(PEER_ACCOUNT);
+        String id = createPeering(EAST, requesterOwnTgw, accepterOwnTgw, "000000000002");
+        accept(PEER_ACCOUNT, id);
+
+        given()
+            .formParam("Action", "DeleteTransitGatewayPeeringAttachment")
+            .formParam("TransitGatewayAttachmentId", id)
+            .header("Authorization", EAST)
+        .when().post("/")
+        .then().statusCode(200)
+            .body("DeleteTransitGatewayPeeringAttachmentResponse.transitGatewayPeeringAttachment.state",
+                    equalTo("deleted"));
+
+        // The accepter's own retry must also see "already deleted", not NotFound: the first
+        // delete's cache entry was keyed only by the requester's account, which the accepter's
+        // retry would never hit.
+        given()
+            .formParam("Action", "DeleteTransitGatewayPeeringAttachment")
+            .formParam("TransitGatewayAttachmentId", id)
+            .header("Authorization", PEER_ACCOUNT)
+        .when().post("/")
+        .then().statusCode(200)
+            .body("DeleteTransitGatewayPeeringAttachmentResponse.transitGatewayPeeringAttachment.state",
+                    equalTo("deleted"));
+    }
+
     private static void accept(String auth, String attachmentId) {
         given()
             .formParam("Action", "AcceptTransitGatewayPeeringAttachment")

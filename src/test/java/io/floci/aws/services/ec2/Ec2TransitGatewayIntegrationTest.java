@@ -167,4 +167,30 @@ class Ec2TransitGatewayIntegrationTest {
             .body("DescribeTransitGatewaysResponse.transitGatewaySet.item.options.amazonSideAsn",
                     not(emptyOrNullString()));
     }
+
+    @Test
+    @Order(6)
+    void dryRunOnAnAlreadyDeletedGatewayStillRefuses() {
+        // transitGatewayId was deleted by the previous test; a repeat delete ordinarily succeeds
+        // as already-deleted, but DryRun must still refuse to actually perform it.
+        given()
+            .formParam("Action", "DeleteTransitGateway")
+            .formParam("TransitGatewayId", transitGatewayId)
+            .formParam("DryRun", "true")
+            .header("Authorization", AUTH_HEADER)
+        .when().post("/")
+        .then().statusCode(412)
+            .body("Response.Errors.Error.Code", equalTo("DryRunOperation"))
+            .body("Response.Errors.Error.Message",
+                    equalTo("Request would have succeeded, but DryRun flag is set."));
+
+        // An ordinary repeat delete (no DryRun) still succeeds as already-deleted.
+        given()
+            .formParam("Action", "DeleteTransitGateway")
+            .formParam("TransitGatewayId", transitGatewayId)
+            .header("Authorization", AUTH_HEADER)
+        .when().post("/")
+        .then().statusCode(200)
+            .body("DeleteTransitGatewayResponse.transitGateway.state", equalTo("deleted"));
+    }
 }

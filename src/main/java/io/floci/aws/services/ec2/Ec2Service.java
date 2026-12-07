@@ -3267,6 +3267,11 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             TransitGateway alreadyDeleted =
                     deletedTransitGateways.get(callerAccountId() + "::" + key(region, transitGatewayId));
             if (alreadyDeleted != null) {
+                // A repeat delete is still an operation DryRun must refuse to actually perform,
+                // even though there is nothing left for it to check.
+                if (dryRun) {
+                    throw dryRunOperation();
+                }
                 return alreadyDeleted;
             }
             TransitGateway gateway = getRequiredTransitGateway(region, transitGatewayId);
@@ -3785,7 +3790,12 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             if (!isGatewayOf(attachment.getAccepterTgwInfo(), callerAccountId(), region)) {
                 throw peeringAttachmentNotFound(attachmentId);
             }
-            if (isGatewayOf(attachment.getRequesterTgwInfo(), callerAccountId(), region)) {
+            // Same account and Region as the caller is not by itself the requester: that also
+            // covers an ordinary intra-account, intra-Region peering between two distinct gateways,
+            // which AWS allows. Only the literal same gateway on both sides is the caller's own
+            // request, which isGatewayOf's account+Region test alone cannot tell apart.
+            if (isGateway(attachment.getRequesterTgwInfo(), region,
+                    attachment.getAccepterTgwInfo().getTransitGatewayId())) {
                 throw new AwsException("InvalidParameterValue",
                         "Cannot accept " + attachmentId + " as the source of the peering request.", 400);
             }
@@ -3846,7 +3856,13 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             removeTags(requester.getOwnerId(), requester.getRegion(), attachmentId);
             removeTags(accepter.getOwnerId(), accepter.getRegion(), attachmentId);
             attachment.setState("deleted");
-            deletedPeeringAttachments.put(callerAccountId() + "::" + key(region, attachmentId), attachment);
+            // Either participant may retry the delete, from their own account and Region, so the
+            // cache must answer both of them, not just the account/Region the first call happened
+            // to use.
+            deletedPeeringAttachments.put(
+                    requester.getOwnerId() + "::" + key(requester.getRegion(), attachmentId), attachment);
+            deletedPeeringAttachments.put(
+                    accepter.getOwnerId() + "::" + key(accepter.getRegion(), attachmentId), attachment);
             return attachment;
         }
     }
