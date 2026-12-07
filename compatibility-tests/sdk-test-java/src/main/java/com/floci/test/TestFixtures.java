@@ -51,6 +51,7 @@ import software.amazon.awssdk.services.databasemigration.DatabaseMigrationClient
 import software.amazon.awssdk.services.datasync.DataSyncClient;
 import software.amazon.awssdk.services.detective.DetectiveClient;
 import software.amazon.awssdk.services.dlm.DlmClient;
+import software.amazon.awssdk.services.docdb.DocDbClient;
 import software.amazon.awssdk.services.dsql.DsqlClient;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.streams.DynamoDbStreamsClient;
@@ -108,7 +109,9 @@ import software.amazon.awssdk.services.marketplacemetering.MarketplaceMeteringCl
 import software.amazon.awssdk.services.marketplacereporting.MarketplaceReportingClient;
 import software.amazon.awssdk.services.mq.MqClient;
 import software.amazon.awssdk.services.neptune.NeptuneClient;
+import software.amazon.awssdk.services.networkfirewall.NetworkFirewallClient;
 import software.amazon.awssdk.services.oam.OamClient;
+import software.amazon.awssdk.services.observabilityadmin.ObservabilityAdminClient;
 import software.amazon.awssdk.services.opensearch.OpenSearchClient;
 import software.amazon.awssdk.services.organizations.OrganizationsClient;
 import software.amazon.awssdk.services.paymentcryptography.PaymentCryptographyClient;
@@ -362,6 +365,15 @@ public final class TestFixtures {
     public static String partition() {
         RegionMetadata metadata = REGION.metadata();
         return metadata == null ? "aws" : metadata.partition().id();
+    }
+
+    /**
+     * The DNS suffix of {@link #region()}'s partition ({@code amazonaws.com}, {@code amazonaws.com.cn}, ...), from
+     * the SDK's own region metadata. A region the SDK does not know is taken as commercial.
+     */
+    public static String dnsSuffix() {
+        RegionMetadata metadata = REGION.metadata();
+        return metadata == null ? "amazonaws.com" : metadata.partition().dnsSuffix();
     }
 
     /** A regional ARN in the fixture partition and region. */
@@ -662,6 +674,14 @@ public final class TestFixtures {
 
     public static QuickSightClient quickSightClient() {
         return QuickSightClient.builder()
+                .endpointOverride(ENDPOINT)
+                .region(REGION)
+                .credentialsProvider(CREDENTIALS)
+                .build();
+    }
+
+    public static NetworkFirewallClient networkFirewallClient() {
+        return NetworkFirewallClient.builder()
                 .endpointOverride(ENDPOINT)
                 .region(REGION)
                 .credentialsProvider(CREDENTIALS)
@@ -1212,6 +1232,14 @@ public final class TestFixtures {
                 .build();
     }
 
+    public static ObservabilityAdminClient observabilityAdminClient() {
+        return ObservabilityAdminClient.builder()
+                .endpointOverride(ENDPOINT)
+                .region(REGION)
+                .credentialsProvider(CREDENTIALS)
+                .build();
+    }
+
     public static KinesisAsyncClient kinesisAsyncClient() {
         return KinesisAsyncClient.builder()
                 .endpointOverride(ENDPOINT)
@@ -1534,6 +1562,14 @@ public final class TestFixtures {
 
     public static CodeartifactClient codeArtifactClient() {
         return CodeartifactClient.builder()
+                .endpointOverride(ENDPOINT)
+                .region(REGION)
+                .credentialsProvider(CREDENTIALS)
+                .build();
+    }
+
+    public static DocDbClient docDbClient() {
+        return DocDbClient.builder()
                 .endpointOverride(ENDPOINT)
                 .region(REGION)
                 .credentialsProvider(CREDENTIALS)
