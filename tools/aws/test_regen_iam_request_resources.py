@@ -514,7 +514,14 @@ def isolated(monkeypatch):
     monkeypatch.setattr(r, "STATEMENT_SOURCES", {})
     monkeypatch.setattr(r, "PATH_SOURCES", {})
     monkeypatch.setattr(r, "PERMISSION_SOURCES", {})
+    rest_models(monkeypatch, {})
     return monkeypatch
+
+
+def rest_models(monkeypatch, scopes: dict[str, str]):
+    """The REST models Floci routes, each under the namespace its model signs for, as a test's botocore holds them."""
+    monkeypatch.setattr(r, "REST_CLIENTS", tuple(scopes))
+    monkeypatch.setattr(r, "rest_scopes", lambda data: dict(scopes))
 
 
 def write_models(root, models: dict[str, dict]):
@@ -639,6 +646,45 @@ def test_rest_arn_alternatives_and_integer_shapes_fill_versioned_resources(isola
     assert any("integerVariables differ from botocore" in problem for problem in r.derive(document, tmp_path))
     document["integerVariables"] = {"svc": {"productVersion": ["Account"]}}
     assert r.validate(document) == ["integerVariables names no ARN variables for svc:productVersion"]
+
+
+def test_an_integer_path_label_fills_the_variable_it_is_named_as_whatever_its_shape(isolated, tmp_path):
+    formats = {
+        "environment": "arn:${Partition}:svc:${Region}:${Account}:application/${ApplicationId}/environment/"
+                       "${EnvironmentId}",
+        "deployment": "arn:${Partition}:svc:${Region}:${Account}:application/${ApplicationId}/environment/"
+                      "${EnvironmentId}/deployment/${DeploymentNumber}",
+    }
+    # AppConfig's GetDeployment: the deployment's number is a label of the path, in botocore's generic `Integer`.
+    api = model({"GetDeployment": {"ApplicationId": "Id", "EnvironmentId": "Id", "DeploymentNumber": "Integer"},
+                 "PutDeployment": {"ApplicationId": "Id", "EnvironmentId": "Id", "DeploymentNumber": "Integer"}},
+                "rest-json")
+    api["shapes"]["Integer"] = {"type": "integer"}
+    api["shapes"]["Id"] = {"type": "string"}
+    api["operations"]["GetDeployment"]["http"] = {
+        "method": "GET", "requestUri": "/applications/{ApplicationId}/environments/{EnvironmentId}/deployments/"
+                                       "{DeploymentNumber}"}
+    for name, member in api["shapes"]["GetDeploymentIn"]["members"].items():
+        member.update(location="uri", locationName=name)
+    # The same number in a body names nothing: only a label of the path names what the path names.
+    api["operations"]["PutDeployment"]["http"] = {
+        "method": "PUT", "requestUri": "/applications/{ApplicationId}/environments/{EnvironmentId}"}
+    for name in ("ApplicationId", "EnvironmentId"):
+        api["shapes"]["PutDeploymentIn"]["members"][name].update(location="uri", locationName=name)
+    write_models(tmp_path, {"svc": api})
+    documents = [reference("svc", {"GetDeployment": ["deployment", "environment"],
+                                   "PutDeployment": ["deployment", "environment"]}, formats)]
+    document = r.build(documents, "test", tmp_path, "botocore test")
+    deployment = {"ApplicationId": "ApplicationId", "DeploymentNumber": "DeploymentNumber",
+                  "EnvironmentId": "EnvironmentId"}
+    assert [resource["fill"] for resource in document["operations"]["svc:GetDeployment"]["resources"]
+            if resource.get("type") == "deployment"] == [deployment]
+    assert document["operations"]["svc:GetDeployment"]["located"]["DeploymentNumber"] == "{DeploymentNumber}"
+    assert [resource for resource in document["operations"]["svc:PutDeployment"]["resources"]
+            if resource.get("type") == "deployment"] == []
+    # The reader canonicalizes the number's leading zeroes, as it does for an integer shape named as the variable.
+    assert document["integerVariables"] == {"svc": {"deployment": ["DeploymentNumber"]}}
+    assert r.derive(document, tmp_path) == []
 
 
 def test_numeric_shapes_do_not_guess_between_members_or_accept_floats():
@@ -1576,7 +1622,8 @@ def test_the_vendored_file_is_well_formed():
                    and "endpoint" in json.dumps(entry) for resource in entry["resources"])
     # A state machine's version or alias is checked on the state machine; a Lambda function's is checked qualified.
     assert document["unqualified"] == {"ssm": ["parameter"], "states": ["statemachine"]}
-    assert document["integerVariables"] == {"connect": {"customer-managed-view-version": ["ViewVersion"]},
+    assert document["integerVariables"] == {"appconfig": {"deployment": ["DeploymentNumber"]},
+                                             "connect": {"customer-managed-view-version": ["ViewVersion"]},
                                              "lambda": {"layerVersion": ["LayerVersion"]}}
     # Lambda is read whole: a partial ARN names a function, a provisioned concurrency config acts on the version or
     # alias its Qualifier names, the action the reference gives it, and AddPermission's SourceAccount is its source's.
@@ -1966,7 +2013,7 @@ def test_a_member_two_clients_locate_apart_is_read_under_each_client(monkeypatch
                      {"GetThing": {"ThingName": "uri:ThingName", "Marker": "querystring:marker"}})
     two = rest_model({"GetThing": {"ThingName": "String", "Marker": "String"}},
                      {"GetThing": {"ThingName": "uri:name", "Marker": "querystring:marker"}})
-    monkeypatch.setattr(r, "REST_MODELS", {"one": "svc", "two": "svc"})
+    rest_models(monkeypatch, {"one": "svc", "two": "svc"})
     assert r.located_members({"one": one, "two": two}, "GetThing") == (
         {"Marker": "?marker"}, {"one": {"ThingName": "{ThingName}"}, "two": {"ThingName": "{name}"}})
 
@@ -2015,12 +2062,12 @@ def test_a_member_one_client_locates_and_another_carries_in_a_body_it_reads_is_l
     # A request of the client carrying it in its body is read from its body, not from a path it has no label in.
     one = rest_model({"GetThing": {"ThingName": "String"}}, {"GetThing": {"ThingName": "uri:ThingName"}})
     two = model({"GetThing": {"ThingName": "String"}})
-    monkeypatch.setattr(r, "REST_MODELS", {"one": "svc"})
+    rest_models(monkeypatch, {"one": "svc"})
     assert r.located_members({"one": one, "two": two}, "GetThing") == ({}, {"one": {"ThingName": "{ThingName}"}})
     # A REST-XML body is not read, so a client carrying the member there leaves it shared.
     xml = {**two, "metadata": {**two.get("metadata", {}), "protocol": "rest-xml"}}
     assert r.located_members({"one": one, "two": xml}, "GetThing") == ({"ThingName": "{ThingName}"}, {})
-    monkeypatch.setattr(r, "REST_MODELS", {})
+    rest_models(monkeypatch, {})
     with pytest.raises(ValueError, match="one has no vendored routes"):
         r.located_members({"one": one, "two": two}, "GetThing")
 
@@ -2028,7 +2075,7 @@ def test_a_member_one_client_locates_and_another_carries_in_a_body_it_reads_is_l
 def test_a_member_located_apart_by_a_client_whose_routes_are_not_vendored_is_an_error(monkeypatch):
     one = rest_model({"GetThing": {"ThingName": "String"}}, {"GetThing": {"ThingName": "uri:ThingName"}})
     two = rest_model({"GetThing": {"ThingName": "String"}}, {"GetThing": {"ThingName": "querystring:thing"}})
-    monkeypatch.setattr(r, "REST_MODELS", {"one": "svc"})
+    rest_models(monkeypatch, {"one": "svc"})
     with pytest.raises(ValueError, match="GetThing's ThingName is located apart by one, two, and two has no vendored"):
         r.located_members({"one": one, "two": two}, "GetThing")
 
@@ -2095,7 +2142,7 @@ def test_a_member_located_apart_names_a_client_whose_routes_are_vendored_and_an_
     write_models(tmp_path, {"svc": rest_model({"GetThing": {"ThingName": "String"}, "ListThings": {}},
                                               {"GetThing": {"ThingName": "uri:ThingName"}})})
     document = r.build(DOCUMENTS, "test", tmp_path, "botocore test")
-    monkeypatch.setattr(r, "REST_MODELS", {"one": "svc"})
+    rest_models(monkeypatch, {"one": "svc"})
     entry = document["operations"]["svc:GetThing"]
     entry.update(locatedApart={"one": {"ThingName": "{name}"}}, unread=["Delete.Objects[].Key"])
     assert r.validate(with_apis_named(document)) == []
@@ -2116,8 +2163,9 @@ SPLIT[0]["Actions"].append({"Name": "DescribeThing", "Resources": [{"Name": "thi
 
 
 def test_a_rest_models_operations_the_reference_lists_for_no_client_take_their_own_actions(isolated):
-    isolated.setattr(r, "REST_MODELS", {"svc-v2": "svc"})
-    found = r.with_rest_operations(r.checked_actions(SPLIT), SPLIT, {"svc-v2": {"GetThing", "DescribeThing", "Gone"}})
+    rest_models(isolated, {"svc-v2": "svc"})
+    found = r.with_rest_operations(r.checked_actions(SPLIT), SPLIT, {"svc-v2": {"GetThing", "DescribeThing", "Gone"}},
+                                   {"svc-v2": "svc"})
     assert found["svc:GetThing"]["clients"] == ["svc", "svc-v2"]
     assert found["svc:DescribeThing"] == {"action": "svc:DescribeThing", "types": ["thing"], "clients": ["svc-v2"]}
     # An operation whose action the reference does not have is left out, not given no types.
@@ -2125,7 +2173,7 @@ def test_a_rest_models_operations_the_reference_lists_for_no_client_take_their_o
 
 
 def test_a_namespace_reads_the_operations_of_the_rest_models_floci_routes_under_it(isolated, tmp_path):
-    isolated.setattr(r, "REST_MODELS", {"svc-v2": "svc"})
+    rest_models(isolated, {"svc-v2": "svc"})
     write_models(tmp_path, {"svc": model({"GetThing": {"ThingName": "String"}, "ListThings": {}}),
                             "svc-v2": rest_model({"DescribeThing": {"ThingName": "String"}},
                                                  {"DescribeThing": {"ThingName": "uri:ThingName"}})})
@@ -2145,7 +2193,7 @@ def test_a_namespace_reads_the_operations_of_the_rest_models_floci_routes_under_
 
 
 def test_verify_reports_a_rest_models_operation_whose_action_aws_no_longer_has(isolated, tmp_path):
-    isolated.setattr(r, "REST_MODELS", {"svc-v2": "svc"})
+    rest_models(isolated, {"svc-v2": "svc"})
     write_models(tmp_path, {"svc": model({"GetThing": {"ThingName": "String"}, "ListThings": {}}),
                             "svc-v2": rest_model({"DescribeThing": {"ThingName": "String"}},
                                                  {"DescribeThing": {"ThingName": "uri:ThingName"}})})
@@ -3223,6 +3271,65 @@ def test_resource_type_tag_prefixes_require_the_documented_namespace_and_type():
         "aws:ResourceTag/${TagKey}", "rds:pg-tag/${TagKey}", "rds:pg-tag/tag-key",
         "rds:req-tag/${TagKey}", "rds:db-tag/${TagKey}", "other:pg-tag/${TagKey}", "rds:pg-tag/Owner"]}]}]
     assert r.resource_tag_keys(documents, formats) == {"rds": {"pg": ["aws:ResourceTag/", "rds:pg-tag/"]}}
+
+
+def test_a_key_in_the_format_a_vendored_page_gives_is_the_tag_of_the_one_type_listing_it(tmp_path, monkeypatch):
+    """The DMS User Guide gives the format `dms:{resource type}-tag/{tag key}`, a key that "matches a resource with the
+    given tag": each key of the format is the stored-tag prefix of the one type the reference lists it on. The word
+    the format keeps for a request's tags (`dms:req-tag/`), a key of another namespace or spelling and a key naming
+    one tag key are not read, nor a key of the format in a namespace with no source; a key of the format listed on two
+    types, or a source giving another namespace's format, is refused."""
+    source = tmp_path / "dms-tag-keys.json"
+    vendored = {"_source": {"fetcher": "tools/aws/fetch_dms_tag_keys.py"}, "namespace": "dms", "prefix": "dms:",
+                "suffix": "-tag/", "request": {"type": "req"}}
+    source.write_text(json.dumps(vendored), encoding="utf-8")
+    monkeypatch.setattr(r, "TAG_KEY_FORMAT_SOURCES", {"dms": source})
+    formats = {"dms": {"ReplicationInstance": "arn:${Partition}:dms:${Region}:${Account}:rep:${resourcename}",
+                       "Endpoint": "arn:${Partition}:dms:${Region}:${Account}:endpoint:${resourcename}"},
+               "rds": {"pg": "arn:${Partition}:rds:${Region}:${Account}:pg:${PgName}"}}
+    documents = [{"Name": "dms", "Resources": [
+        {"Name": "ReplicationInstance", "ConditionKeys": [
+            "aws:ResourceTag/${TagKey}", "dms:rep-tag/${TagKey}", "dms:req-tag/${TagKey}", "dms:rep-tag/stage",
+            "other:rep-tag/${TagKey}", "dms:Rep-tag/${TagKey}", "dms:rep-label/${TagKey}"]},
+        {"Name": "Endpoint", "ConditionKeys": ["dms:endpoint-tag/tag-key"]}]},
+        {"Name": "rds", "Resources": [{"Name": "pg", "ConditionKeys": ["rds:pg-tag/${TagKey}", "rds:par-tag/${TagKey}"]}]}]
+    assert r.resource_tag_keys(documents, formats) == {
+        "dms": {"Endpoint": ["dms:endpoint-tag/"], "ReplicationInstance": ["aws:ResourceTag/", "dms:rep-tag/"]},
+        "rds": {"pg": ["rds:pg-tag/"]}}
+    assert r.tag_key_formats(formats) == {"dms": {"prefix": "dms:", "suffix": "-tag/", "request": "req"}}
+    assert r.tag_key_formats({"rds": formats["rds"]}) == {}
+    documents[0]["Resources"][1]["ConditionKeys"].append("dms:rep-tag/${TagKey}")
+    with pytest.raises(ValueError, match="on several types"):
+        r.resource_tag_keys(documents, formats)
+    source.write_text(json.dumps(dict(vendored, namespace="rds", prefix="rds:")), encoding="utf-8")
+    with pytest.raises(ValueError, match="fetch_dms_tag_keys"):
+        r.resource_tag_keys(documents, formats)
+
+
+def test_a_key_in_a_tag_key_format_needs_the_format_and_the_format_its_namespace():
+    table = json.loads(r.OUTPUT.read_text(encoding="utf-8"))
+    keys = "resourceTagKeys is not stored-tag prefixes for supported resource types"
+    written = ("tagKeyFormats is not the part of a key for a resource's tag before and after its resource type, and "
+               "the word naming a request's tags there, of supported namespaces")
+    assert table["resourceTagKeys"]["dms"]["ReplicationInstance"] == ["aws:ResourceTag/", "dms:rep-tag/"]
+    assert table["tagKeyFormats"] == {"dms": {"prefix": "dms:", "suffix": "-tag/", "request": "req"}}
+    assert keys not in r.validate(table) and written not in r.validate(table)
+    for wrong in (["aws:ResourceTag/", "dms:req-tag/"], ["aws:ResourceTag/", "dms:Rep-tag/"],
+                  ["aws:ResourceTag/", "rds:rep-tag/"], ["aws:ResourceTag/", "dms:rep-label/"]):
+        changed = json.loads(json.dumps(table))
+        changed["resourceTagKeys"]["dms"]["ReplicationInstance"] = wrong
+        assert keys in r.validate(changed), wrong
+    without = json.loads(json.dumps(table))
+    del without["tagKeyFormats"]
+    assert keys in r.validate(without)
+    for wrong in ({"dms": {"prefix": "rds:", "suffix": "-tag/", "request": "req"}},
+                  {"nowhere": {"prefix": "nowhere:", "suffix": "-tag/", "request": "req"}},
+                  {"dms": {"prefix": "dms:", "suffix": "tag/", "request": "req"}},
+                  {"dms": {"prefix": "dms:", "suffix": "-tag/"}},
+                  {"dms": {"prefix": "dms:", "suffix": "-tag/", "request": "Req"}}, []):
+        changed = json.loads(json.dumps(table))
+        changed["tagKeyFormats"] = wrong
+        assert written in r.validate(changed), wrong
 
 
 def test_a_tag_key_named_after_a_type_is_that_types_or_the_ones_its_resource_lies_in():
@@ -4704,6 +4811,12 @@ def test_a_built_document_gives_the_nested_formats_and_the_check_derives_them_ag
     assert document["tagParents"] == {}
     document["tagParents"] = {"svc": {"listener": {"type": "accelerator", "arn": formats["accelerator"]}}}
     assert any("tagParents differ from the tag inheritance sources" in problem
+               for problem in r.derive(document, tmp_path))
+    document["tagParents"] = {}
+    document["narrowerFormats"] = {"svc": {"accelerator": ["endpointgroup", "listener"], "listener": ["endpointgroup"]}}
+    assert document["tagKeyFormats"] == {} and r.derive(document, tmp_path) == []
+    document["tagKeyFormats"] = {"svc": {"prefix": "svc:", "suffix": "-tag/", "request": "req"}}
+    assert any("tagKeyFormats differ from the tag key format sources" in problem
                for problem in r.derive(document, tmp_path))
 
 

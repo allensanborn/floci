@@ -133,6 +133,26 @@ final class PaymentCryptographyKeyRules {
     }
 
     /**
+     * The family a key's algorithm has to be for an operation, when either of two will do.
+     *
+     * <p>The cipher runs under the key's own algorithm: an AES key is encrypted with AES and
+     * a Triple DES one with Triple DES. The CMAC is defined over a block cipher, and the
+     * reference's guide lets the key of the CMAC usage be a Triple DES one or an AES one, so
+     * either family serves it. A key whose algorithm this service does not cipher with is
+     * refused rather than run through the cipher it does have.
+     *
+     * @param key the key the operation runs under
+     * @param what the operation, for the message
+     */
+    static void requireEitherFamily(PaymentCryptographyKey key, String what) {
+        if (!PaymentCryptographyService.isTdes(key) && !PaymentCryptographyService.isAes(key)) {
+            throw new AwsException("ValidationException",
+                    "the key " + key.getArn() + " is a " + key.getKeyAlgorithm() + " key, and "
+                            + what + " needs a Triple DES or an AES one", 400);
+        }
+    }
+
+    /**
      * The algorithm a key has to have for an operation.
      *
      * <p>The algorithm is what the cipher runs, so the operation names the one it is
@@ -152,6 +172,51 @@ final class PaymentCryptographyKeyRules {
     }
 
     /**
+     * The error a resource that is not there is refused with.
+     *
+     * <p>The model names a ResourceId on the not-found and the API reference documents it,
+     * so the identifier goes in that member: a client that reads the ResourceId off the
+     * exception finds it there. The name on the wire is the one the model gives it, which
+     * for this service is the capital one, the way the SDK reads it.
+     *
+     * @param message what the refusal says
+     * @param identifier the resource that is not there
+     * @param status the status the refusal carries
+     * @return the error
+     */
+    static AwsException notFound(String message, String identifier, int status) {
+        return new AwsException("ResourceNotFoundException", message, status,
+                Map.of("ResourceId", identifier));
+    }
+
+    /**
+     * The error a key that is not there is refused with.
+     *
+     * <p>The message and the member of the error carry the one identifier, so they come
+     * from the one value.
+     *
+     * @param identifier the key that is not there
+     * @param status the status the refusal carries
+     * @return the error
+     */
+    static AwsException keyNotFound(String identifier, int status) {
+        return notFound("Key not found: " + identifier, identifier, status);
+    }
+
+    /**
+     * The error an alias that is not there is refused with.
+     *
+     * <p>The message and the member of the error carry the one name, so they come from
+     * the one value.
+     *
+     * @param name the alias that is not there
+     * @return the error
+     */
+    static AwsException aliasNotFound(String name) {
+        return notFound("Alias " + name + " is not found", name, 400);
+    }
+
+    /**
      * The key a request names, and the rules it has to satisfy before it does any work.
      *
      * <p>The key is the one the request names in the region the request is for, and it has
@@ -167,7 +232,7 @@ final class PaymentCryptographyKeyRules {
                                               String region) {
         PaymentCryptographyKey key = service.findKey(region, identifier);
         if (key == null) {
-            throw new AwsException("ResourceNotFoundException", "Key not found: " + identifier, 404);
+            throw keyNotFound(identifier, 404);
         }
         requireEnabled(key);
         return key;

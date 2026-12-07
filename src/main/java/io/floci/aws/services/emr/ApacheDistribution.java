@@ -1,9 +1,12 @@
 package io.floci.aws.services.emr;
 
+import io.floci.aws.core.common.ZipEntryStreams;
 import io.floci.aws.core.common.docker.RetryingTarCopier;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
+import org.apache.commons.compress.archivers.zip.ZipFile;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -18,10 +21,14 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -38,9 +45,16 @@ final class ApacheDistribution {
      * {@code folder}, in place of the distribution's own top folder, its {@code folders}, but the paths under them that
      * start with one of {@code leftOut}, and of its top level the {@code files} named so and, where {@code topJars},
      * its jars; then {@code written}, files of Floci's own by their path under {@code name}, each readable by everyone.
+     * Each file of the distribution {@code edited} names by its path under {@code name} goes in with that edit made.
      */
     record Layout(String folder, String name, Set<String> folders, Set<String> files, boolean topJars,
-                  List<String> leftOut, Map<String, String> written) {
+                  List<String> leftOut, Map<String, String> written, Map<String, Edit> edited) {
+
+        /** A layout that edits none of the distribution's files. */
+        Layout(String folder, String name, Set<String> folders, Set<String> files, boolean topJars,
+               List<String> leftOut, Map<String, String> written) {
+            this(folder, name, folders, files, topJars, leftOut, written, Map.of());
+        }
 
         /** The folder the application runs from. */
         String home() {
@@ -76,6 +90,18 @@ final class ApacheDistribution {
         }
     }
 
+    /**
+     * An edit of a text file of a distribution: each match of the regular expression {@code pattern} replaced with
+     * {@code replacement}, in which {@code $n} is the match's group n, as {@link Matcher#replaceAll(String)} reads it.
+     */
+    record Edit(String pattern, String replacement) {
+
+        /** {@code text} with the edit made. */
+        String apply(String text) {
+            return Pattern.compile(pattern).matcher(text).replaceAll(replacement);
+        }
+    }
+
     private final String application;
     private final Layout layout;
     private final List<URI> urls;
@@ -105,9 +131,10 @@ final class ApacheDistribution {
         this.downloads = downloads;
     }
 
-    /** What the image's name says it holds: the distribution, by its checksum. */
+    /** What the image's name says it holds: the distribution, by its checksum, and the edits made to its files. */
     String identity() {
-        return layout.name() + " " + checksum.toLowerCase();
+        return layout.name() + " " + checksum.toLowerCase()
+                + (layout.edited().isEmpty() ? "" : " " + new TreeMap<>(layout.edited()));
     }
 
     /**
@@ -118,7 +145,8 @@ final class ApacheDistribution {
     Path download() throws IOException {
         List<String> failures = new ArrayList<>();
         for (URI url : urls) {
-            Path file = Files.createTempFile(downloads, "floci-" + layout.name() + "-", ".tar.gz");
+            Path file = Files.createTempFile(downloads, "floci-" + layout.name() + "-",
+                    url.getPath().endsWith(".zip") ? ".zip" : ".tar.gz");
             try {
                 fetch(url, file);
                 return file;
@@ -165,8 +193,8 @@ final class ApacheDistribution {
 
     /**
      * Writes the folders and files {@code layout} keeps of the gzipped archive {@code download} to {@code out}, as an
-     * archive of the layout's folder, under its name in place of the distribution's own folder, owned by root, and the
-     * files it writes of its own after them.
+     * archive of the layout's folder, under its name in place of the distribution's own folder, owned by root, those
+     * it edits with their edit made, and the files it writes of its own after them.
      */
     static void write(Layout layout, Path download, OutputStream out) throws IOException {
         try (InputStream raw = Files.newInputStream(download);
@@ -175,31 +203,91 @@ final class ApacheDistribution {
              TarArchiveOutputStream tar = RetryingTarCopier.newTarStream(out)) {
             TarArchiveEntry entry;
             while ((entry = in.getNextEntry()) != null) {
-                String path = layout.kept(entry.getName());
-                if (path == null || entry.isLink() && layout.kept(entry.getLinkName()) == null) {
+                put(layout, entry, in, tar);
+            }
+            writeOwn(layout, tar);
+        }
+    }
+
+    /**
+     * {@link #write} for a distribution Apache publishes as a zip archive alone, Livy's: each entry with the Unix mode
+     * the archive's central directory keeps for it, so a launcher stays executable, and a file's 0644 or a folder's
+     * 0755 where it keeps none.
+     */
+    static void writeZip(Layout layout, Path download, OutputStream out) throws IOException {
+        try (ZipFile zip = ZipFile.builder().setPath(download).get();
+             TarArchiveOutputStream tar = RetryingTarCopier.newTarStream(out)) {
+            Enumeration<ZipArchiveEntry> entries = zip.getEntriesInPhysicalOrder();
+            while (entries.hasMoreElements()) {
+                ZipArchiveEntry zipEntry = entries.nextElement();
+                if (zipEntry.isUnixSymlink()) {
+                    // No zip of Apache's holds one, and its target would be its content.
                     continue;
                 }
-                entry.setName(path);
-                if (entry.isLink()) {
-                    entry.setLinkName(layout.kept(entry.getLinkName()));
+                TarArchiveEntry entry = new TarArchiveEntry(zipEntry.getName());
+                int permissions = zipEntry.getUnixMode() & 07777;
+                if (permissions != 0) {
+                    entry.setMode((entry.getMode() & ~07777) | permissions);
                 }
-                entry.setIds(0, 0);
-                entry.setNames("root", "root");
-                tar.putArchiveEntry(entry);
-                in.transferTo(tar);
-                tar.closeArchiveEntry();
+                entry.setModTime(zipEntry.getLastModifiedTime());
+                if (!entry.isDirectory()) {
+                    entry.setSize(zipEntry.getSize());
+                }
+                try (InputStream in = entry.isDirectory() ? InputStream.nullInputStream()
+                        : ZipEntryStreams.open(zip, zipEntry)) {
+                    put(layout, entry, in, tar);
+                }
             }
-            for (Map.Entry<String, String> written : layout.written().entrySet()) {
-                TarArchiveEntry file = new TarArchiveEntry(layout.name() + "/" + written.getKey());
-                byte[] content = written.getValue().getBytes(StandardCharsets.UTF_8);
-                file.setSize(content.length);
-                file.setMode(0644);
-                file.setIds(0, 0);
-                file.setNames("root", "root");
-                tar.putArchiveEntry(file);
-                tar.write(content);
-                tar.closeArchiveEntry();
-            }
+            writeOwn(layout, tar);
+        }
+    }
+
+    // Puts an entry of the distribution, its content read from in, into tar as layout keeps it: under its name in place
+    // of the distribution's own folder, owned by root, with its edit made; nothing of one the layout does not keep.
+    private static void put(Layout layout, TarArchiveEntry entry, InputStream in, TarArchiveOutputStream tar)
+            throws IOException {
+        String path = layout.kept(entry.getName());
+        if (path == null || entry.isLink() && layout.kept(entry.getLinkName()) == null) {
+            return;
+        }
+        entry.setName(path);
+        if (entry.isLink()) {
+            entry.setLinkName(layout.kept(entry.getLinkName()));
+        }
+        entry.setIds(0, 0);
+        entry.setNames("root", "root");
+        Edit edit = entry.isFile() ? layout.edited().get(path.substring(layout.name().length() + 1)) : null;
+        if (edit == null) {
+            tar.putArchiveEntry(entry);
+            in.transferTo(tar);
+        } else {
+            // A new entry, as the archive being read goes by its entry's size to find the next one.
+            byte[] content = edit.apply(new String(in.readAllBytes(), StandardCharsets.UTF_8))
+                    .getBytes(StandardCharsets.UTF_8);
+            TarArchiveEntry edited = new TarArchiveEntry(path);
+            edited.setMode(entry.getMode());
+            edited.setModTime(entry.getModTime());
+            edited.setIds(0, 0);
+            edited.setNames("root", "root");
+            edited.setSize(content.length);
+            tar.putArchiveEntry(edited);
+            tar.write(content);
+        }
+        tar.closeArchiveEntry();
+    }
+
+    // The files the layout writes of its own, each readable by everyone, after the distribution's.
+    private static void writeOwn(Layout layout, TarArchiveOutputStream tar) throws IOException {
+        for (Map.Entry<String, String> written : layout.written().entrySet()) {
+            TarArchiveEntry file = new TarArchiveEntry(layout.name() + "/" + written.getKey());
+            byte[] content = written.getValue().getBytes(StandardCharsets.UTF_8);
+            file.setSize(content.length);
+            file.setMode(0644);
+            file.setIds(0, 0);
+            file.setNames("root", "root");
+            tar.putArchiveEntry(file);
+            tar.write(content);
+            tar.closeArchiveEntry();
         }
     }
 }

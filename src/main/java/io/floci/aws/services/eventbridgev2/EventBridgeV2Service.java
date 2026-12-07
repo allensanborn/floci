@@ -83,7 +83,6 @@ public class EventBridgeV2Service implements Resettable {
     static final int ID_LENGTH = 25;
     private static final int MAX_TAGS = 200;
     private static final int MAX_STORED_TAGS = 50;
-    private static final int MAX_ENTRIES = 100;
     static final int MAX_LIST_RESULTS = 100;
     private static final List<String> UPDATABLE_SETTINGS = List.of("Description", "State", "FilterConfiguration",
             "BatchConfiguration", "Transformer", "RetryPolicy", "OnFailureConfiguration", "LogConfiguration");
@@ -737,18 +736,20 @@ public class EventBridgeV2Service implements Resettable {
 
     /**
      * Accepts each entry as an event in the EventBridge envelope and delivers it to every running subscriber of the
-     * bus whose filters it matches. An entry whose {@code Detail} is not a JSON object is refused on its own.
+     * bus whose filters it matches. An entry without {@code Detail}, or with one that is not a JSON object, is
+     * refused on its own.
      */
     public List<PutEventsResult> putEvents(JsonNode request, String region) {
-        String eventBusArn = requireText(request, "EventBusArn");
-        JsonNode entries = request.get("Entries");
-        if (entries == null || !entries.isArray() || entries.isEmpty() || entries.size() > MAX_ENTRIES) {
-            throw invalidInput("Entries must hold 1 to " + MAX_ENTRIES + " entries.");
+        JsonNode entries = request.path("Entries");
+        for (JsonNode entry : entries) {
+            if (entry.isObject() && entry.hasNonNull("Time") && !entry.get("Time").isNumber()) {
+                throw new AwsException("SerializationException", null, 400);
+            }
         }
+        EventBridgeV2RequestShapes.check("PutEvents", request);
+        String eventBusArn = text(request, "EventBusArn");
         List<Instant> times = new ArrayList<>();
         for (JsonNode entry : entries) {
-            requireText(entry, "Source");
-            requireText(entry, "DetailType");
             times.add(AwsJsonTimestamp.epochSeconds(entry, "Time", "InvalidInputException"));
         }
         boolean contentBased = contentBasedDeduplication(request);
@@ -761,8 +762,14 @@ public class EventBridgeV2Service implements Resettable {
                     .filter(subscriber -> RUNNING.equals(subscriber.getState()) && !subscriber.isRevoked())
                     .toList();
             Map<DeduplicationKey, PutEventsResult> publishedInCall = new LinkedHashMap<>();
+            long block = 0;
             for (int i = 0; i < entries.size(); i++) {
                 JsonNode entry = entries.get(i);
+                if (!entry.hasNonNull("Detail")) {
+                    results.add(new PutEventsResult(null, null, null, "ValidationError",
+                            "PutEvents entry requires Detail"));
+                    continue;
+                }
                 JsonNode detail = detail(entry);
                 if (detail == null) {
                     results.add(new PutEventsResult(null, null, null, "MalformedDetail", "Detail is malformed."));
@@ -789,9 +796,12 @@ public class EventBridgeV2Service implements Resettable {
                     results.add(first.deduplicated());
                     continue;
                 }
-                PublishedEvent event = accept(bus, running, deliveries,
-                        sequenceNumber -> envelope(bus, entry, time, detail, sequenceNumber, deduplicationId,
-                                eventGroupId));
+                if (publishedInCall.isEmpty()) {
+                    block = nextSequenceBlock(bus);
+                }
+                String sequenceNumber = sequenceNumberOf(block + publishedInCall.size());
+                PublishedEvent event = accept(running, deliveries,
+                        envelope(bus, entry, time, detail, sequenceNumber, deduplicationId, eventGroupId));
                 PutEventsResult published = new PutEventsResult(
                         JsonNodes.asText(event.systemMetadata().get("aws:EventId")),
                         JsonNodes.asText(event.systemMetadata().get("aws:SequenceNumber")), "PUBLISHED", null, null);
@@ -819,7 +829,7 @@ public class EventBridgeV2Service implements Resettable {
             List<SubscriberV2> running = subscribersOf(bus, region).stream()
                     .filter(subscriber -> RUNNING.equals(subscriber.getState()) && !subscriber.isRevoked())
                     .toList();
-            event = accept(bus, running, deliveries, build);
+            event = accept(running, deliveries, build.apply(sequenceNumberOf(nextSequenceBlock(bus))));
             ordered = enqueue(bus, region, deliveries);
         }
         send(ordered);
@@ -875,11 +885,19 @@ public class EventBridgeV2Service implements Resettable {
         return new PublishedEvent(data, JsonNodeFactory.instance.objectNode(), system);
     }
 
-    private PublishedEvent accept(EventBusV2 bus, List<SubscriberV2> running,
-                                  List<Map.Entry<SubscriberV2, PublishedEvent>> deliveries,
-                                  Function<String, PublishedEvent> build) {
-        bus.setSequenceNumber(bus.getSequenceNumber() + 1);
-        PublishedEvent event = build.apply(Long.toString(bus.getSequenceNumber()));
+    /** AWS starts a new bus at 3000 and moves it by 1000 per publish. */
+    private static long nextSequenceBlock(EventBusV2 bus) {
+        long block = Math.max(bus.getSequenceNumber() + 1000, 3000);
+        bus.setSequenceNumber(block);
+        return block;
+    }
+
+    private static String sequenceNumberOf(long counter) {
+        return "1" + String.format(Locale.ROOT, "%019d", counter);
+    }
+
+    private PublishedEvent accept(List<SubscriberV2> running,
+                                  List<Map.Entry<SubscriberV2, PublishedEvent>> deliveries, PublishedEvent event) {
         for (SubscriberV2 subscriber : running) {
             if (SubscriberFilters.matches(subscriber.getFilterConfiguration(), event)) {
                 deliveries.add(Map.entry(subscriber, event));
@@ -1046,20 +1064,7 @@ public class EventBridgeV2Service implements Resettable {
 
     /** Whether {@code DeduplicationConfiguration} asks for {@code CONTENT_BASED}. */
     private static boolean contentBasedDeduplication(JsonNode request) {
-        JsonNode configuration = optionalStructure(request, "DeduplicationConfiguration");
-        if (configuration == null) {
-            return false;
-        }
-        String type = text(configuration, "DeduplicationType");
-        String path = "deduplicationConfiguration.deduplicationType";
-        if (type == null) {
-            throw SmithyValidationErrors.exception("InvalidInputException", SmithyValidationErrors.notNull(path));
-        }
-        if (!WebhookEvents.CONTENT_BASED.equals(type)) {
-            throw SmithyValidationErrors.exception("InvalidInputException",
-                    SmithyValidationErrors.notInEnum(type, path, List.of(WebhookEvents.CONTENT_BASED)));
-        }
-        return true;
+        return request.hasNonNull("DeduplicationConfiguration");
     }
 
     /** The hash of the entry's Source, DetailType, Detail as sent and Resources. Time is left out. */
@@ -1067,7 +1072,7 @@ public class EventBridgeV2Service implements Resettable {
         ContentHashEncoder encoded = new ContentHashEncoder()
                 .text(JsonNodes.asText(entry.get("Source")))
                 .text(JsonNodes.asText(entry.get("DetailType")))
-                .text(entry.hasNonNull("Detail") ? JsonNodes.asText(entry.get("Detail")) : null);
+                .text(JsonNodes.asText(entry.get("Detail")));
         JsonNode resources = entry.get("Resources");
         if (resources == null || resources.isNull()) {
             encoded.count(-1);
@@ -1080,12 +1085,9 @@ public class EventBridgeV2Service implements Resettable {
         return encoded.sha256Hex();
     }
 
-    /** The entry's detail as a JSON object, an empty one when it gives none; null when it is not one. */
+    /** The entry's detail as a JSON object, or null when it is not one. */
     private static JsonNode detail(JsonNode entry) {
         JsonNode detail = entry.get("Detail");
-        if (detail == null || detail.isNull()) {
-            return JsonNodeFactory.instance.objectNode();
-        }
         try {
             JsonNode parsed = MAPPER.readTree(JsonNodes.asText(detail));
             return parsed != null && parsed.isObject() ? parsed : null;

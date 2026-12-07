@@ -126,7 +126,9 @@ examples supply a missing VPC endpoint prefix. Each generated
 resolved ARNs use the corresponding target's condition context. Every other request of those namespaces is read by
 the ordinary rules, its EC2 Query wire names (`ec2Query`) from botocore. `resourceTagKeys` gives every type of the
 namespaces read its Service Reference resource-tag condition keys (`aws:ResourceTag/`, `secretsmanager:ResourceTag/`),
-which the condition resolver fills with the tags the type's service holds on the resource an ARN names;
+and those of the format a vendored page gives a key for a resource's own tag (`TAG_KEY_FORMAT_SOURCES`: DMS's
+`dms:rep-tag/` on a replication instance, the format given as `tagKeyFormats`, which the reader checks such a key
+against), which the condition resolver fills with the tags the type's service holds on the resource an ARN names;
 `containerTagKeys` gives a type each such key the reference names after another type whose resource path its own
 continues, with that type's format in its variables, filled with the tags of the resource it lies in (an S3 object's
 `s3:BucketTag/` holds its bucket's tags, AWS saying the key "Filters access by the tags associated with the bucket");
@@ -199,7 +201,9 @@ Beyond the members' names, botocore's shapes and documentation say what a member
   specify a cluster, the default cluster is assumed") names that default then (`defaults`), when it fills the one
   variable of that type's format, rather than naming nothing.
 A URI or query member can carry the same name-or-ARN alternative as a body member. An integer shape
-whose name matches an otherwise unfilled ARN variable (optionally ending in `Number`) supplies that variable.
+whose name matches an otherwise unfilled ARN variable (optionally ending in `Number`) supplies that variable, and a
+label of a REST path holding an integer fills a variable as a string member does, whatever its shape is named
+(AppConfig's `DeploymentNumber`, an `Integer` in `.../deployments/{DeploymentNumber}`, fills `${DeploymentNumber}`).
 `integerVariables` records these numeric identifiers so the reader canonicalizes leading zeroes even when the
 request gives the whole ARN; string identifiers retain their spelling.
 What a request names, this file alone says. A service only looks up what it holds where an entry asks it to
@@ -365,6 +369,7 @@ import fetch_athena_glue_ddl_permissions
 import fetch_backup_arn_formats
 import fetch_codeartifact_permissions
 import fetch_dms_arn_formats
+import fetch_dms_tag_keys
 import fetch_dynamodb_permissions
 import fetch_ec2_id_examples
 import fetch_ec2_request_samples
@@ -391,7 +396,8 @@ from regen_iam_passed_roles import (
 from regen_partitions import load_model as load_json_file
 from regen_partitions import resolve_botocore_data
 from regen_query_services import latest_model_dir
-from regen_rest_routes import MODELS as REST_MODELS
+from regen_rest_routes import MODELS as REST_CLIENTS
+from regen_rest_routes import scopes as rest_scopes
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = REPO_ROOT / "src/main/resources/aws/iam-request-resources.json"
@@ -700,6 +706,20 @@ TAG_INHERITANCE_FETCHERS = {
     "s3": fetch_s3_tag_inheritance,
 }
 
+# TAG_KEY_FORMAT_SOURCES: the namespaces that name a key for a resource's own tag after neither the tag key alone nor
+# one of their types, and the vendored page that gives the format such a key takes. Granted for DMS. Its User Guide says
+# "The tag keys are prefixed with "dms", the resource type, and the "tag" prefix", listing the format
+# `dms:{resource type}-tag/{tag key}={tag value}`, and that such a key "matches a resource with the given tag", while
+# "the tag prefix is "req"" for a key limiting the tags a request applies; the Service Reference lists each key of the
+# format on the one type it is for (`dms:rep-tag/${TagKey}` on a replication instance). tools/aws/fetch_dms_tag_keys.py
+# vendors the page, and `formatted_tag_keys` takes the format as it stands. Nothing about a key is stated here.
+TAG_KEY_FORMAT_SOURCES: dict[str, Path] = {
+    "dms": REPO_ROOT / "tools/aws/sources/dms-tag-keys.json",
+}
+TAG_KEY_FORMAT_FETCHERS = {
+    "dms": fetch_dms_tag_keys,
+}
+
 # Fetched API response examples supplement the identifier prefixes in botocore.
 ID_EXAMPLE_SOURCES = {"ec2": fetch_ec2_id_examples.OUTPUT}
 ID_EXAMPLE_FETCHERS = {"ec2": fetch_ec2_id_examples}
@@ -969,17 +989,63 @@ def typed_tag_keys(namespace: str, keys: list[str], kinds: dict[str, str]) -> di
     return found
 
 
+def tag_key_format(namespace: str) -> dict[str, str] | None:
+    """The format the namespace's vendored source (`TAG_KEY_FORMAT_SOURCES`) gives a key for a resource's own tag: the
+    part before the resource type (`prefix`), the part after it (`suffix`), and the word the source names in that place
+    in a key limiting the tags of a request (`request`); None for a namespace it is not granted. A source giving another
+    namespace's format is refused."""
+    path = TAG_KEY_FORMAT_SOURCES.get(namespace)
+    if path is None:
+        return None
+    source = json.loads(path.read_text(encoding="utf-8"))
+    if source.get("namespace") != namespace or source.get("prefix") != f"{namespace}:":
+        raise ValueError(f"{path.name} gives the key format of {source.get('namespace')}, not of {namespace}: run "
+                         f"{source['_source']['fetcher']}")
+    return {"prefix": source["prefix"], "suffix": source["suffix"], "request": source["request"]["type"]}
+
+
+def tag_key_formats(formats: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    """The format of a key for a resource's own tag (`tag_key_format`) of each namespace read that has a vendored
+    source of it, which the reader checks such a key in `resourceTagKeys` against."""
+    return {namespace: tag_key_format(namespace) for namespace in sorted(TAG_KEY_FORMAT_SOURCES) if namespace in formats}
+
+
+def in_tag_key_format(prefix: str, written: dict[str, str] | None) -> bool:
+    """Whether the prefix of a key is in the format `written` (`tag_key_format`), a resource type between its two
+    parts, other than the word naming the tags of a request: `dms:rep-tag/`, and not `dms:req-tag/`."""
+    if written is None:
+        return False
+    match = re.fullmatch(rf"{re.escape(written['prefix'])}(?P<type>[a-z][a-z0-9-]*){re.escape(written['suffix'])}",
+                         prefix)
+    return match is not None and match.group("type") != written["request"]
+
+
+def formatted_tag_keys(namespace: str, keys: list[str]) -> set[str]:
+    """The prefixes of the keys among `keys` in the format the namespace's vendored source gives a key for a resource's
+    own tag (`in_tag_key_format`), each named after the tag key it compares: `dms:rep-tag/` of
+    `dms:rep-tag/${TagKey}`, which the DMS User Guide says "matches a resource with the given tag"."""
+    written = tag_key_format(namespace)
+    if written is None:
+        return set()
+    tails = (re.fullmatch(r"(?P<prefix>.+/)(?:\$\{TagKey}|tag-key)", key) for key in keys)
+    return {tail.group("prefix") for tail in tails
+            if tail is not None and in_tag_key_format(tail.group("prefix"), written)}
+
+
 def resource_tag_keys(documents: list[dict], formats: dict[str, dict[str, str]]) -> dict[str, dict[str, list[str]]]:
     """Stored-tag key prefixes for every resource type of the namespaces read that has an ARN format (`formats`), as
     the Service Reference gives each type's resource-tag condition keys: one key per tag the resource holds, named
-    after its tag key (`RESOURCE_TAG_KEY_RE`), or after its own type (`typed_tag_keys`). A key naming one tag key of
-    its own is not a prefix, nor one naming another type, whose tags `container_tag_keys` reads."""
+    after its tag key (`RESOURCE_TAG_KEY_RE`), after its own type (`typed_tag_keys`), or in the format a vendored page
+    gives (`formatted_tag_keys`), each of those for the one type the reference lists it on: a key of the format listed
+    on two types is refused, the format naming one resource type. A key naming one tag key of its own is not a prefix,
+    nor one naming another type, whose tags `container_tag_keys` reads."""
     result = {}
     for document in documents:
         namespace = document["Name"]
         if namespace not in formats:
             continue
         types = {}
+        listed: dict[str, list[str]] = {}
         for resource in document.get("Resources", []):
             kind = resource["Name"]
             if kind not in formats[namespace]:
@@ -993,7 +1059,15 @@ def resource_tag_keys(documents: list[dict], formats: dict[str, dict[str, str]])
             # The S3 storage services write the type before `Tag`: the bucket's own `s3:BucketTag/${TagKey}`.
             prefixes |= {prefix for prefix, named in typed_tag_keys(namespace, keys, formats[namespace]).items()
                          if named == kind}
+            # DMS names the type in a format its User Guide gives: a replication instance's `dms:rep-tag/${TagKey}`.
+            for prefix in formatted_tag_keys(namespace, keys):
+                listed.setdefault(prefix, []).append(kind)
+                prefixes.add(prefix)
             types[kind] = sorted(prefixes)
+        shared = {prefix: kinds for prefix, kinds in sorted(listed.items()) if len(kinds) > 1}
+        if shared:
+            raise ValueError(f"the Service Reference lists {namespace}'s keys {shared} on several types, where "
+                             f"{TAG_KEY_FORMAT_SOURCES[namespace].name}'s format names one resource type in a key")
         types = {kind: keys for kind, keys in types.items() if keys}
         if types:
             result[namespace] = dict(sorted(types.items()))
@@ -2088,8 +2162,9 @@ def _reading(model: dict) -> str | None:
 
 def request_members(models: dict[str, dict], operation: str) -> dict[str, str]:
     """The top-level members of the operation's request that hold a string (`Name`) or a list of
-    strings (`Name[]`), by name, and the ARN members one level inside one (`Name.FieldArn`,
-    `Name[].FieldArn`), or two inside a structure (`Name.Field.FieldArn`, Glue's
+    strings (`Name[]`), by name, a label of its path holding an integer, which names what the path names as a string
+    label does (AppConfig's `DeploymentNumber` in `.../deployments/{DeploymentNumber}`), and the ARN members one level
+    inside one (`Name.FieldArn`, `Name[].FieldArn`), or two inside a structure (`Name.Field.FieldArn`, Glue's
     `CatalogInput.TargetRedshiftCatalog.CatalogArn`), by that path, as the vendored path reads them;
     empty for a request this file does not read."""
     found: dict[str, str] = {}
@@ -2107,6 +2182,8 @@ def request_members(models: dict[str, dict], operation: str) -> dict[str, str]:
             shape = model["shapes"][member["shape"]]
             if _strings(model, shape) is not None:
                 found.setdefault(name, name + _strings(model, shape))
+            elif _integer_label(model, member):
+                found.setdefault(name, name)
             for path in _nested_arns(model, name, shape):
                 found.setdefault(path.removesuffix("[]"), path)
     return found
@@ -2321,7 +2398,7 @@ def located_members(models: dict[str, dict], operation: str) -> tuple[dict[str, 
         if len(set(places.values())) == 1 and not in_body.get(name):
             shared[name] = next(iter(places.values()))
             continue
-        unrouted = sorted(client for client in places if client not in REST_MODELS)
+        unrouted = sorted(client for client in places if client not in REST_CLIENTS)
         if unrouted:
             raise ValueError(f"{operation}'s {name} is located apart by {', '.join(sorted(places))}, and "
                              f"{', '.join(unrouted)} has no vendored routes to tell its requests apart")
@@ -5306,6 +5383,23 @@ def integer_members(models: dict[str, dict], operation: str) -> dict[str, str]:
     return {variable: next(iter(names)) for variable, names in candidates.items() if len(names) == 1}
 
 
+def _integer_label(model: dict, member: dict) -> bool:
+    """Whether a request member is a label of its path holding an integer."""
+    return member.get("location") == "uri" and model["shapes"][member["shape"]]["type"] in ("integer", "long")
+
+
+def integer_labels(models: dict[str, dict], operation: str) -> set[str]:
+    """The labels of the operation's request path that hold an integer, which `request_members` gives as members."""
+    found: set[str] = set()
+    for model in models.values():
+        spec = model["operations"].get(operation, {})
+        if "input" not in spec or _reading(model) is None:
+            continue
+        found |= {name for name, member in model["shapes"][spec["input"]["shape"]].get("members", {}).items()
+                  if _integer_label(model, member)}
+    return found
+
+
 def with_integer_members(resources: list[dict], formats: dict[str, str], models: dict[str, dict],
                          operation: str) -> list[dict]:
     """Fill an otherwise unnamed ARN variable from the integer shape bearing its name."""
@@ -5973,25 +6067,25 @@ def documented_through(models: dict[str, dict], formats: dict[str, str]) -> dict
 def rest_operations(data: Path) -> dict[str, set[str]]:
     """The operation names of each botocore model whose REST routes Floci reads under a namespace the file reads."""
     return {client: set(model["operations"])
-            for client, model in load_models(data, {client for client, namespace in REST_MODELS.items()
+            for client, model in load_models(data, {client for client, namespace in rest_scopes(data).items()
                                                     if namespace in NAMESPACES}).items()}
 
 
-def with_rest_operations(upstream: dict[str, dict], documents: list[dict],
-                         given: dict[str, set[str]]) -> dict[str, dict]:
-    """`upstream` with the operations of the models Floci reads REST routes for (`regen_rest_routes.MODELS`), each
-    given as its operation names: an operation the reference lists gets the model among its clients, and one it lists
-    for none of them is checked as the action of its own name, or the one the reference maps it to, with that
-    action's resource types, when the reference has that action; one it does not have is left out, so `--verify`
-    reports a vendored one as no longer listed. The reference lists the operations of one client of a namespace:
-    OpenSearch Service's are the `es` client's alone, while the `opensearch` client's are named after `es` actions all
-    the same."""
+def with_rest_operations(upstream: dict[str, dict], documents: list[dict], given: dict[str, set[str]],
+                         scopes: dict[str, str]) -> dict[str, dict]:
+    """`upstream` with the operations of the models Floci reads REST routes for (`regen_rest_routes.MODELS`), each given
+    as its operation names and read under the namespace `scopes` gives it: an operation the reference lists gets the
+    model among its clients, and one it lists for none of them is checked as the action of its own name, or the one the
+    reference maps it to, with that action's resource types, when the reference has that action; one it does not have is
+    left out, so `--verify` reports a vendored one as no longer listed. The reference lists the operations of one client
+    of a namespace: OpenSearch Service's are the `es` client's alone, while the `opensearch` client's are named after
+    `es` actions all the same."""
     mapped = action_mapping(documents)
     actions = {document["Name"]: {action["Name"].lower(): action for action in document.get("Actions", [])}
                for document in documents}
     found = dict(upstream)
     for client, names in sorted(given.items()):
-        namespace = REST_MODELS[client]
+        namespace = scopes[client]
         for name in sorted(names):
             operation = f"{namespace}:{name}"
             if operation in found:
@@ -6011,7 +6105,7 @@ def with_rest_operations(upstream: dict[str, dict], documents: list[dict],
 
 
 def build(documents: list[dict], provenance: str, data: Path, botocore: str) -> dict:
-    upstream = with_rest_operations(checked_actions(documents), documents, rest_operations(data))
+    upstream = with_rest_operations(checked_actions(documents), documents, rest_operations(data), rest_scopes(data))
     covered = {operation: value for operation, value in upstream.items() if reads(operation)}
     _check_overrides(covered)
     read_namespaces = set(NAMESPACES)
@@ -6064,6 +6158,7 @@ def build(documents: list[dict], provenance: str, data: Path, botocore: str) -> 
         "arnFormats": formats,
         "pathFormats": path_formats,
         "resourceTagKeys": resource_tag_keys(documents, formats),
+        "tagKeyFormats": tag_key_formats(formats),
         "containerTagKeys": container_tag_keys(documents, formats),
         "resourceKeys": keys,
         "madeResourceKeys": made_resource_keys(documents, data, namespaces, keys, operations),
@@ -6093,9 +6188,10 @@ def integer_variables(operations: dict[str, dict], namespaces: dict[str, list[st
         if namespace not in loaded:
             loaded[namespace] = load_models(data, set(namespaces[namespace]))
         members = integer_members(loaded[namespace], name)
+        labels = integer_labels(loaded[namespace], name)
         for resource in entry["resources"]:
             for variable, member in resource.get("fill", {}).items():
-                if members.get(variable) == member:
+                if members.get(variable) == member or member in labels:
                     types = found.setdefault(namespace, {})
                     types.setdefault(resource["type"], set()).add(variable)
     result = {}
@@ -6236,7 +6332,7 @@ def render(document: dict) -> str:
     """The document with one operation to a line."""
     lines = ["{"]
     for key in ("_source", "namespaces", "notCovered", "otherNamespaces", "arnFormats", "pathFormats",
-                "resourceTagKeys", "containerTagKeys",
+                "resourceTagKeys", "tagKeyFormats", "containerTagKeys",
                 "resourceKeys", "madeResourceKeys", "unqualified", "mintedIds", "mintedSuffixes", "integerVariables",
                 "alternateFormats", "narrowerFormats", "tagParents",
                 "forwardedActions",
@@ -6314,12 +6410,22 @@ def validate(document: dict) -> list[str]:
                 return [f"integerVariables names no ARN variables for {namespace}:{kind}"]
             if variables != sorted(set(variables)):
                 return [f"integerVariables repeats or misorders variables for {namespace}:{kind}"]
+    tag_formats = document.get("tagKeyFormats", {})
+    if not isinstance(tag_formats, dict) or any(
+            namespace not in formats or not isinstance(written, dict) or set(written) != {"prefix", "suffix", "request"}
+            or written["prefix"] != f"{namespace}:" or not isinstance(written["suffix"], str)
+            or not re.fullmatch(r"-[a-z]+/", written["suffix"]) or not isinstance(written["request"], str)
+            or not re.fullmatch(r"[a-z]+", written["request"]) for namespace, written in tag_formats.items()):
+        problems.append("tagKeyFormats is not the part of a key for a resource's tag before and after its resource "
+                        "type, and the word naming a request's tags there, of supported namespaces")
+        tag_formats = {}
     tag_keys = document.get("resourceTagKeys", {})
     if not isinstance(tag_keys, dict) or any(
             not isinstance(kinds, dict) or any(kind not in formats.get(namespace, {})
                 or not isinstance(keys, list) or not all(isinstance(key, str) for key in keys) or keys != sorted(set(keys))
                 or any(not isinstance(key, str) or (not re.fullmatch(r"[a-z0-9-]+:(?i:ResourceTag)/", key)
-                    and key != f"{namespace}:{kind}-tag/" and key.lower() != f"{namespace}:{kind}tag/".lower())
+                    and key != f"{namespace}:{kind}-tag/" and key.lower() != f"{namespace}:{kind}tag/".lower()
+                    and not in_tag_key_format(key, tag_formats.get(namespace)))
                     for key in keys)
                 for kind, keys in kinds.items()) for namespace, kinds in tag_keys.items()):
         problems.append("resourceTagKeys is not stored-tag prefixes for supported resource types")
@@ -6480,7 +6586,7 @@ def validate(document: dict) -> list[str]:
                             f"its query")
         apart = entry.get("locatedApart", {})
         if not isinstance(apart, dict) or not apart and "locatedApart" in entry or not all(
-                client in REST_MODELS and isinstance(found, dict) and found and all(
+                client in REST_CLIENTS and isinstance(found, dict) and found and all(
                     isinstance(member, str) and PATH_RE.match(member) and isinstance(where, str)
                     and LOCATED_RE.match(where) for member, where in found.items())
                 for client, found in apart.items()):
@@ -6701,6 +6807,9 @@ def derive(document: dict, data: Path) -> list[str]:
     parents = tag_parents(document["arnFormats"], document.get("pathFormats", {}))
     if document.get("tagParents", {}) != parents:
         problems.append(f"tagParents differ from the tag inheritance sources: expected {json.dumps(parents)}")
+    written = tag_key_formats(document["arnFormats"])
+    if document.get("tagKeyFormats", {}) != written:
+        problems.append(f"tagKeyFormats differ from the tag key format sources: expected {json.dumps(written)}")
     narrower = narrower_formats(document["arnFormats"], document.get("pathFormats", {}), alternates)
     if document.get("narrowerFormats", {}) != narrower:
         problems.append(f"narrowerFormats differ from the formats: expected {json.dumps(narrower)}")
@@ -6909,10 +7018,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             documents, provenance = fetch_references(args.source_dir)
             listed = checked_actions(documents)
+            scopes = rest_scopes(resolve_botocore_data(args.botocore_data)[0])
             upstream = with_rest_operations(listed, documents, {
                 client: {operation.split(":", 1)[1] for operation in document["operations"]
                          if namespace_of(operation) == namespace and operation not in listed}
-                for client, namespace in REST_MODELS.items() if client in document["namespaces"].get(namespace, [])})
+                for client, namespace in scopes.items() if client in document["namespaces"].get(namespace, [])}, scopes)
             formats = arn_formats(documents, set(document["namespaces"]))
         except (OSError, ValueError) as e:
             print(f"error: could not read the Service Reference ({e})", file=sys.stderr)
@@ -6942,6 +7052,8 @@ def main(argv: list[str] | None = None) -> int:
                                       **TAG_INHERITANCE_FETCHERS})
             # Keyed by namespace like the sources above, and EC2 has both, so verified apart.
             untrue += verify_sources(SAMPLE_SOURCES, SAMPLE_FETCHERS)
+            # A call of its own: DMS has an ARN format source too, which one dict of both would lose.
+            untrue += verify_sources(TAG_KEY_FORMAT_SOURCES, TAG_KEY_FORMAT_FETCHERS)
             untrue += verify_required_type_source()
         except OSError as e:
             print(f"error: {e}", file=sys.stderr)

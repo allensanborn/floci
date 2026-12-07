@@ -6,13 +6,13 @@ import io.floci.aws.core.common.AwsPartition;
 import io.floci.aws.core.common.AwsPartitions;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.wafv2.model.IpSet;
 import io.floci.aws.services.wafv2.model.RegexPatternSet;
 import io.floci.aws.services.wafv2.model.RuleGroup;
 import io.floci.aws.services.wafv2.model.WafV2Resource;
 import io.floci.aws.services.wafv2.model.WebAcl;
+import io.floci.core.storage.StorageBackend;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -317,6 +317,15 @@ public class WafV2Service {
             return null;
         }
         return scanArn(webAclStore, webAclArn);
+    }
+
+    /**
+     * Whether {@code webAclArn} names a {@code CLOUDFRONT}-scope web ACL of the request's account that the request
+     * reaches, the only kind a CloudFront distribution tenant can use.
+     */
+    public boolean cloudFrontWebAclExists(String webAclArn) {
+        WebAcl acl = webAclArn == null ? null : scanArn(webAclStore, webAclArn);
+        return acl != null && "CLOUDFRONT".equals(acl.getScope());
     }
 
     public List<String> listResourcesForWebAcl(String webAclArn) {
