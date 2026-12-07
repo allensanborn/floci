@@ -364,7 +364,7 @@ they belong to, as the model requires. An omitted `Enabled` activates the subscr
 | `FLOCI_SERVICES_RDS_EXPORT_STAGING_BUCKET` | `floci-rds-export-staging` | S3 bucket where snapshot exports stage rows and Parquet; see [Exporting snapshots to Amazon S3](#exporting-snapshots-to-amazon-s3) |
 | `FLOCI_SERVICES_RDS_DEFAULT_MYSQL_IMAGE` | `mysql:8.0` | Docker image for MySQL instances |
 | `FLOCI_SERVICES_RDS_DEFAULT_MARIADB_IMAGE` | `mariadb:11` | Docker image for MariaDB instances |
-| `FLOCI_SERVICES_RDS_DEFAULT_SQL_SERVER_IMAGE` | `mcr.microsoft.com/mssql/server:2022-CU28-ubuntu-22.04` | Docker image for SQL Server instances |
+| `FLOCI_SERVICES_RDS_DEFAULT_SQL_SERVER_IMAGE` | `mcr.microsoft.com/mssql/server:2022-CU27-GDR2-ubuntu-22.04` | Docker image for SQL Server instances |
 | `FLOCI_SERVICES_RDS_PROXY_HANDSHAKE_TIMEOUT_MILLIS` | `10000` | Max time a client has to complete the startup/auth handshake before the proxy drops it |
 | `FLOCI_SERVICES_RDS_PROXY_BACKEND_CONNECT_TIMEOUT_MILLIS` | `5000` | Max time the proxy waits for the backend TCP connect |
 | `FLOCI_SERVICES_RDS_PROXY_MAX_CONNECTIONS` | `100` | Max concurrent connections per proxy before new ones are refused |
@@ -1465,6 +1465,18 @@ cannot:
   `rds_replication` through `rds_superuser`, it can use the SQL functions for logical slots, and a role in
   `rds_replication` can open a logical replication connection with an IAM token (see
   [Authentication](#authentication)).
+
+The master, and any other member of `rds_superuser` that inherits its privileges, can create or update an extension
+PostgreSQL marks trusted, such as `pg_trgm`, `fuzzystrmatch` or `hstore`, in any database on PostgreSQL 13 and
+later, including one another role owns. On RDS, `rds_superuser` installs the extensions an instance supports, and
+only other users need `CREATE` on the current database for a trusted one (RDS User Guide,
+[Supported PostgreSQL extension versions](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.Extensions.html),
+"PostgreSQL trusted extensions"). Floci grants the role running the command, the one `SET ROLE` names or else the
+login, `CREATE` on the database for that one `CREATE EXTENSION` or `ALTER EXTENSION` command and revokes it when
+the command ends, through the event triggers
+`floci_extension_privilege_grant` and `floci_extension_privilege_revoke`. Floci installs them in every database,
+in one created from `template0` the first time a client connects to it, and makes them members of `plpgsql`, so
+`pg_dump` leaves them out.
 
 Like any role that is not a superuser, it also cannot set a parameter PostgreSQL leaves to superusers, such as
 `log_min_duration_statement`, nor store a custom placeholder parameter as a role default.

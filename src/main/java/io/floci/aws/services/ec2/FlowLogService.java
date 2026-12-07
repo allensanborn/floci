@@ -4,7 +4,6 @@ import io.floci.aws.core.common.AvailabilityZoneIds;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.Gzip;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ec2.model.FlowLog;
 import io.floci.aws.services.ec2.model.Instance;
@@ -13,6 +12,7 @@ import io.floci.aws.services.ec2.model.NetworkInterface;
 import io.floci.aws.services.ec2.model.Reservation;
 import io.floci.aws.services.ec2.model.VpcEndpoint;
 import io.floci.aws.services.s3.S3Service;
+import io.floci.core.storage.StorageBackend;
 import io.quarkus.runtime.ShutdownEvent;
 import io.quarkus.runtime.StartupEvent;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -158,14 +158,22 @@ public class FlowLogService {
                                  String logDestination, String deliverLogsPermissionArn,
                                  String logFormat, int maxAggregationInterval) {
         return createFlowLog(region, resourceId, resourceType, trafficType, logDestinationType,
-                logDestination, null, deliverLogsPermissionArn, logFormat, maxAggregationInterval);
+                logDestination, null, deliverLogsPermissionArn, logFormat, maxAggregationInterval,
+                null, null, null);
+    }
+
+    /** The file format a flow log reports when none was sent. */
+    public static String effectiveFileFormat(String fileFormat) {
+        return fileFormat != null && !fileFormat.isBlank() ? fileFormat : "plain-text";
     }
 
     public FlowLog createFlowLog(String region, String resourceId, String resourceType,
                                  String trafficType, String logDestinationType,
                                  String logDestination, String logGroupName,
                                  String deliverLogsPermissionArn,
-                                 String logFormat, int maxAggregationInterval) {
+                                 String logFormat, int maxAggregationInterval,
+                                 String fileFormat, Boolean hiveCompatiblePartitions,
+                                 Boolean perHourPartition) {
         String groupName = effectiveLogGroupName(logDestination, logGroupName);
         FlowLog fl = new FlowLog();
         fl.setFlowLogId("fl-" + randomHex(17));
@@ -179,6 +187,13 @@ public class FlowLogService {
         fl.setBucketName(bucketFromArn(logDestination));
         fl.setLogFormat(logFormat);
         fl.setMaxAggregationInterval(maxAggregationInterval);
+        // AWS reports options only for an s3 destination, with plain-text/false/false when none were sent.
+        boolean s3 = "s3".equals(fl.getLogDestinationType());
+        if (s3 || fileFormat != null || hiveCompatiblePartitions != null || perHourPartition != null) {
+            fl.setDestinationFileFormat(effectiveFileFormat(fileFormat));
+            fl.setHiveCompatiblePartitions(Boolean.TRUE.equals(hiveCompatiblePartitions));
+            fl.setPerHourPartition(Boolean.TRUE.equals(perHourPartition));
+        }
         fl.setRegion(region);
         fl.setAccountId(ec2Service.callerAccountId());
         flowLogs.put(fl.getFlowLogId(), fl);

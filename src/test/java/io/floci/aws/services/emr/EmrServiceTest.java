@@ -31,6 +31,7 @@ import java.util.stream.LongStream;
 
 import static io.floci.aws.services.emr.EmrServiceFixture.REGION;
 import static io.floci.aws.services.emr.EmrServiceFixture.cluster;
+import static io.floci.aws.services.emr.EmrServiceFixture.group;
 import static io.floci.aws.services.emr.EmrServiceFixture.step;
 import static io.floci.aws.services.emr.EmrServiceFixture.stepStates;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -645,6 +646,43 @@ class EmrServiceTest {
         assertEquals(3, service.listInstanceFleets(id).get(0).getTargetOnDemandCapacity());
     }
 
+    /**
+     * In the immediate runner mode no nodes follow a resize, so it ends as it starts: the group and the fleet run their
+     * new size at once, with the events of the resize started and done.
+     */
+    @Test
+    void withNoNodesToFollowAResizeEndsAsItStartsWithBothEvents() {
+        EmrServiceFixture fixture = new EmrServiceFixture();
+        EmrService service = fixture.service;
+        EmrCluster requested = cluster("immediate", true);
+        requested.setInstanceGroups(new ArrayList<>(List.of(group("MASTER", 1), group("CORE", 2))));
+        EmrCluster cluster = service.runJobFlow(requested, REGION);
+        String core = cluster.getInstanceGroups().get(1).getId();
+        EmrCluster withFleet = cluster("immediate-fleet", true);
+        withFleet.getInstanceFleets().add(fleet("CORE", 2));
+        EmrCluster fleetCluster = service.runJobFlow(withFleet, REGION);
+        String coreFleet = fleetCluster.getInstanceFleets().get(0).getId();
+
+        service.modifyInstanceGroups(cluster.getId(), REGION,
+                List.of(new EmrService.InstanceGroupModification(core, 4, null)));
+        service.modifyInstanceFleet(fleetCluster.getId(), coreFleet, 3, null);
+
+        EmrInstanceGroup group = service.describeCluster(cluster.getId()).getInstanceGroups().get(1);
+        assertEquals("RUNNING", group.getState());
+        assertEquals(4, group.getRunningInstanceCount());
+        EmrInstanceFleet resizedFleet = service.describeCluster(fleetCluster.getId()).getInstanceFleets().get(0);
+        assertEquals("RUNNING", resizedFleet.getState());
+        assertEquals(3, resizedFleet.getProvisionedOnDemandCapacity());
+        List<JsonNode> resizes = fixture.published.stream()
+                .filter(event -> event.path("detail-type").asString().startsWith("EMR Instance ")).toList();
+        assertEquals(List.of("EMR Instance Group State Change RESIZING", "EMR Instance Group State Change RUNNING",
+                "EMR Instance Fleet State Change RESIZING", "EMR Instance Fleet State Change RUNNING"),
+                resizes.stream().map(event -> event.path("detail-type").asString() + " "
+                        + event.path("detail").path("state").asString()).toList());
+        assertTrue(resizes.get(1).path("detail").path("message").asString().endsWith("and took 0 minutes to complete."),
+                resizes.get(1).toString());
+    }
+
     @Test
     void anInstanceFleetIsNotAddedOrResizedWhileTheClusterShutsDown() {
         EmrServiceFixture fixture = new EmrServiceFixture(0, 0, 30);
@@ -946,14 +984,6 @@ class EmrServiceTest {
         } catch (JacksonException e) {
             throw new IllegalArgumentException(text, e);
         }
-    }
-
-    private static EmrInstanceGroup group(String type, int count) {
-        EmrInstanceGroup group = new EmrInstanceGroup();
-        group.setInstanceGroupType(type);
-        group.setInstanceType("m5.xlarge");
-        group.setRequestedInstanceCount(count);
-        return group;
     }
 
     private static EmrInstanceFleet fleet(String type, int onDemandCapacity) {

@@ -7,6 +7,7 @@ import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.cloudfront.CloudFrontService;
 import io.floci.aws.services.cloudfront.ResponseHeadersPolicyConfigCodec;
 import io.floci.aws.services.cloudfront.model.CacheBehavior;
+import io.floci.aws.services.cloudfront.model.CacheBehaviorSettings;
 import io.floci.aws.services.cloudfront.model.CachePolicy;
 import io.floci.aws.services.cloudfront.model.CloudFrontFunction;
 import io.floci.aws.services.cloudfront.model.ConnectionGroup;
@@ -15,6 +16,7 @@ import io.floci.aws.services.cloudfront.model.Distribution;
 import io.floci.aws.services.cloudfront.model.DistributionConfig;
 import io.floci.aws.services.cloudfront.model.DistributionTenant;
 import io.floci.aws.services.cloudfront.model.KeyGroup;
+import io.floci.aws.services.cloudfront.model.ManagedCertificateRequest;
 import io.floci.aws.services.cloudfront.model.Origin;
 import io.floci.aws.services.cloudfront.model.OriginAccessControl;
 import io.floci.aws.services.cloudfront.model.OriginRequestPolicy;
@@ -34,6 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -288,7 +291,7 @@ public class CloudFrontCfnProvisioner implements CfnResourceProvisioner {
      */
     private void deleteDistributionTenant(String physicalId) {
         CfnDeletes.safeDelete("distribution tenant", physicalId, () -> {
-            DistributionTenant tenant = cloudFrontService.getDistributionTenant(physicalId);
+            DistributionTenant tenant = cloudFrontService.readDistributionTenant(physicalId);
             String etag = tenant.getEtag();
             if (Boolean.TRUE.equals(tenant.getEnabled())) {
                 etag = cloudFrontService.updateDistributionTenant(physicalId, etag, null, null, null, null,
@@ -311,9 +314,12 @@ public class CloudFrontCfnProvisioner implements CfnResourceProvisioner {
      * <p>An update is declarative: it drives the tags, {@code Customizations} and {@code Parameters}
      * to the template's set, so a template that drops one clears it, and it reads an absent
      * {@code Enabled} as the default, true, and a dropped {@code ConnectionGroupId} as the account's
-     * default connection group, which is what a create picks. {@code ManagedCertificateRequest},
-     * {@code DomainMappings} and {@code OnDomainTakeover} are accepted and ignored: Floci issues no
-     * managed certificates and serves every domain the same way.
+     * default connection group, which is what a create picks. {@code ManagedCertificateRequest} requests
+     * the tenant's managed certificate on create, and on an update only when it differs from the request
+     * behind the certificate the tenant holds, so an unrelated change does not request another one.
+     * {@code DomainMappings} and {@code OnDomainTakeover} are accepted and ignored: Floci serves every
+     * domain the same way. The prior tenant is read with its managed certificate's current status, so the
+     * {@code ETag} the update sends is the one the service holds.
      */
     private void provisionDistributionTenant(StackResource r, JsonNode props, ProvisionContext ctx) {
         String distributionId = requireText(DISTRIBUTION_TENANT, "DistributionId", props, ctx);
@@ -324,20 +330,23 @@ public class CloudFrontCfnProvisioner implements CfnResourceProvisioner {
         String connectionGroupId = ctx.resolveOptional(props, "ConnectionGroupId");
         Boolean enabled = ctx.resolveOptionalBoolean(props, "Enabled");
         Map<String, String> tags = ctx.resolveTags(props, "Tags");
+        ManagedCertificateRequest managedCertificate = managedCertificateRequest(props, ctx);
 
         DistributionTenant provisioned;
         DistributionTenant prior = prior(ctx, "distribution tenant",
-                cloudFrontService::getDistributionTenant, ENTITY_NOT_FOUND);
+                cloudFrontService::readDistributionTenant, ENTITY_NOT_FOUND);
         if (prior == null || !name.equals(prior.getName())) {
             provisioned = cloudFrontService.createDistributionTenant(distributionId, name, domains, tags,
-                    customizations, parameters, connectionGroupId, enabled);
+                    customizations, parameters, connectionGroupId, enabled, managedCertificate);
         } else {
             String groupId = connectionGroupId == null || connectionGroupId.isBlank()
                     ? cloudFrontService.ensureDefaultConnectionGroup().getId() : connectionGroupId;
             provisioned = cloudFrontService.updateDistributionTenant(prior.getId(), prior.getEtag(),
                     distributionId, domains, customizations == null ? new TenantCustomizations() : customizations,
                     parameters == null ? Map.of() : parameters, groupId,
-                    enabled == null ? Boolean.TRUE : enabled);
+                    enabled == null ? Boolean.TRUE : enabled,
+                    Objects.equals(managedCertificate, prior.getManagedCertificateRequest()) ? null
+                            : managedCertificate);
             reconcileTags(provisioned.getArn(), tags);
         }
         r.setPhysicalId(provisioned.getId());
@@ -375,6 +384,16 @@ public class CloudFrontCfnProvisioner implements CfnResourceProvisioner {
             parameters.put(text(parameter, "Name"), text(parameter, "Value"));
         }
         return parameters;
+    }
+
+    private static ManagedCertificateRequest managedCertificateRequest(JsonNode props, ProvisionContext ctx) {
+        JsonNode raw = props.get("ManagedCertificateRequest");
+        JsonNode resolved = raw == null || raw.isNull() ? null : ctx.engine().resolveNode(raw);
+        if (resolved == null || !resolved.isObject()) {
+            return null;
+        }
+        return new ManagedCertificateRequest(text(resolved, "ValidationTokenHost"),
+                text(resolved, "PrimaryDomainName"), text(resolved, "CertificateTransparencyLoggingPreference"));
     }
 
     private static TenantCustomizations tenantCustomizations(JsonNode props, ProvisionContext ctx) {
@@ -745,12 +764,18 @@ public class CloudFrontCfnProvisioner implements CfnResourceProvisioner {
             if (!connectionMode.isEmpty()) {
                 config.setConnectionMode(connectionMode);
             }
+            String ipv6Enabled = cfnText(dc, "IPV6Enabled", engine);
+            CloudFrontService.refuseIpv6OnAMultiTenantDistribution(connectionMode, ipv6Enabled);
+            if (!ipv6Enabled.isEmpty()) {
+                config.setIPV6Enabled("true".equalsIgnoreCase(ipv6Enabled));
+            }
             config.setAliases(cfnStringList(dc.path("Aliases"), engine));
             config.setOrigins(cfnOrigins(dc, engine));
             config.setDefaultCacheBehavior(cfnDefaultCacheBehavior(dc.path("DefaultCacheBehavior"), engine));
             config.setCacheBehaviors(cfnCacheBehaviors(dc, engine));
             config.setCustomErrorResponses(cfnCustomErrorResponses(dc, engine));
             config.setViewerCertificate(cfnViewerCertificate(dc.path("ViewerCertificate"), engine));
+            config.setTenantConfig(cfnTenantConfig(dc.path("TenantConfig"), engine));
         }
 
         Distribution dist = new Distribution();
@@ -767,6 +792,39 @@ public class CloudFrontCfnProvisioner implements CfnResourceProvisioner {
         r.getAttributes().put("Id", dist.getId());
         r.getAttributes().put("DomainName", dist.getDomainName());
         r.getAttributes().put("Arn", dist.getArn());
+    }
+
+    /**
+     * The template's {@code TenantConfig} under the model the REST controller stores, so the service's parameter
+     * rules read a stack's parameter definitions the way they read a request's. A template with none leaves it
+     * unset.
+     */
+    private DistributionConfig.TenantConfig cfnTenantConfig(JsonNode node, CloudFormationTemplateEngine engine) {
+        // A conditional TenantConfig, or a conditional piece of it, is chosen before its shape is read.
+        JsonNode resolved = node == null ? null : engine.resolveNodeOmittingNoValue(node);
+        if (resolved == null || !resolved.isObject()) {
+            return null;
+        }
+        List<DistributionConfig.ParameterDefinition> definitions = new ArrayList<>();
+        for (JsonNode member : resolved.path("ParameterDefinitions")) {
+            DistributionConfig.ParameterDefinitionDetails details = new DistributionConfig.ParameterDefinitionDetails();
+            JsonNode schemaNode = member.path("Definition").path("StringSchema");
+            if (schemaNode.isObject()) {
+                DistributionConfig.StringSchema schema = new DistributionConfig.StringSchema();
+                schema.setRequired(cfnBool(schemaNode, "Required", engine, false));
+                schema.setComment(schemaNode.has("Comment") ? cfnText(schemaNode, "Comment", engine) : null);
+                schema.setDefaultValue(schemaNode.has("DefaultValue")
+                        ? cfnText(schemaNode, "DefaultValue", engine) : null);
+                details.setStringSchema(schema);
+            }
+            DistributionConfig.ParameterDefinition definition = new DistributionConfig.ParameterDefinition();
+            definition.setName(cfnText(member, "Name", engine));
+            definition.setDefinition(details);
+            definitions.add(definition);
+        }
+        DistributionConfig.TenantConfig tenantConfig = new DistributionConfig.TenantConfig();
+        tenantConfig.setParameterDefinitions(definitions);
+        return tenantConfig;
     }
 
     /**
@@ -868,6 +926,7 @@ public class CloudFrontCfnProvisioner implements CfnResourceProvisioner {
             if (!trustedKeyGroups.isEmpty()) {
                 dcb.setTrustedKeyGroups(trustedKeyGroups);
             }
+            dcb.setForwardedValues(cfnForwardedValues(node.path("ForwardedValues"), engine));
         }
         return dcb;
     }
@@ -885,11 +944,31 @@ public class CloudFrontCfnProvisioner implements CfnResourceProvisioner {
                 if (!trustedKeyGroups.isEmpty()) {
                     cb.setTrustedKeyGroups(trustedKeyGroups);
                 }
+                cb.setForwardedValues(cfnForwardedValues(node.path("ForwardedValues"), engine));
                 behaviors.add(cb);
             }
         }
         return behaviors;
     }
+    /**
+     * A cache behavior's legacy {@code ForwardedValues} under the model the REST controller stores, which serving
+     * reads and the multi-tenant rules refuse; null when the template has none.
+     */
+    private Map<String, Object> cfnForwardedValues(JsonNode node, CloudFormationTemplateEngine engine) {
+        JsonNode resolved = node == null ? null : engine.resolveNodeOmittingNoValue(node);
+        if (resolved == null || !resolved.isObject()) {
+            return null;
+        }
+        JsonNode cookies = resolved.path("Cookies");
+        String cookiesForward = cfnText(cookies, "Forward", engine);
+        return CacheBehaviorSettings.forwardedValues(
+                cfnBool(resolved, "QueryString", engine, false),
+                cookiesForward.isEmpty() ? null : cookiesForward,
+                cfnStringList(cookies.path("WhitelistedNames"), engine),
+                cfnStringList(resolved.path("Headers"), engine),
+                cfnStringList(resolved.path("QueryStringCacheKeys"), engine));
+    }
+
     private List<Map<String, Object>> cfnCustomErrorResponses(JsonNode dc, CloudFormationTemplateEngine engine) {
         List<Map<String, Object>> result = new ArrayList<>();
         JsonNode items = dc.path("CustomErrorResponses");

@@ -16,7 +16,6 @@ import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.autoscaling.AutoScalingService;
 import io.floci.aws.services.ec2.Ec2InstanceLaunchListener;
@@ -57,6 +56,7 @@ import io.floci.aws.services.eks.model.Update;
 import io.floci.aws.services.eks.model.UpdateClusterConfigRequest;
 import io.floci.aws.services.eks.model.UpdateParam;
 import io.floci.aws.services.eks.model.UpgradePolicy;
+import io.floci.core.storage.StorageBackend;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -1901,6 +1901,11 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
      */
     public Cluster requireClusterInRequestRegion(String name) {
         return requireInRequestRegion(describeCluster(name), name);
+    }
+
+    /** The partition of the request's Region, for an ARN that names no Region, such as an access policy's. */
+    public String requestPartition() {
+        return regionResolver.partitionForRegion(regionResolver.getRegion());
     }
 
     private Cluster requireInRequestRegion(Cluster cluster, String name) {

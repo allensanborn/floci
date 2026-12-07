@@ -7,13 +7,13 @@ import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.storage.RegionScopedStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.core.storage.StorageOperations;
 import io.floci.aws.services.iam.PassedRoleLookup;
 import io.floci.aws.services.organizations.OrganizationsService;
 import io.floci.aws.services.organizations.model.CreateAccountStatus;
 import io.floci.aws.services.organizations.model.OrganizationAccount;
+import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import tools.jackson.core.type.TypeReference;
@@ -1075,10 +1075,16 @@ public class ServiceCatalogService implements PassedRoleLookup {
         return require(associationStore, id, "constraint").deepCopy();
     }
 
-    /** The constraint's type, which says whether an update of its parameters sets a launch role. */
+    /**
+     * The type of the constraint a Service Catalog operation names, which says whether its parameters set a launch
+     * role.
+     */
     @Override
-    public Optional<String> serviceCatalogConstraintType(String constraintId) {
-        return associationStore.get(constraintId).map(constraint -> JsonNodes.asText(constraint.path("Type"), ""));
+    public Optional<String> held(String operation, String resource, String member, String region) {
+        if (!operation.startsWith("servicecatalog:") || !"Type".equals(member)) {
+            return Optional.empty();
+        }
+        return associationStore.get(resource).map(constraint -> JsonNodes.asText(constraint.path("Type"), null));
     }
 
     public ObjectNode describeProvisionedProduct(String id, String name) {
