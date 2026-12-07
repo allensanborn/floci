@@ -37,9 +37,18 @@ class ElastiCacheOTelMetricsTableTest {
     }
 
     @Test
-    void anExponentialHistogramHasNoInstrumentOfTheseSums() {
-        assertTrue(TABLE.rows().contains(new Row("system.network.io.rate", true, null, "By/s", null,
+    void anExponentialHistogramIsEmittedAsOne() {
+        assertTrue(TABLE.rows().contains(new Row("system.network.io.rate", true, Instrument.EXPONENTIAL_HISTOGRAM,
+                "By/s", null,
                 List.of("network.io.direction"), Map.of())));
+    }
+
+    @Test
+    void eachValkeyNodeTypesBaselineBandwidthIsInBytesASecond() {
+        assertEquals(117_125_000.0, TABLE.bandwidthLimits().get("cache.r7g.large"), "0.937 Gbps");
+        assertEquals(8_000_000.0, TABLE.bandwidthLimits().get("cache.t4g.micro"), "0.064 Gbps");
+        assertEquals(1_500_000_000.0, TABLE.bandwidthLimits().get("cache.r5.12xlarge"),
+                "the Valkey section's 12 Gbps, not the Memcached section's 20");
     }
 
     @Test

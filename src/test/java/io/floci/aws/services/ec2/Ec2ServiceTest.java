@@ -11,8 +11,6 @@ import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.docker.ContainerLiveness;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ec2.model.Address;
 import io.floci.aws.services.ec2.model.BlockDeviceMapping;
@@ -69,6 +67,8 @@ import io.floci.aws.services.ec2.net.Cidr4;
 import io.floci.aws.services.ec2.net.VpcNetworkManager;
 import io.floci.aws.services.ec2.portforward.Ec2PortForwardManager;
 import io.floci.aws.testing.ParkingStore;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageBackend;
 import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.Response;
 import org.awaitility.Awaitility;
@@ -452,6 +452,28 @@ class Ec2ServiceTest {
         service.rollBackLaunch("us-east-1", launch);
 
         assertTrue(service.describeVolumes("us-east-1", List.of(), Map.of()).isEmpty());
+    }
+
+    /**
+     * The account holding a VPC, as IAM reads it for a peering request's accepter: in place, a pre-multi-account VPC
+     * the default account's, its entry left where it is.
+     */
+    @Test
+    void heldAccountReadsAVpcsHolderWithoutMovingItsEntry() {
+        InMemoryStorage<String, Vpc> raw = new InMemoryStorage<>();
+        Ec2Service service = new Ec2Service(mockConfig(true), mock(Ec2ContainerManager.class),
+                mock(Ec2PortForwardManager.class), mock(AmiImageResolver.class), mock(Ec2ImageCatalog.class),
+                new Ec2InstanceTypeCatalog(), new InMemoryStorageFactory(Map.of("ec2-vpcs.json",
+                        new AccountAwareStorageBackend<>(raw, null, "000000000000"))));
+        raw.put("us-east-1::vpc-legacy", new Vpc());
+        raw.put("111111111111/us-east-1::vpc-other", new Vpc());
+        Set<String> stored = Set.copyOf(raw.keys());
+
+        assertEquals(Optional.of("000000000000"), service.heldAccount("us-east-1", "vpc", "vpc-legacy"));
+        assertEquals(Optional.of("111111111111"), service.heldAccount("us-east-1", "vpc", "vpc-other"));
+        assertEquals(Optional.empty(), service.heldAccount("eu-west-1", "vpc", "vpc-other"));
+        assertEquals(Optional.empty(), service.heldAccount("us-east-1", "subnet", "vpc-other"));
+        assertEquals(stored, Set.copyOf(raw.keys()));
     }
 
     @Test
@@ -2811,6 +2833,41 @@ class Ec2ServiceTest {
         assertEquals(1, retry.getInstances().size());
     }
 
+    @Test
+    void aServiceHeldInterfaceCannotBeAttachedToOrLaunchedWithAnInstance() {
+        // AWS: a requester-managed interface cannot be attached or detached, nor specified when
+        // launching an instance (EC2 user guide, Requester-managed network interfaces).
+        // The guide names no error code; InvalidNetworkInterface.InUse is Floci's existing one for an
+        // interface in use.
+        Ec2Service service = new Ec2Service(mockConfig(true), mock(Ec2ContainerManager.class),
+                mock(Ec2PortForwardManager.class), mock(AmiImageResolver.class), mock(Ec2ImageCatalog.class),
+                new Ec2InstanceTypeCatalog(), new InMemoryStorageFactory());
+        String subnetId = service.describeSubnets("us-east-1", List.of(), Map.of())
+                .getFirst().getSubnetId();
+        String eniId = service.createNetworkInterface("us-east-1", subnetId, null,
+                null, List.of(), List.of(), List.of()).getNetworkInterfaceId();
+        String instanceId = service.runInstances("us-east-1", "ami-1234567890abcdef0", "t3.micro",
+                1, 1, null, List.of(), subnetId, null, List.of(), null, null)
+                .getInstances().getFirst().getInstanceId();
+        // A mock launch finishes on the next read; AttachNetworkInterface needs it running.
+        service.describeInstances("us-east-1", List.of(instanceId), Map.of());
+        service.holdNetworkInterfaceForService("us-east-1", eniId);
+
+        AwsException attach = assertThrows(AwsException.class,
+                () -> service.attachNetworkInterface("us-east-1", eniId, instanceId, 1));
+        AwsException launch = assertThrows(AwsException.class,
+                () -> service.runInstances("us-east-1", "ami-1234567890abcdef0", "t3.micro", 1, 1, null,
+                        List.of(), null, null, List.of(), null, null, null, eniId, 0, null, null, null, null,
+                        false, null, null, null, false, null));
+
+        assertEquals("InvalidNetworkInterface.InUse", attach.getErrorCode());
+        assertEquals("InvalidNetworkInterface.InUse", launch.getErrorCode());
+        assertNull(readInterface(service, eniId).getAttachment());
+
+        service.releaseNetworkInterfaceFromService("us-east-1", eniId);
+        assertDoesNotThrow(() -> service.attachNetworkInterface("us-east-1", eniId, instanceId, 1));
+    }
+
     /**
      * An interface a service holds on the caller's behalf, an ECS task's ENI being the one this
      * emulator allocates, is {@code in-use}: DescribeNetworkInterfaces documents an unattached
@@ -2844,6 +2901,7 @@ class Ec2ServiceTest {
         AwsException inUse = assertThrows(AwsException.class,
                 () -> service.deleteNetworkInterface("us-east-1", eniId));
         assertEquals("InvalidParameterValue", inUse.getErrorCode());
+        assertEquals("Network interface '" + eniId + "' is currently in use.", inUse.getMessage());
 
         service.releaseNetworkInterfaceFromService("us-east-1", eniId);
 
@@ -2878,6 +2936,62 @@ class Ec2ServiceTest {
         NetworkInterface after = readInterface(service, eni.getNetworkInterfaceId());
         assertEquals("in-use", after.getStatus());
         assertEquals(instanceId, after.getAttachment().getInstanceId());
+    }
+
+    /**
+     * A caller-supplied ENI can only ever back one instance, so MaxCount must be
+     * rejected too, not just MinCount: with quota admission allowed to admit more than MinCount,
+     * a second instance would try to attach the same already-attached interface.
+     */
+    @Test
+    void aSuppliedNetworkInterfaceRefusesMaxCountAboveOne() {
+        Ec2Service service = mockModeService();
+        String subnetId = service.describeSubnets("us-east-1", List.of(), Map.of())
+                .getFirst().getSubnetId();
+        NetworkInterface eni = service.createNetworkInterface("us-east-1", subnetId, null,
+                null, List.of(), List.of(), List.of());
+
+        AwsException error = assertThrows(AwsException.class, () -> service.runInstances("us-east-1",
+                "ami-1234567890abcdef0", "t3.micro", 1, 2, null, List.of(), null, null, List.of(), null, null, null,
+                eni.getNetworkInterfaceId(), 0));
+        assertEquals("InvalidParameterCombination", error.getErrorCode());
+        assertEquals("Network interfaces may only be specified for a single instance.", error.getMessage());
+        assertEquals("available", readInterface(service, eni.getNetworkInterfaceId()).getStatus());
+    }
+
+    /**
+     * takeNetworkInterfaceForLaunch's lookup self-heals a stale attachment whose instance it
+     * can't find (releaseIfHostIsGone): an unlocked call let a second concurrent launch for the
+     * same supplied interface treat the first launch's just-written attachment as released,
+     * because the first launch had not yet stored its instance.
+     */
+    @Test
+    void aSecondLaunchForTheSameSuppliedInterfaceWaitsForTheFirstToStoreItsInstance() throws Exception {
+        ParkingStore<Instance> instancesStore = new ParkingStore<>();
+        AccountAwareStorageBackend<Instance> instancesBackend =
+                new AccountAwareStorageBackend<>(instancesStore, null, "000000000000");
+        Ec2Service service = tagTestService(new InMemoryStorageFactory(Map.of("ec2-instances.json", instancesBackend)));
+        String subnetId = service.describeSubnets("us-east-1", List.of(), Map.of()).getFirst().getSubnetId();
+        String eniId = service.createNetworkInterface("us-east-1", subnetId, null,
+                null, List.of(), List.of(), List.of()).getNetworkInterfaceId();
+
+        AtomicReference<Reservation> firstReservation = new AtomicReference<>();
+        AtomicReference<AwsException> secondError = new AtomicReference<>();
+        Runnable firstLaunch = () -> firstReservation.set(service.runInstances("us-east-1",
+                "ami-1234567890abcdef0", "t3.micro", 1, 1, null, List.of(), null, null, List.of(), null, null,
+                null, eniId, 0));
+        Runnable secondLaunch = () -> secondError.set(assertThrows(AwsException.class, () -> service.runInstances(
+                "us-east-1", "ami-1234567890abcdef0", "t3.micro", 1, 1, null, List.of(), null, null, List.of(),
+                null, null, null, eniId, 0)));
+        instancesStore.parkNextWrite();
+
+        assertOperationWaitsForParkedStore(instancesStore, firstLaunch, secondLaunch);
+
+        assertEquals("InvalidNetworkInterface.InUse", secondError.get().getErrorCode());
+        NetworkInterface after = readInterface(service, eniId);
+        assertEquals("in-use", after.getStatus());
+        assertEquals(firstReservation.get().getInstances().getFirst().getInstanceId(),
+                after.getAttachment().getInstanceId());
     }
 
     private static NetworkInterface readInterface(Ec2Service service, String networkInterfaceId) {
@@ -4285,6 +4399,44 @@ class Ec2ServiceTest {
                 "us-east-1", List.of(), List.of("canonical"), Map.of());
         assertTrue(unsupportedAlias.isEmpty(),
                 "catalog imageOwnerAlias values must not turn arbitrary owner strings into Owners selectors");
+    }
+
+    @Test
+    void describeImagesFindsCanonicalUbuntuImagesByAccountAndByTheAmazonAlias() {
+        Ec2Service service = realCatalogService();
+
+        List<Image> canonical = service.describeImages(
+                "us-east-1", List.of(), List.of("099720109477"), Map.of());
+        assertFalse(canonical.isEmpty());
+        assertTrue(canonical.stream().allMatch(image -> "amazon".equals(image.getImageOwnerAlias())));
+
+        Set<String> amazonOwners = service.describeImages("us-east-1", List.of(), List.of("amazon"), Map.of())
+                .stream().map(Image::getOwnerId).collect(Collectors.toSet());
+        assertTrue(amazonOwners.containsAll(Set.of("137112412989", "099720109477")));
+
+        Set<String> aliasOwners = service.describeImages("us-east-1", List.of(), List.of(),
+                        Map.of("owner-alias", List.of("amazon"))).stream()
+                .map(Image::getOwnerId).collect(Collectors.toSet());
+        assertTrue(aliasOwners.contains("099720109477"));
+        assertTrue(service.describeImages("us-east-1", List.of(), List.of(),
+                Map.of("owner-alias", List.of("canonical"))).isEmpty());
+    }
+
+    // Catches: a catalog entry that names its owner but no alias inheriting Image's amazon default, so the alias
+    // selector returned Rocky Linux, which publishes from its own account without one.
+    @Test
+    void theAmazonOwnerSelectorLeavesOutAPublisherWithoutAnAlias() {
+        Ec2Service service = realCatalogService();
+
+        Set<String> amazonImages = service.describeImages("us-east-1", List.of(), List.of("amazon"), Map.of())
+                .stream().map(Image::getImageId).collect(Collectors.toSet());
+        assertTrue(amazonImages.containsAll(Set.of("ami-rhel8", "ami-rhel9")), amazonImages.toString());
+        assertFalse(amazonImages.contains("ami-rocky9"), amazonImages.toString());
+        assertFalse(amazonImages.contains("ami-rocky10"), amazonImages.toString());
+
+        Image rocky = service.describeImages("us-east-1", List.of("ami-rocky9"), List.of(), Map.of()).getFirst();
+        assertEquals("792107900819", rocky.getOwnerId());
+        assertNull(rocky.getImageOwnerAlias());
     }
 
     @Test

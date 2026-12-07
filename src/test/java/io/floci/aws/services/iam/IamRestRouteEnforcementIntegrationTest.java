@@ -25,6 +25,7 @@ import software.amazon.awssdk.services.eks.model.ResourceNotFoundException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -1063,6 +1064,50 @@ class IamRestRouteEnforcementIntegrationTest {
         refused(as(user, "appconfig").body("{\"ApplicationIdentifier\":\"" + otherApplication
                 + "\",\"EnvironmentIdentifier\":\"e\",\"ConfigurationProfileIdentifier\":\"p\"}")
                 .post("/configurationsessions").then(), "appconfig:StartConfigurationSession");
+    }
+
+    /**
+     * AppConfig's {@code GetDeployment} and {@code StopDeployment} are checked on the deployment their path names by
+     * number, besides its application and environment, as the Service Reference gives the deployment's ARN
+     * ({@code deployment/${DeploymentNumber}}). A grant on deployment 1 lets a request for it through, written with
+     * leading zeroes too, which name the same number, and refuses one for deployment 2; a deny on deployment 1 under a
+     * grant on everything refuses a request for it either way and lets one for deployment 2 through.
+     */
+    @Test
+    void deploymentCallsAreCheckedOnTheDeploymentTheirPathNumbers() {
+        String application = adminOf("appconfig").body("{\"Name\":\"route-deployment-" + suffix() + "\"}")
+                .post("/applications").then().statusCode(201).extract().path("Id");
+        cleanup.register(() -> adminOf("appconfig").delete("/applications/" + application));
+        String environment = adminOf("appconfig").body("{\"Name\":\"route-deployment-env\"}")
+                .post("/applications/" + application + "/environments").then().statusCode(201).extract().path("Id");
+        String applicationArn = "arn:aws:appconfig:us-east-1:" + ACCOUNT + ":application/" + application;
+        String environmentArn = applicationArn + "/environment/" + environment;
+        String deployments = "/applications/" + application + "/environments/" + environment + "/deployments/";
+        String granted = user("route-deployment-granted");
+        String denied = user("route-deployment-denied");
+        List<String> grants = new ArrayList<>();
+        List<String> denies = new ArrayList<>();
+        for (String action : new String[] {"appconfig:GetDeployment", "appconfig:StopDeployment"}) {
+            grants.add(allow(action, applicationArn));
+            grants.add(allow(action, environmentArn));
+            grants.add(allow(action, environmentArn + "/deployment/1"));
+            denies.add("{\"Effect\":\"Deny\",\"Action\":\"" + action + "\",\"Resource\":\"" + environmentArn
+                    + "/deployment/1\"}");
+        }
+        policy(granted, String.join(",", grants));
+        policy(denied, allow("appconfig:*", "*") + "," + String.join(",", denies));
+
+        // Past the check, AppConfig answers that the environment has no such deployment.
+        for (String number : new String[] {"1", "01"}) {
+            as(granted, "appconfig").get(deployments + number).then().statusCode(404);
+            as(granted, "appconfig").delete(deployments + number).then().statusCode(404);
+            refused(as(denied, "appconfig").get(deployments + number).then(), "appconfig:GetDeployment");
+            refused(as(denied, "appconfig").delete(deployments + number).then(), "appconfig:StopDeployment");
+        }
+        refused(as(granted, "appconfig").get(deployments + "2").then(), "appconfig:GetDeployment");
+        refused(as(granted, "appconfig").delete(deployments + "2").then(), "appconfig:StopDeployment");
+        as(denied, "appconfig").get(deployments + "2").then().statusCode(404);
+        as(denied, "appconfig").delete(deployments + "2").then().statusCode(404);
     }
 
     private String createFileSystem() {
@@ -2530,6 +2575,84 @@ class IamRestRouteEnforcementIntegrationTest {
                 + "\"hostInstanceType\":\"mq.t3.micro\",\"publiclyAccessible\":false,"
                 + "\"users\":[{\"username\":\"admin\",\"password\":\"AdminPass123\"}],"
                 + "\"tags\":{\"team\":\"" + team + "\"}}";
+    }
+
+    /**
+     * A DLM route is checked as the generated table reads it: a tag route on the lifecycle policy its path names,
+     * with no grant refused, a grant on one policy's ARN reading it and refusing another, a deny on one policy's ARN
+     * refusing it and leaving another, and an {@code aws:ResourceTag} condition reading the tags DLM holds on a
+     * policy; a route naming a policy by its {@code PolicyId} on {@code *}, as the table fills no policy from that id.
+     */
+    @Test
+    void aDlmRouteIsCheckedOnThePolicyItsPathNames() {
+        String user = user("route-dlm");
+        String policies = "arn:aws:dlm:us-east-1:" + ACCOUNT + ":policy/";
+        String data = policies + dlmPolicy("data");
+        String web = policies + dlmPolicy("web");
+        String action = "dlm:ListTagsForResource";
+
+        refused(dlmTags(user, data), action);
+        policy(user, allow(action, data));
+        dlmTags(user, data).statusCode(200);
+        refused(dlmTags(user, web), action);
+
+        policy(user, allow(action, "*") + "," + deny(action, data));
+        refused(dlmTags(user, data), action);
+        dlmTags(user, web).statusCode(200);
+
+        policy(user, onTeam("Allow", action, "data"));
+        dlmTags(user, data).statusCode(200);
+        refused(dlmTags(user, web), action);
+
+        String id = data.substring(policies.length());
+        refused(as(user, "dlm").get("/policies/{id}", id).then(), "dlm:GetLifecyclePolicy");
+        policy(user, allow("dlm:GetLifecyclePolicy", "*"));
+        as(user, "dlm").get("/policies/{id}", id).then().statusCode(200);
+    }
+
+    /**
+     * A DLM create passes the role its {@code ExecutionRoleArn} names to DLM, which needs {@code iam:PassRole} on that
+     * role, and the tags it carries need {@code dlm:TagResource} beside {@code dlm:CreateLifecyclePolicy}, checked on
+     * {@code *}: the generated table names the policy a create makes by its {@code DefaultPolicy}, which this request
+     * leaves out.
+     */
+    @Test
+    void aDlmCreateNeedsItsRolePassedAndTagResource() {
+        String user = user("route-dlm-create");
+        String role = "arn:aws:iam::" + ACCOUNT + ":role/route-dlm";
+        String policies = "arn:aws:dlm:us-east-1:" + ACCOUNT + ":policy/";
+        String body = dlmPolicyBody(role, "data");
+        String create = allow("dlm:CreateLifecyclePolicy", "*");
+
+        policy(user, create + "," + allow("dlm:TagResource", "*"));
+        as(user, "dlm").body(body).post("/policies").then().statusCode(403).body(containsString("iam:PassRole"));
+        policy(user, create + "," + allow("iam:PassRole", role) + "," + allow("dlm:TagResource", policies + "other"));
+        refused(as(user, "dlm").body(body).post("/policies").then(), "dlm:TagResource");
+        policy(user, create + "," + allow("iam:PassRole", role) + "," + allow("dlm:TagResource", "*"));
+        String id = as(user, "dlm").body(body).post("/policies").then().statusCode(200).extract().path("PolicyId");
+        cleanup.register(() -> adminOf("dlm").delete("/policies/{id}", id));
+    }
+
+    /** Lists the tags of the DLM lifecycle policy of the ARN as the user, its ARN encoded in the path as SDKs do. */
+    private ValidatableResponse dlmTags(String user, String arn) {
+        return as(user, "dlm").get("/tags/{arn}", arn).then();
+    }
+
+    /** Creates a DLM lifecycle policy tagged with the team as the admin, removed afterwards, and returns its id. */
+    private String dlmPolicy(String team) {
+        String id = adminOf("dlm").body(dlmPolicyBody("arn:aws:iam::" + ACCOUNT + ":role/route-dlm", team))
+                .post("/policies").then().statusCode(200).extract().path("PolicyId");
+        cleanup.register(() -> adminOf("dlm").delete("/policies/{id}", id));
+        return id;
+    }
+
+    /** The body of a create of an EBS snapshot lifecycle policy run by the role, tagged with the team. */
+    private static String dlmPolicyBody(String role, String team) {
+        return "{\"ExecutionRoleArn\":\"" + role + "\",\"Description\":\"route-dlm\",\"State\":\"ENABLED\","
+                + "\"Tags\":{\"team\":\"" + team + "\"},\"PolicyDetails\":{\"PolicyType\":\"EBS_SNAPSHOT_MANAGEMENT\","
+                + "\"ResourceTypes\":[\"VOLUME\"],\"TargetTags\":[{\"Key\":\"backup\",\"Value\":\"true\"}],"
+                + "\"Schedules\":[{\"Name\":\"daily\",\"CreateRule\":{\"Interval\":24,\"IntervalUnit\":\"HOURS\"},"
+                + "\"RetainRule\":{\"Count\":7}}]}}";
     }
 
     /**

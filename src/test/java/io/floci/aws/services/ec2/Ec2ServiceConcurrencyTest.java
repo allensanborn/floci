@@ -3,15 +3,16 @@ package io.floci.aws.services.ec2;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ec2.model.IpPermission;
 import io.floci.aws.services.ec2.model.IpRange;
 import io.floci.aws.services.ec2.model.NetworkAcl;
+import io.floci.aws.services.ec2.model.NetworkInterface;
 import io.floci.aws.services.ec2.model.RouteTable;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import io.floci.aws.services.ec2.model.Tag;
 import io.floci.aws.services.ec2.portforward.Ec2PortForwardManager;
+import io.floci.core.storage.StorageBackend;
 import org.junit.jupiter.api.Test;
 import tools.jackson.core.type.TypeReference;
 
@@ -31,6 +32,7 @@ import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -229,6 +231,104 @@ class Ec2ServiceConcurrencyTest {
                     .filter(s -> vpcId.equals(s.getVpcId()))
                     .count();
             assertEquals(1, stored, "trial " + trial + ": one subnet stored at the CIDR");
+        }
+    }
+
+    @Test
+    void concurrentServiceHoldAndLaunchNeverBothClaimTheSameInterface() throws Exception {
+        for (int trial = 0; trial < TRIALS; trial++) {
+            String region = "race-eni-hold-" + trial;
+            Ec2Service service = newService();
+            String subnetId = service.describeSubnets(region, List.of(), Map.of()).getFirst().getSubnetId();
+            String eniId = service.createNetworkInterface(region, subnetId, null,
+                    null, List.of(), List.of(), List.of()).getNetworkInterfaceId();
+
+            AtomicInteger holdsWon = new AtomicInteger();
+            AtomicInteger launchesWon = new AtomicInteger();
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            CountDownLatch start = new CountDownLatch(1);
+            Future<?> hold = pool.submit(() -> {
+                start.await();
+                try {
+                    service.holdNetworkInterfaceForService(region, eniId);
+                    holdsWon.incrementAndGet();
+                } catch (AwsException e) {
+                    assertEquals("InvalidNetworkInterface.InUse", e.getErrorCode());
+                }
+                return null;
+            });
+            Future<?> launch = pool.submit(() -> {
+                start.await();
+                try {
+                    service.runInstances(region, "ami-1234567890abcdef0", "t3.micro", 1, 1, null,
+                            List.of(), null, null, List.of(), null, null, null, eniId, 0);
+                    launchesWon.incrementAndGet();
+                } catch (AwsException e) {
+                    assertEquals("InvalidNetworkInterface.InUse", e.getErrorCode());
+                }
+                return null;
+            });
+            try {
+                start.countDown();
+                hold.get(30, TimeUnit.SECONDS);
+                launch.get(30, TimeUnit.SECONDS);
+            } finally {
+                pool.shutdownNow();
+                assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            }
+
+            assertEquals(1, holdsWon.get() + launchesWon.get(),
+                    "trial " + trial + ": exactly one of the service hold and the launch may claim the interface");
+        }
+    }
+
+    /**
+     * takeNetworkInterfaceForLaunch's lookup self-heals a stale attachment whose instance it
+     * can't find (releaseIfHostIsGone), so an unlocked call let a second concurrent launch for
+     * the same supplied interface see the first launch's just-written attachment as released,
+     * before the first launch had stored its instance.
+     */
+    @Test
+    void concurrentLaunchesNeverBothClaimTheSameSuppliedInterface() throws Exception {
+        for (int trial = 0; trial < TRIALS; trial++) {
+            String region = "race-eni-launch-" + trial;
+            Ec2Service service = newService();
+            String subnetId = service.describeSubnets(region, List.of(), Map.of()).getFirst().getSubnetId();
+            String eniId = service.createNetworkInterface(region, subnetId, null,
+                    null, List.of(), List.of(), List.of()).getNetworkInterfaceId();
+
+            AtomicInteger launchesWon = new AtomicInteger();
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            CountDownLatch start = new CountDownLatch(1);
+            IntFunction<Future<?>> launch = ignored -> pool.submit(() -> {
+                start.await();
+                try {
+                    service.runInstances(region, "ami-1234567890abcdef0", "t3.micro", 1, 1, null,
+                            List.of(), null, null, List.of(), null, null, null, eniId, 0);
+                    launchesWon.incrementAndGet();
+                } catch (AwsException e) {
+                    assertEquals("InvalidNetworkInterface.InUse", e.getErrorCode());
+                }
+                return null;
+            });
+            Future<?> first = launch.apply(0);
+            Future<?> second = launch.apply(1);
+            try {
+                start.countDown();
+                first.get(30, TimeUnit.SECONDS);
+                second.get(30, TimeUnit.SECONDS);
+            } finally {
+                pool.shutdownNow();
+                assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            }
+
+            assertEquals(1, launchesWon.get(),
+                    "trial " + trial + ": exactly one concurrent launch may claim the supplied interface");
+            NetworkInterface after = service.describeNetworkInterfaces(region, List.of(eniId), Map.of(), 0, null)
+                    .networkInterfaces().getFirst();
+            assertEquals("in-use", after.getStatus(),
+                    "trial " + trial + ": the winning launch's attachment must not be cleared");
+            assertNotNull(after.getAttachment(), "trial " + trial + ": the winner's attachment must survive");
         }
     }
 
