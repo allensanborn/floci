@@ -294,20 +294,31 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
     /** The certificates of a region that match, in ARN order, one cursor-paginated page of {@code limit}. */
     public ListResult searchCertificates(Predicate<Certificate> filter,
                                          String region, int limit, String nextToken) {
+        return searchCertificates(filter, region, limit, nextToken, false);
+    }
+
+    /** As above, with the ARN order reversed when {@code descending} (AWS SearchCertificates SortOrder). */
+    public ListResult searchCertificates(Predicate<Certificate> filter,
+                                         String region, int limit, String nextToken, boolean descending) {
         String lastArn = decodeToken(nextToken);
+        Comparator<Certificate> order = Comparator.comparing(Certificate::getArn);
+        if (descending) {
+            order = order.reversed();
+        }
 
         List<Certificate> allCerts = store.scan(k -> true).stream()
             .filter(c -> c.getArn().contains(":acm:" + region + ":"))
             .map(c -> settleValidation(c, region))
             .filter(filter)
-            .sorted(Comparator.comparing(Certificate::getArn))
+            .sorted(order)
             .collect(Collectors.toList());
 
         // Find starting position based on cursor
         int startIndex = 0;
         if (lastArn != null) {
             for (int i = 0; i < allCerts.size(); i++) {
-                if (allCerts.get(i).getArn().compareTo(lastArn) > 0) {
+                int cmp = allCerts.get(i).getArn().compareTo(lastArn);
+                if (descending ? cmp < 0 : cmp > 0) {
                     startIndex = i;
                     break;
                 }
@@ -841,6 +852,12 @@ public class AcmService implements ResourceProvider, StoredResourceArns {
                 && !Instant.now().isBefore(cert.getCreatedAt().plusSeconds(validationWaitSeconds))) {
             issuePending(cert);
             LOG.debugv("Certificate {0} issued after the validation wait", cert.getArn());
+            changed = true;
+        } else if (cert.getStatus() == CertificateStatus.PENDING_VALIDATION && cert.getSerial() != null) {
+            // Repairs a record an earlier release signed immediately regardless of status.
+            cert.setSerial(null);
+            cert.setNotBefore(null);
+            cert.setNotAfter(null);
             changed = true;
         }
         boolean issued = cert.getStatus() == CertificateStatus.ISSUED || cert.getIssuedAt() != null;

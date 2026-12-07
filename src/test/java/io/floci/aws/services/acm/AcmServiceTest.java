@@ -37,6 +37,7 @@ import java.security.cert.X509Certificate;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -382,6 +383,25 @@ class AcmServiceTest {
         assertNotNull(issued.getIssuedAt());
         assertNotNull(issued.getSerial());
         assertChainsToTheCa(issued);
+    }
+
+    @Test
+    void stillPendingCertificateHasLeftoverSigningMaterialRepairedOnRead() {
+        AcmService pending = newService(-1);
+        Certificate cert = pending.requestCertificate("legacy-pending.example.test", List.of(),
+                ValidationMethod.EMAIL, null, KeyAlgorithm.RSA_2048, null, null, null, REGION);
+        assertEquals(CertificateStatus.PENDING_VALIDATION, cert.getStatus());
+
+        // Simulates a record an earlier release signed immediately regardless of status.
+        cert.setSerial("ab:cd:ef");
+        cert.setNotBefore(Instant.now());
+        cert.setNotAfter(Instant.now().plusSeconds(100));
+
+        Certificate repaired = pending.getCertificate(cert.getArn(), REGION);
+        assertEquals(CertificateStatus.PENDING_VALIDATION, repaired.getStatus());
+        assertNull(repaired.getSerial());
+        assertNull(repaired.getNotBefore());
+        assertNull(repaired.getNotAfter());
     }
 
     @Test

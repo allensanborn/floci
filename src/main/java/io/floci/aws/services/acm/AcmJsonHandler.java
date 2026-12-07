@@ -83,6 +83,10 @@ public class AcmJsonHandler {
     private Response handleListCertificateDomainValidations(JsonNode request, String region) {
         Certificate cert = service.getCertificate(request.path("CertificateArn").asText(null), region);
         int maxItems = request.path("MaxItems").asInt(1000);
+        if (maxItems < 1 || maxItems > 1000) {
+            throw SmithyValidationErrors.validationException(
+                SmithyValidationErrors.outOfRange("maxItems", maxItems, 1, 1000));
+        }
         String after = request.path("NextToken").asText(null);
         List<DomainValidation> all = cert.getDomainValidationOptions();
         int start = 0;
@@ -93,7 +97,7 @@ public class AcmJsonHandler {
                 throw new AwsException("ValidationException", "Invalid next token.", 400);
             }
         }
-        List<DomainValidation> page = all.subList(start, Math.min(all.size(), start + Math.max(1, maxItems)));
+        List<DomainValidation> page = all.subList(start, Math.min(all.size(), start + maxItems));
         ArrayNode summaries = objectMapper.createArrayNode();
         for (DomainValidation dv : page) {
             ObjectNode config = objectMapper.createObjectNode();
@@ -135,9 +139,10 @@ public class AcmJsonHandler {
             throw SmithyValidationErrors.validationException(
                 SmithyValidationErrors.outOfRange("maxResults", limit, 1, 500));
         }
+        boolean descending = "DESCENDING".equals(request.path("SortOrder").asText(null));
         ListResult result = service.searchCertificates(
             statement.isObject() ? searchPredicate(statement) : c -> true, region, limit,
-            request.path("NextToken").asText(null));
+            request.path("NextToken").asText(null), descending);
         ArrayNode results = objectMapper.createArrayNode();
         for (Certificate cert : result.certificates()) {
             ObjectNode meta = objectMapper.createObjectNode();

@@ -8,7 +8,7 @@
 <!-- floci:actions:start -->
 | Action | Description |
 | --- | --- |
-| `RequestCertificate` | Request a new certificate (left `PENDING_VALIDATION` unless a validation wait is configured) |
+| `RequestCertificate` | Request a new certificate (issued immediately by default; set `validation-wait-seconds: -1` to keep it `PENDING_VALIDATION`) |
 | `DescribeCertificate` | Get certificate details and validation status |
 | `GetCertificate` | Retrieve the certificate and chain in PEM format |
 | `ListCertificates` | List all certificates with optional status filtering |

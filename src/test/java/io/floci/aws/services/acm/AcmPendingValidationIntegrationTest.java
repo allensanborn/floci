@@ -8,6 +8,7 @@ import io.restassured.response.ValidatableResponse;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
 
 import static io.restassured.RestAssured.given;
@@ -185,5 +186,30 @@ class AcmPendingValidationIntegrationTest {
                 .statusCode(400).body("__type", equalTo("ValidationException"));
         }
         acm("SearchCertificates", "{\"MaxResults\":500}").statusCode(200);
+    }
+
+    @Test
+    void listCertificateDomainValidationsBoundsMaxItems() {
+        String arn = request("lcdv-bounds-it.example.com", "");
+        for (String bad : new String[] {"0", "-1", "1001"}) {
+            acm("ListCertificateDomainValidations", "{\"CertificateArn\":\"" + arn + "\",\"MaxItems\":" + bad + "}")
+                .statusCode(400).body("__type", equalTo("ValidationException"));
+        }
+        acm("ListCertificateDomainValidations", "{\"CertificateArn\":\"" + arn + "\",\"MaxItems\":1000}")
+            .statusCode(200);
+    }
+
+    @Test
+    void searchCertificatesHonorsDescendingSortOrder() {
+        String first = request("sort-a-it.example.com", "");
+        String second = request("sort-b-it.example.com", "");
+
+        acm("SearchCertificates", "{\"FilterStatement\":{\"Or\":["
+                + "{\"Filter\":{\"CertificateArn\":\"" + first + "\"}},"
+                + "{\"Filter\":{\"CertificateArn\":\"" + second + "\"}}]},"
+                + "\"SortBy\":\"CERTIFICATE_ARN\",\"SortOrder\":\"DESCENDING\"}")
+            .statusCode(200)
+            .body("Results.CertificateArn", equalTo(
+                first.compareTo(second) > 0 ? List.of(first, second) : List.of(second, first)));
     }
 }
