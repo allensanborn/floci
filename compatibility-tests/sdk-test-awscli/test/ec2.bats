@@ -353,6 +353,7 @@ create_sg_pair() {
     [ "$(json_get "$output" '.TransitGateways[0].State')" = "deleted" ]
     run aws_cmd ec2 delete-transit-gateway --transit-gateway-id "$tgw"
     assert_success
+    [ "$(json_get "$output" '.TransitGateway.State')" = "deleted" ]
 }
 
 @test "EC2: describing an unknown transit gateway is rejected" {
