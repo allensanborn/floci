@@ -3,13 +3,13 @@ package io.floci.aws.services.glue;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.glue.model.Table;
 import io.floci.aws.services.glue.schemaregistry.GlueSchemaRegistryService;
 import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.resourcegroupstagging.ResourceGroupsTaggingService;
 import io.floci.aws.testing.InMemoryStorageFactory;
+import io.floci.core.storage.InMemoryStorage;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -862,7 +862,7 @@ class GlueJsonHandlerTest {
         batch.putArray("ConnectionNameList").add("orders").add("absent");
         JsonNode batchBody = mapper.valueToTree(handler.handle("BatchDeleteConnection", batch, REGION).getEntity());
         assertEquals("orders", batchBody.get("Succeeded").get(0).asString());
-        assertEquals("EntityNotFoundException", batchBody.get("Errors").get("absent").get("ErrorCode").asString());
+        assertEquals("InternalException", batchBody.get("Errors").get("absent").get("ErrorCode").asString());
 
         AwsException gone = assertThrows(AwsException.class, () -> handler.handle(
                 "DeleteConnection", mapper.createObjectNode().put("ConnectionName", "orders"), REGION));

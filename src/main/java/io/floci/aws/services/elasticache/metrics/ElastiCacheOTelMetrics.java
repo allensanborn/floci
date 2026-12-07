@@ -1,13 +1,17 @@
 package io.floci.aws.services.elasticache.metrics;
 
 import io.floci.aws.services.cloudwatch.metrics.model.OtlpResourceMetrics;
+import io.floci.aws.services.cloudwatch.metrics.model.OtlpResourceMetrics.Histogram;
+import io.floci.aws.services.cloudwatch.metrics.model.OtlpResourceMetrics.Instrument;
 import io.floci.aws.services.cloudwatch.metrics.model.OtlpResourceMetrics.Metric;
 import io.floci.aws.services.cloudwatch.metrics.model.OtlpResourceMetrics.Point;
 import io.floci.aws.services.cloudwatch.metrics.model.OtlpResourceMetrics.Scope;
 import io.floci.aws.services.elasticache.metrics.ElastiCacheOTelMetricsTable.Row;
 import io.floci.aws.services.elasticache.metrics.ElastiCacheOTelMetricsTable.Table;
+import io.floci.aws.services.elasticache.metrics.NodeNetworkRates.Rates;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -20,8 +24,12 @@ import java.util.regex.Pattern;
  * The OpenTelemetry metrics one node of a Valkey replication group emits, read from its server's {@code INFO} as the
  * ElastiCache user guide's metrics reference gives them ({@link ElastiCacheOTelMetricsTable}). "The {@code valkey.*}
  * metrics are reported by the cache engine through the INFO command, and the INFO field column gives the field that
- * each metric is collected from"; the {@code system.*} and {@code process.*} metrics, which the operating system
- * reports, are not read here.
+ * each metric is collected from". "The {@code system.*} and {@code process.*} metrics are reported by the operating
+ * system: {@code system.*} metrics describe the host as a whole, and {@code process.*} metrics describe the Valkey
+ * process specifically": they are read from the kernel's own files ({@link NodeHost}), but for the main thread's CPU
+ * time, which the server reports in {@code INFO} as the kernel gives it, the network rates, sampled once a second
+ * ({@link NodeNetworkRates}), and the bandwidth limit, "The baseline network bandwidth for the node's instance type",
+ * from the node types page; a node type it does not list has none.
  *
  * <p>A vended metric is emitted "at 60-second granularity" and a metric a resource metrics configuration selects at
  * 15-second granularity, a selected vended metric included: "Selecting a metric that is already vended raises its
@@ -32,9 +40,11 @@ import java.util.regex.Pattern;
  * Floci keeps no Availability Zone for a node, so {@code cloud.availability_zone_id} is left out.
  *
  * <p>A counter or up-down counter is a cumulative sum, "accumulated over the lifetime of the node", so it starts when
- * the server did: {@code uptime_in_seconds} before the reading. A row whose INFO field ends in a placeholder,
- * {@code cmdstat_<command>: calls}, is read from every property of that prefix, the placeholder becoming the value of
- * the row's first additional attribute and, after the colon, the field of the property's own fields the value is.
+ * the server did: {@code uptime_in_seconds} before the reading. An exponential histogram's data point is the
+ * distribution of the rates sampled over its own interval, from the metric's previous data point. A row whose INFO
+ * field ends in a placeholder, {@code cmdstat_<command>: calls}, is read from every property of that prefix, the
+ * placeholder becoming the value of the row's first additional attribute and, after the colon, the field of the
+ * property's own fields the value is.
  */
 final class ElastiCacheOTelMetrics {
 
@@ -50,6 +60,21 @@ final class ElastiCacheOTelMetrics {
     private static final String COMMAND_TYPE = "valkey.command.type";
     private static final String COMMAND_CATEGORY = "valkey.command.category";
     private static final String ROLE = "valkey.role";
+    private static final String CPU_TIME = "process.cpu.time";
+    private static final String CPU_MODE = "cpu.mode";
+    private static final String THREAD_TYPE = "thread.type";
+    private static final String DIRECTION = "network.io.direction";
+    /**
+     * "The number of packets that were queued or dropped because a network allowance was exceeded", and Floci sets no
+     * allowance on a node's network.
+     */
+    private static final String ALLOWANCE_EXCEEDED = "system.network.allowance_exceeded";
+    private static final String ALLOWANCE_REASON = "network.allowance_exceeded.reason";
+    private static final String BANDWIDTH_LIMIT = "system.network.bandwidth.limit";
+    private static final List<String> HOST_PREFIXES = List.of("system.", "process.");
+    /** The host metrics read from the kernel's files ({@link NodeHost}), rather than from INFO or set to 0. */
+    private static final Set<String> READ_FROM_FILES = Set.of("process.paging.faults", "system.memory.usage",
+            "system.paging.usage", "system.network.io", "system.network.packet.count");
     private static final String SECONDS = "s";
     private static final long NANOS_PER_SECOND = 1_000_000_000L;
     private static final Pattern PLACEHOLDER = Pattern.compile("^(?<prefix>[^<]*)<[^>]+>(?:: (?<field>.+))?$");
@@ -67,9 +92,9 @@ final class ElastiCacheOTelMetrics {
     private static final Map<String, Double> SECONDS_PER_UNIT = Map.of("usec", 1e-6, "eventloop_duration_sum", 1e-6,
             "eventloop_duration_cmd_sum", 1e-6, "total_active_defrag_time", 1e-3);
 
-    /** The node a reading comes from, and the replication group it belongs to. */
+    /** The node a reading comes from, the replication group it belongs to, and the group's node type. */
     record Node(String accountId, String region, String groupArn, String groupId, String shardId, String nodeId,
-                String engine, String engineVersion) {
+                String engine, String engineVersion, String nodeType) {
     }
 
     /** Whether a command reads or writes data, and the category it belongs to; null where it has none. */
@@ -83,12 +108,38 @@ final class ElastiCacheOTelMetrics {
     }
 
     /**
-     * The metrics {@code node} emits at {@code timeUnixNano}, read from {@code info}: those {@code selected}, as
-     * detailed, and, when {@code vendedDue}, the vended ones not selected; null when there are none. {@code commands}
-     * classifies each command the server reports by its {@code cmdstat_} name.
+     * Whether a metric read from the kernel's files is due, so the node's host must be read: one {@code selected},
+     * or, when {@code vendedDue}, a vended one.
+     */
+    static boolean hostFilesDue(Table table, Set<String> selected, boolean vendedDue) {
+        return !due(table, READ_FROM_FILES, selected, vendedDue).isEmpty();
+    }
+
+    /** Those of {@code metrics} that are due: {@code selected}, or, when {@code vendedDue}, vended. */
+    static Set<String> due(Table table, Set<String> metrics, Set<String> selected, boolean vendedDue) {
+        Set<String> due = new HashSet<>();
+        for (Row row : table.rows()) {
+            if (metrics.contains(row.metric()) && tier(row, selected, vendedDue) != null) {
+                due.add(row.metric());
+            }
+        }
+        return due;
+    }
+
+    /** The tier a row is emitted in: detailed when selected, vended when vended and due, and null for neither. */
+    private static String tier(Row row, Set<String> selected, boolean vendedDue) {
+        return selected.contains(row.metric()) ? DETAILED : row.vended() && vendedDue ? VENDED : null;
+    }
+
+    /**
+     * The metrics {@code node} emits at {@code timeUnixNano}, read from {@code info}, from {@code host}, null when its
+     * host could not be read, and from the network {@code rates} drained for each rate metric due: those
+     * {@code selected}, as detailed, and, when {@code vendedDue}, the vended ones not selected; null when there are
+     * none. {@code commands} classifies each command the server reports by its {@code cmdstat_} name.
      */
     static OtlpResourceMetrics metrics(Table table, Node node, ValkeyInfo info, Map<String, CommandClass> commands,
-                                       Set<String> selected, boolean vendedDue, long timeUnixNano) {
+                                       NodeHost host, Map<String, Rates> rates, Set<String> selected,
+                                       boolean vendedDue, long timeUnixNano) {
         long startUnixNano = timeUnixNano - parseLong(info.field("uptime_in_seconds")) * NANOS_PER_SECOND;
         String role = info.field("role");
         Map<String, String> roleAttribute = "master".equals(role) ? Map.of(ROLE, "primary")
@@ -96,17 +147,24 @@ final class ElastiCacheOTelMetrics {
         boolean threaded = "1".equals(info.field("io_threads_active"));
         Map<String, List<Metric>> tiers = new LinkedHashMap<>();
         for (Row row : table.rows()) {
-            String tier = selected.contains(row.metric()) ? DETAILED : row.vended() && vendedDue ? VENDED : null;
-            if (tier == null || row.instrument() == null || !row.metric().startsWith(ENGINE_PREFIX)
-                    || row.metric().startsWith(THREADED_PREFIX) && !threaded) {
+            String tier = tier(row, selected, vendedDue);
+            if (tier == null || row.metric().startsWith(THREADED_PREFIX) && !threaded) {
                 continue;
             }
             List<Point> points = new ArrayList<>();
-            for (Sample sample : samples(table, row, info, commands)) {
-                Map<String, String> attributes = new LinkedHashMap<>(row.fixedValues());
-                attributes.putAll(sample.attributes());
-                attributes.putAll(roleAttribute);
-                points.add(new Point(attributes, startUnixNano, timeUnixNano, sample.value()));
+            if (row.instrument() == Instrument.EXPONENTIAL_HISTOGRAM) {
+                Rates sampled = rates.get(row.metric());
+                if (sampled != null) {
+                    addRates(points, row, roleAttribute, sampled, "receive", sampled.received(), timeUnixNano);
+                    addRates(points, row, roleAttribute, sampled, "transmit", sampled.transmitted(), timeUnixNano);
+                }
+            } else {
+                List<Sample> samples = row.metric().startsWith(ENGINE_PREFIX) ? samples(table, row, info, commands)
+                        : isHost(row.metric()) ? hostSamples(table, row, node, info, host) : List.of();
+                for (Sample sample : samples) {
+                    points.add(new Point(attributes(row, sample.attributes(), roleAttribute), startUnixNano,
+                            timeUnixNano, sample.value()));
+                }
             }
             if (!points.isEmpty()) {
                 tiers.computeIfAbsent(tier, ignored -> new ArrayList<>())
@@ -120,6 +178,23 @@ final class ElastiCacheOTelMetrics {
         tiers.forEach((tier, metrics) -> scopes.add(new Scope(table.scopeName(), table.scopeVersion(),
                 Map.of("cloudwatch.solution", tier), metrics)));
         return new OtlpResourceMetrics(resource(node), scopes);
+    }
+
+    /** A row's fixed values, then a point's own attributes, then the node's role. */
+    private static Map<String, String> attributes(Row row, Map<String, String> own, Map<String, String> role) {
+        Map<String, String> attributes = new LinkedHashMap<>(row.fixedValues());
+        attributes.putAll(own);
+        attributes.putAll(role);
+        return attributes;
+    }
+
+    /** The distribution of the rates sampled in {@code direction} over the interval, none when there are none. */
+    private static void addRates(List<Point> points, Row row, Map<String, String> role, Rates sampled,
+                                 String direction, List<Double> values, long timeUnixNano) {
+        if (!values.isEmpty()) {
+            points.add(new Point(attributes(row, Map.of(DIRECTION, direction), role), sampled.startUnixNano(),
+                    timeUnixNano, 0, Histogram.of(values)));
+        }
     }
 
     private static Map<String, String> resource(Node node) {
@@ -174,6 +249,56 @@ final class ElastiCacheOTelMetrics {
             samples.add(new Sample(attributes, value));
         }
         return samples;
+    }
+
+    /**
+     * The values of a host metric: the main thread's CPU time in each mode, from the server's
+     * {@code used_cpu_user_main_thread} and {@code used_cpu_sys_main_thread}, no packet over an allowance for each
+     * reason, the baseline bandwidth of the node's type, and the rest from {@code host}, none when it is null.
+     */
+    private static List<Sample> hostSamples(Table table, Row row, Node node, ValkeyInfo info, NodeHost host) {
+        if (CPU_TIME.equals(row.metric())) {
+            List<Sample> samples = new ArrayList<>();
+            addCpuTime(samples, row, info, "user", "used_cpu_user_main_thread");
+            addCpuTime(samples, row, info, "system", "used_cpu_sys_main_thread");
+            return samples;
+        }
+        if (ALLOWANCE_EXCEEDED.equals(row.metric())) {
+            return table.values().getOrDefault(ALLOWANCE_REASON, List.of()).stream()
+                    .map(reason -> new Sample(Map.of(ALLOWANCE_REASON, reason), 0)).toList();
+        }
+        if (BANDWIDTH_LIMIT.equals(row.metric())) {
+            Double limit = node.nodeType() == null ? null : table.bandwidthLimits().get(node.nodeType());
+            return limit == null ? List.of() : List.of(new Sample(Map.of(), limit));
+        }
+        if (host == null || !READ_FROM_FILES.contains(row.metric())) {
+            return List.of();
+        }
+        return switch (row.metric()) {
+            case "process.paging.faults" ->
+                    List.of(new Sample(Map.of("system.paging.fault.type", "major"), host.majorFaults()));
+            case "system.memory.usage" -> List.of(new Sample(Map.of(), host.availableBytes()));
+            case "system.paging.usage" -> List.of(new Sample(Map.of(), host.swapUsedBytes()));
+            case "system.network.io" -> directions(host.receivedBytes(), host.transmittedBytes());
+            case "system.network.packet.count" -> directions(host.receivedPackets(), host.transmittedPackets());
+            default -> List.of();
+        };
+    }
+
+    private static void addCpuTime(List<Sample> samples, Row row, ValkeyInfo info, String mode, String field) {
+        Double seconds = value(row, field, info.field(field));
+        if (seconds != null) {
+            samples.add(new Sample(Map.of(CPU_MODE, mode, THREAD_TYPE, "main"), seconds));
+        }
+    }
+
+    private static List<Sample> directions(long received, long transmitted) {
+        return List.of(new Sample(Map.of(DIRECTION, "receive"), received),
+                new Sample(Map.of(DIRECTION, "transmit"), transmitted));
+    }
+
+    private static boolean isHost(String metric) {
+        return HOST_PREFIXES.stream().anyMatch(metric::startsWith);
     }
 
     /**

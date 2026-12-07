@@ -6,16 +6,16 @@ import io.floci.aws.core.common.Digests;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.AccountAwareStorageBackend.AccountEntry;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
-import io.floci.aws.core.storage.StorageJson;
 import io.floci.aws.services.glue.schemaregistry.model.MetadataInfo;
 import io.floci.aws.services.glue.schemaregistry.model.Registry;
 import io.floci.aws.services.glue.schemaregistry.model.RegistryId;
 import io.floci.aws.services.glue.schemaregistry.model.Schema;
 import io.floci.aws.services.glue.schemaregistry.model.SchemaId;
 import io.floci.aws.services.glue.schemaregistry.model.SchemaVersion;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageBackend;
+import io.floci.core.storage.StorageJson;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -311,7 +311,9 @@ public class GlueSchemaRegistryService {
 
         if ("DISABLED".equals(schema.getCompatibility())) {
             throw new AwsException("InvalidInputException",
-                    "Compatibility mode DISABLED — auto-registration of new versions is not allowed", 400);
+                    "Compatibility DISABLED does not allow versioning. SchemaId: SchemaId(schemaArn="
+                            + schemaId.getSchemaArn() + ", schemaName=" + schemaId.getSchemaName()
+                            + ", registryName=" + schemaId.getRegistryName() + ")", 400);
         }
 
         List<String> existingDefs = orderedDefinitions(schemaKey);

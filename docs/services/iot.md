@@ -269,7 +269,7 @@ The connection is admitted when all of these hold, otherwise the broker answers 
 2. The certificate is `ACTIVE` and inside its validity dates.
 3. The default versions of the policies attached to the certificate (`AttachPolicy` with the certificate ARN as target, in the certificate's own account and region) allow `iot:Connect` on `arn:aws:iot:<region>:<account>:client/<clientId>`. No attached policy means deny, and an explicit `Deny` wins.
 
-The connection carries these condition keys: `iot:ClientId`, `aws:SourceIp`, `iot:DomainName` (the server name the client sent in the TLS handshake, absent when it dialled an IP address), `iot:Connection.Thing.IsAttached` and, only when the client id names a thing attached to the certificate with `AttachThingPrincipal`, `iot:Connection.Thing.ThingName`, `iot:Connection.Thing.ThingTypeName` and `iot:Connection.Thing.Attributes[name]`. They are also what the policy's own `${...}` resolves against, in the `Resource` and `Condition` elements and nowhere else, read by the same resolver as an IAM policy's variables: key names are case-insensitive, `${*}`, `${?}` and `${$}` stand for those three characters, and a variable with no value, the certificate variables `iot:Certificate.*` among them, leaves a `Resource` pattern matching no resource and a `Condition` value null. A document that does not declare `"Version": "2012-10-17"` has no variables at all, `${iot:ClientId}` there being the literal text it looks like.
+The connection carries these condition keys: `iot:ClientId`, `aws:SourceIp`, `iot:DomainName` (the server name the client sent in the TLS handshake, absent when it dialled an IP address), `iot:Connection.Thing.IsAttached` and, only when the client id names a thing attached to the certificate with `AttachThingPrincipal`, `iot:Connection.Thing.ThingName`, `iot:Connection.Thing.ThingTypeName` and `iot:Connection.Thing.Attributes[name]`. Floci reads the list and where each value comes from out of the IoT developer guide's policy variable pages, in a table generated from them and botocore's IoT model (`src/main/resources/aws/iot-policy-variables.json`): the client id and server name are the connection's fields as a custom authorizer's event gives them, the thing values are `DescribeThing`'s, and `IsAttached` is whether `AttachThingPrincipal` attached the thing to the certificate. They are also what the policy's own `${...}` resolves against, in the `Resource` and `Condition` elements and nowhere else, read by the same resolver as an IAM policy's variables: key names are case-insensitive, `${*}`, `${?}` and `${$}` stand for those three characters, and a variable with no value, the certificate variables `iot:Certificate.*` among them, leaves a `Resource` pattern matching no resource and a `Condition` value null. A document that does not declare `"Version": "2012-10-17"` has no variables at all, `${iot:ClientId}` there being the literal text it looks like.
 
 Differences from AWS: AWS rejects an unregistered, inactive or expired certificate during the TLS handshake and closes an MQTT 3.1.1 connection it does not authorize without a `CONNACK`; Floci completes the handshake and always answers with the return code, so the reason is visible to the client. Deactivating the certificate takes effect on the next connect, and so does a policy change for the `iot:Connect` decision; established sessions are not dropped for either. Attaching, detaching or changing a policy does apply to an established session's next publish, subscribe and delivery, see [Topic authorization](#topic-authorization). Policies attached to thing groups are not consulted, and exclusive thing attachment (`thingPrincipalType`) is not modelled: the thing is always the one named by the client id.
 
@@ -452,6 +452,22 @@ Current accepted limitation:
 - REST shadow errors are not published to `rejected`.
 - MQTT shadow request topics are not themselves delivered to rules or subscribers.
 - An IoT Data `Publish` to a shadow request topic does not update the shadow, and a `republish` that targets a shadow request topic is not processed as a shadow request.
+
+## IAM
+
+With IAM enforcement on (`FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED`), each control plane request is checked as the action
+AWS checks for its operation, on the resources it names, from the generated tables: a thing, a policy, a certificate, a
+topic rule, a job, a thing group, a thing type, an authorizer or a package by the name or id its path gives, and a
+domain configuration named by its name alone on the ARN Floci minted for it. A request naming a role passes it to IoT
+and needs `iam:PassRole` on it (a topic rule action's `roleArn`, a role alias, a job's presigned URL configuration, the
+logging options), a create carrying tags needs `iot:TagResource`, and an `aws:ResourceTag` condition reads the tags
+Floci holds on a policy, a topic rule, an authorizer, a domain configuration, a package or a package version. A topic
+rule's payload sent wrapped under `topicRulePayload`, which Floci also takes, is checked as the body AWS's wire form
+sends.
+
+Not checked yet: the IoT Data and Jobs Data plane routes, which sign as `iotdata` and `iot-jobs-data` rather than
+their IAM namespaces, and the routes Floci serves under a method botocore does not model for them (`PUT
+/rules/{ruleName}`, `GET /attached-policies/{target}`, `GET /policy-targets/{policyName}`).
 
 ## Implementation Shape
 

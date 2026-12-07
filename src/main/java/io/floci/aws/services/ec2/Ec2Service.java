@@ -24,8 +24,6 @@ import io.floci.aws.core.resource.ExplorerResource;
 import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ec2.Ec2InstanceTypeCatalog.CatalogInstanceType;
 import io.floci.aws.services.ec2.model.Address;
@@ -114,6 +112,8 @@ import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.model.InstanceProfile;
 import io.floci.aws.services.ram.RamService;
 import io.floci.aws.services.resourcegroups.ResourceGroupsService;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.StorageBackend;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -162,7 +162,11 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
@@ -232,6 +236,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     /** The accounts behind the two non-self owner aliases DescribeImages accepts. */
     private static final String AMAZON_OWNER_ID = "137112412989";
     private static final String AWS_MARKETPLACE_OWNER_ID = "679593333241";
+    /** The owner aliases Floci's images carry and DescribeImages resolves, as for the accounts above. */
+    private static final Set<String> IMAGE_OWNER_ALIASES = Set.of("amazon", "aws-marketplace");
     // The ASN AWS assigns when CreateTransitGateway omits Options.AmazonSideAsn.
     private static final long DEFAULT_AMAZON_SIDE_ASN = 64512L;
     private static final Pattern DEVICE_NAME_PATTERN = Pattern.compile("^(/dev/)?[a-zA-Z0-9/_-]+$");
@@ -416,6 +422,10 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     private final List<Ec2InstanceLaunchListener> instanceLaunchListeners = new CopyOnWriteArrayList<>();
     /** Programs each instance's subnet routes; null on the hand-built constructors without a container manager. */
     private Ec2InstanceRoutes instanceRoutes;
+    /** The routers of active VPC peering connections; null on the hand-built constructors. */
+    private VpcPeeringRouters peeringRouters;
+    /** Sets up and removes peering routers off the request thread; started by the first change. */
+    private ExecutorService peeringRouterUpdates;
     // Fully qualified to tell the CDI Instance from the EC2 model Instance. Only the CDI constructor
     // receives it; null on the hand-built constructors, which reads as "nothing else uses a subnet".
     private jakarta.enterprise.inject.Instance<VpcDependencyProvider> vpcDependencyProviders;
@@ -776,10 +786,12 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                       jakarta.enterprise.inject.Instance<VpcDependencyProvider> vpcDependencyProviders,
                       jakarta.enterprise.inject.Instance<ResourceGroupsService> resourceGroupsServices,
                       jakarta.enterprise.inject.Instance<Ec2LaunchTemplateSelections> launchTemplateSelections,
-                      RegionResolver regionResolver, RamService ramService, Clock clock) {
+                      RegionResolver regionResolver, RamService ramService, Clock clock,
+                      VpcPeeringRouters peeringRouters) {
         this(config, containerManager, portForwardManager, amiImageResolver, imageCatalog,
                 instanceTypeCatalog, storageFactory, requestContextInstance, iamService, volumeBlockDeviceManager,
                 ramService);
+        this.peeringRouters = peeringRouters;
         this.vpcNetworkManager = vpcNetworkManager;
         this.clusterNodeInstanceProviders = clusterNodeInstanceProviders;
         this.routeTableListenersInstance = routeTableListenersInstance;
@@ -1352,6 +1364,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         }
 
         restoreVpcNetworks();
+        restorePeeringRouters();
 
         int restored = 0;
         Set<String> registered = new HashSet<>();
@@ -1891,12 +1904,16 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     private static <T> Optional<T> getForOwner(StorageBackend<String, T> store, AccountAwareStorageBackend.AccountEntry<T> entry) {
+        return getForOwner(store, entry.accountId(), entry.key());
+    }
+
+    private static <T> Optional<T> getForOwner(StorageBackend<String, T> store, String accountId, String resourceKey) {
         if (store instanceof AccountAwareStorageBackend<?> rawAccountAware) {
             @SuppressWarnings("unchecked")
             AccountAwareStorageBackend<T> accountAware = (AccountAwareStorageBackend<T>) rawAccountAware;
-            return accountAware.getForAccount(entry.accountId(), entry.key());
+            return accountAware.getForAccount(accountId, resourceKey);
         }
-        return store.get(entry.key());
+        return store.get(resourceKey);
     }
 
     private static <T> void deleteForOwner(StorageBackend<String, T> store, AccountAwareStorageBackend.AccountEntry<T> entry) {
@@ -1951,6 +1968,15 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         seededAccountRegions.clear();
         if (instanceRoutes != null) {
             instanceRoutes.clear();
+        }
+        if (peeringRouters != null && peeringRouters.enabled()) {
+            peeringRouters.reset();
+            // Their containers on the thread router set-ups run on, after those queued, which the store no longer has.
+            try {
+                peeringRouterUpdates().execute(() -> peeringRouters.retainOnly(Set.of()));
+            } catch (RejectedExecutionException e) {
+                LOG.warnv("Could not remove the VPC peering routers: {0}", e.getMessage());
+            }
         }
         seedDefaultRegionIfEnabled();
     }
@@ -7850,6 +7876,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             vpcs.delete(key(region, vpcId));
             removeTags(region, vpcId);
         }
+        // A router holds an endpoint on the network, which Docker would refuse to remove.
+        removePeeringRoutersOf(callerAccountId(), region, vpcId);
         if (vpcNetworkManager != null) {
             vpcNetworkManager.deleteVpcNetwork(callerAccountId(), region, vpcId);
         }
@@ -8228,6 +8256,22 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                                          List<String> securityGroupIds, Boolean privateDnsEnabled,
                                          String policyDocument, List<Tag> endpointTags,
                                          List<VpcEndpointSubnetConfiguration> subnetConfigurations, String ipAddressType) {
+        return createVpcEndpoint(region, vpcId, serviceName, endpointType, routeTableIds, subnetIds,
+                securityGroupIds, privateDnsEnabled, policyDocument, endpointTags, subnetConfigurations, ipAddressType,
+                false);
+    }
+
+    /**
+     * As above; with {@code dryRun}, it answers DryRunOperation once the VPC and every route table, subnet and
+     * security group the request names pass the checks the real call makes, and creates nothing, as AWS answers a
+     * dry run after refusing an unknown VPC or route table (measured in us-east-1).
+     */
+    public VpcEndpoint createVpcEndpoint(String region, String vpcId, String serviceName, String endpointType,
+                                         List<String> routeTableIds, List<String> subnetIds,
+                                         List<String> securityGroupIds, Boolean privateDnsEnabled,
+                                         String policyDocument, List<Tag> endpointTags,
+                                         List<VpcEndpointSubnetConfiguration> subnetConfigurations, String ipAddressType,
+                                         boolean dryRun) {
         validateVpcEndpointIpAddressType(ipAddressType);
         ensureDefaultResources(region);
         getRequiredVpc(region, vpcId);
@@ -8251,6 +8295,9 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         validateSubnetConfigurations(region, subnetConfigurations);
         for (String securityGroupId : securityGroupIds) {
             getRequiredSecurityGroup(region, securityGroupId);
+        }
+        if (dryRun) {
+            throw dryRunOperation();
         }
 
         VpcEndpoint endpoint = new VpcEndpoint();
@@ -8327,6 +8374,23 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                                          List<String> addSecurityGroupIds, List<String> removeSecurityGroupIds,
                                          String policyDocument, Boolean resetPolicy, Boolean privateDnsEnabled,
                                          List<VpcEndpointSubnetConfiguration> subnetConfigurations, String ipAddressType) {
+        return modifyVpcEndpoint(region, endpointId, addRouteTableIds, removeRouteTableIds,
+                addSubnetIds, removeSubnetIds, addSecurityGroupIds, removeSecurityGroupIds,
+                policyDocument, resetPolicy, privateDnsEnabled, subnetConfigurations, ipAddressType, false);
+    }
+
+    /**
+     * As above; with {@code dryRun}, it answers DryRunOperation once the endpoint and every id the request adds pass
+     * the checks the real call makes, and changes nothing, as AWS answers a dry run after refusing an unknown endpoint
+     * (measured in us-east-1).
+     */
+    public VpcEndpoint modifyVpcEndpoint(String region, String endpointId,
+                                         List<String> addRouteTableIds, List<String> removeRouteTableIds,
+                                         List<String> addSubnetIds, List<String> removeSubnetIds,
+                                         List<String> addSecurityGroupIds, List<String> removeSecurityGroupIds,
+                                         String policyDocument, Boolean resetPolicy, Boolean privateDnsEnabled,
+                                         List<VpcEndpointSubnetConfiguration> subnetConfigurations, String ipAddressType,
+                                         boolean dryRun) {
         // VpcEndpointId is the one required member of ModifyVpcEndpointRequest. The model
         // requires it to be present, not to be non-empty, so only an absent value is a
         // MissingParameter; a present-but-unknown id is an InvalidVpcEndpointId.NotFound.
@@ -8347,7 +8411,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 return modifyVpcEndpointLocked(region, endpointId,
                         addRouteTableIds, removeRouteTableIds, addSubnetIds, removeSubnetIds,
                         addSecurityGroupIds, removeSecurityGroupIds,
-                        policyDocument, resetPolicy, privateDnsEnabled, subnetConfigurations, ipAddressType);
+                        policyDocument, resetPolicy, privateDnsEnabled, subnetConfigurations, ipAddressType, dryRun);
             }
         }
     }
@@ -8359,7 +8423,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                                                 String policyDocument, Boolean resetPolicy,
                                                 Boolean privateDnsEnabled,
                                                 List<VpcEndpointSubnetConfiguration> subnetConfigurations,
-                                                String ipAddressType) {
+                                                String ipAddressType, boolean dryRun) {
         VpcEndpoint endpoint = getRequiredVpcEndpoint(region, endpointId);
 
         // Validate every referenced id before mutating anything, so a request naming one
@@ -8374,6 +8438,9 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             getRequiredSecurityGroup(region, securityGroupId);
         }
         validateSubnetConfigurations(region, subnetConfigurations);
+        if (dryRun) {
+            throw dryRunOperation();
+        }
 
         applyIdChanges(endpoint.getRouteTableIds(), addRouteTableIds, removeRouteTableIds);
         applyIdChanges(endpoint.getSubnetIds(), addSubnetIds, removeSubnetIds);
@@ -10259,6 +10326,38 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         return instances.get(key(region, instanceId));
     }
 
+    /** Read-only IMDS view, scoped to the registered instance's account and current attachments. */
+    Map<String, Map<String, String>> networkMetadata(Instance registered) {
+        String account = accountOrDefault(registered.getOwnerId());
+        String region = registered.getRegion();
+        if (account == null || region == null) {
+            return Map.of();
+        }
+        synchronized (attachmentTopologyLock(region)) {
+            Instance current = findInstanceForAccount(account, region, registered.getInstanceId()).orElse(null);
+            if (current == null || (current.getState() != null && "terminated".equals(current.getState().getName()))) {
+                return Map.of();
+            }
+            Map<String, Map<String, String>> result = new LinkedHashMap<>();
+            for (InstanceNetworkInterface attached : List.copyOf(current.getNetworkInterfaces())) {
+                String mac = attached.getMacAddress();
+                if (mac == null || mac.isBlank()) {
+                    continue;
+                }
+                NetworkInterface stored = getForOwner(networkInterfaces, account,
+                        key(region, attached.getNetworkInterfaceId())).orElse(null);
+                if (stored != null && (stored.getAttachment() == null
+                        || !current.getInstanceId().equals(stored.getAttachment().getInstanceId()))) {
+                    continue;
+                }
+                Subnet subnet = getForOwner(subnets, account, key(region, attached.getSubnetId())).orElse(null);
+                Vpc vpc = getForOwner(vpcs, account, key(region, attached.getVpcId())).orElse(null);
+                result.put(mac, Ec2NetworkMetadata.fields(attached, stored, subnet, vpc));
+            }
+            return result;
+        }
+    }
+
     public Instance findInstanceById(String instanceId) {
         return findInstanceById(callerAccountId(), instanceId);
     }
@@ -10306,6 +10405,11 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     void stopInstanceRoutes() {
         if (instanceRoutes != null) {
             instanceRoutes.close();
+        }
+        synchronized (this) {
+            if (peeringRouterUpdates != null) {
+                peeringRouterUpdates.shutdownNow();
+            }
         }
     }
 
@@ -11604,6 +11708,17 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     public LaunchTemplate createLaunchTemplateVersion(String region, String id, String name,
                                                       String sourceVersion, LaunchTemplateData data,
                                                       String versionDescription) {
+        return createLaunchTemplateVersion(region, id, name, sourceVersion, data, versionDescription, false);
+    }
+
+    /**
+     * As above; with {@code dryRun}, it answers DryRunOperation once the template exists and the new version passes
+     * the checks the real call makes, and adds no version, as AWS answers a dry run after refusing an unknown or
+     * malformed template (measured in us-east-1).
+     */
+    public LaunchTemplate createLaunchTemplateVersion(String region, String id, String name,
+                                                      String sourceVersion, LaunchTemplateData data,
+                                                      String versionDescription, boolean dryRun) {
         ensureDefaultResources(region);
         validateLaunchTemplateData(region, data);
         LaunchTemplate launchTemplate = findLaunchTemplate(region, id, name);
@@ -11620,6 +11735,9 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             }
             LaunchTemplateData merged = source.mergedWith(data != null ? data : new LaunchTemplateData());
             validateLaunchTemplateData(region, merged);
+            if (dryRun) {
+                throw dryRunOperation();
+            }
             launchTemplate.setLatestVersionNumber(String.valueOf(latestVersion));
             launchTemplate.setLastIssuedVersionNumber(latestVersion);
             launchTemplate.getVersions().put(String.valueOf(latestVersion), merged);
@@ -12116,18 +12234,21 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     /**
-     * {@code Owner.N} takes the aliases {@code self}, {@code amazon} and {@code aws-marketplace}
-     * beside bare account ids, while {@code imageOwnerId} is always an account id. Only
-     * {@code self} was translated, so an alias matched nothing unless an image happened to be
-     * owned by the literal string.
+     * {@code Owner.N} takes the aliases {@code self}, {@code amazon} and {@code aws-marketplace} beside
+     * bare account ids, while {@code imageOwnerId} is always an account id. An owner alias names no
+     * single account: AWS gives it to the public images of Amazon and of verified partners, Canonical's
+     * Ubuntu images among them, so it selects the images carrying it as {@code imageOwnerAlias}.
+     * Images registered in an account carry none.
      */
     private boolean matchesImageOwners(Image image, List<String> owners) {
         if (owners == null || owners.isEmpty()) {
             return true;
         }
         String ownerId = image.getOwnerId();
+        String ownerAlias = image.getImageOwnerAlias();
         return owners.contains(ownerId)
                 || (owners.contains("self") && callerAccountId().equals(ownerId))
+                || (ownerAlias != null && IMAGE_OWNER_ALIASES.contains(ownerAlias) && owners.contains(ownerAlias))
                 || (owners.contains("amazon") && AMAZON_OWNER_ID.equals(ownerId))
                 || (owners.contains("aws-marketplace") && AWS_MARKETPLACE_OWNER_ID.equals(ownerId));
     }
@@ -14540,6 +14661,27 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         return findAnyVpcEntry(region, vpcId).map(AccountAwareStorageBackend.OwnedEntry::account);
     }
 
+    /**
+     * The account holding EC2's resource of {@code type} under {@code id} in {@code region}, which a request naming
+     * that resource by its id acts on whatever account it claims: {@link #createVpcPeeringConnection} records the
+     * accepter VPC under the account holding it, whatever {@code PeerOwnerId} says. The caller's own first, as
+     * {@link #findVpcOwnerAccount} finds it, but read in place: a pre-multi-account entry is the default account's and
+     * stays where it is, as an IAM read must leave the store as it is. Empty when no account holds it, or for a type
+     * it does not answer for.
+     */
+    public Optional<String> heldAccount(String region, String type, String id) {
+        if (!"vpc".equals(type) || !(vpcs instanceof AccountAwareStorageBackend<?> rawAccountAware)) {
+            return Optional.empty();
+        }
+        @SuppressWarnings("unchecked")
+        AccountAwareStorageBackend<Vpc> accountAware = (AccountAwareStorageBackend<Vpc>) rawAccountAware;
+        String key = key(region, id);
+        List<String> holders = accountAware.scanAllAccountEntries(key::equals).stream()
+                .map(AccountAwareStorageBackend.AccountEntry::accountId).toList();
+        String caller = callerAccountId();
+        return holders.contains(caller) ? Optional.of(caller) : holders.stream().findFirst();
+    }
+
     public List<VpcPeeringConnection> describeVpcPeeringConnections(String region, List<String> ids,
                                                                      Map<String, List<String>> filters) {
         return describeVpcPeeringConnections(region, ids, filterList(filters));
@@ -14549,13 +14691,22 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                                                              List<Map.Entry<String, List<String>>> filters) {
         ensureDefaultResources(region);
         String caller = callerAccountId();
-        return allVpcPeeringConnections().stream()
-                .filter(pcx -> visibleToAccount(pcx, caller))
-                .filter(pcx -> visibleFromRegion(pcx, region))
-                .filter(pcx -> ids.isEmpty() || ids.contains(pcx.getVpcPeeringConnectionId()))
+        return visibleVpcPeeringConnections(caller, region, ids)
                 .map(pcx -> withStoredTags(pcx, caller, region))
                 .filter(pcx -> matchesFilters(pcx, filters, region))
                 .collect(Collectors.toList());
+    }
+
+    /**
+     * The peering connections {@code caller} sees from {@code region} ({@link #visibleToAccount},
+     * {@link #visibleFromRegion}), those under {@code ids} when it names any, read across every account's store.
+     */
+    private Stream<VpcPeeringConnection> visibleVpcPeeringConnections(String caller, String region,
+                                                                      Collection<String> ids) {
+        return allVpcPeeringConnections().stream()
+                .filter(pcx -> visibleToAccount(pcx, caller))
+                .filter(pcx -> visibleFromRegion(pcx, region))
+                .filter(pcx -> ids.isEmpty() || ids.contains(pcx.getVpcPeeringConnectionId()));
     }
 
     /**
@@ -14583,6 +14734,15 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     public VpcPeeringConnection acceptVpcPeeringConnection(String region, String vpcPeeringConnectionId) {
+        return acceptVpcPeeringConnection(region, vpcPeeringConnectionId, false);
+    }
+
+    /**
+     * As above; with {@code dryRun}, it answers DryRunOperation once the connection is one the caller could accept,
+     * and accepts nothing, as AWS answers a dry run after refusing an unknown connection (measured in us-east-1).
+     */
+    public VpcPeeringConnection acceptVpcPeeringConnection(String region, String vpcPeeringConnectionId,
+                                                           boolean dryRun) {
         synchronized (lockFor(vpcPeeringConnectionId)) {
             OwnedVpcPeeringConnection owned = getRequiredOwnedVpcPeeringConnection(vpcPeeringConnectionId);
             VpcPeeringConnection current = owned.pcx();
@@ -14601,8 +14761,12 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                         "VPC Peering Connection " + vpcPeeringConnectionId
                                 + " is not eligible for acceptance (state: " + code + ")", 400);
             }
+            if (dryRun) {
+                throw dryRunOperation();
+            }
             current.setStatus(new VpcPeeringConnectionStateReason("active", "Active"));
             saveVpcPeeringConnection(owned);
+            updatePeeringRouter(current);
             return current;
         }
     }
@@ -14644,6 +14808,14 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     public void deleteVpcPeeringConnection(String region, String vpcPeeringConnectionId) {
+        deleteVpcPeeringConnection(region, vpcPeeringConnectionId, false);
+    }
+
+    /**
+     * As above; with {@code dryRun}, it answers DryRunOperation once the connection is one the caller sees, and
+     * deletes nothing, as AWS answers a dry run after refusing an unknown connection (measured in us-east-1).
+     */
+    public void deleteVpcPeeringConnection(String region, String vpcPeeringConnectionId, boolean dryRun) {
         // Same lock accept/modify take: without it, delete can run between one of those loading
         // the connection and saving it back, and that unconditional save resurrects the row this
         // call just removed.
@@ -14652,8 +14824,171 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             if (!visibleToAccount(owned.pcx(), callerAccountId()) || !visibleFromRegion(owned.pcx(), region)) {
                 throw vpcPeeringConnectionNotFound(vpcPeeringConnectionId);
             }
+            if (dryRun) {
+                throw dryRunOperation();
+            }
             deleteVpcPeeringConnection(owned);
+            updatePeeringRouter(owned.pcx());
         }
+    }
+
+    // ─── VPC peering data plane ───────────────────────────────────────────────
+
+    /**
+     * The address of the router of the VPC peering connection {@code vpcPeeringConnectionId} on the network of
+     * {@code accountId}'s (any account's, when null) VPC {@code vpcId} in {@code region}, which a route to the
+     * connection goes through ({@link VpcPeeringRouters}); empty while the connection has none: it isn't active, or
+     * its VPCs can't be routed between.
+     */
+    public Optional<String> vpcPeeringRouterAddress(String vpcPeeringConnectionId, String accountId, String region,
+                                                     String vpcId) {
+        return peeringRouters == null ? Optional.empty()
+                : peeringRouters.address(vpcPeeringConnectionId, accountId, region, vpcId);
+    }
+
+    /**
+     * Brings the router of {@code pcx} to the connection's state when the update runs, off the request thread (a
+     * router is a container, and its image may first have to be built): set up while it is active, removed once it is
+     * not, or is deleted. Then the instances and EKS clusters of both VPCs whose tables route to it are programmed
+     * again, as after a change of those tables.
+     */
+    private void updatePeeringRouter(VpcPeeringConnection pcx) {
+        if (peeringRouters == null || !peeringRouters.enabled()) {
+            return;
+        }
+        String id = pcx.getVpcPeeringConnectionId();
+        try {
+            peeringRouterUpdates().execute(() -> {
+                Optional<VpcPeeringConnection> current = Optional.empty();
+                try {
+                    current = allVpcPeeringConnections().stream()
+                            .filter(candidate -> id.equals(candidate.getVpcPeeringConnectionId()))
+                            .findFirst();
+                    // A VPC deleted since gets no router: VpcPeeringRouters.retire keeps ensure off its network.
+                    Optional<PeeringSides> sides = current.filter(Ec2Service::isActive)
+                            .flatMap(Ec2Service::peeringSides)
+                            .filter(this::bothVpcsExist);
+                    if (sides.isPresent()) {
+                        peeringRouters.ensure(id, sides.get().requester(), sides.get().accepter());
+                    } else {
+                        peeringRouters.remove(id);
+                    }
+                } catch (RuntimeException e) {
+                    LOG.warnv("Could not update the router of VPC peering connection {0}: {1}", id, e.getMessage());
+                }
+                reprogramPeeringRoutes(current.orElse(pcx));
+            });
+        } catch (RejectedExecutionException e) {
+            LOG.warnv("Could not update the router of VPC peering connection {0}: {1}", id, e.getMessage());
+        }
+    }
+
+    /** Adopts the routers of the connections still active, as a previous run of Floci left them, and removes the rest. */
+    void restorePeeringRouters() {
+        if (peeringRouters == null) {
+            return;
+        }
+        Map<String, PeeringSides> active = new LinkedHashMap<>();
+        if (peeringRouters.enabled()) {
+            for (VpcPeeringConnection pcx : allVpcPeeringConnections()) {
+                if (isActive(pcx)) {
+                    peeringSides(pcx).filter(this::bothVpcsExist)
+                            .ifPresent(sides -> active.put(pcx.getVpcPeeringConnectionId(), sides));
+                }
+            }
+        }
+        peeringRouters.retainOnly(active.keySet());
+        // A router still running routes at once, at the addresses it had; each is configured again, or started again
+        // when Docker stopped it, off the startup thread, and the routes through it then programmed again.
+        active.forEach((id, sides) -> peeringRouters.restoring(id, sides.requester(), sides.accepter()));
+        allVpcPeeringConnections().stream()
+                .filter(pcx -> active.containsKey(pcx.getVpcPeeringConnectionId()))
+                .forEach(this::updatePeeringRouter);
+    }
+
+    private boolean bothVpcsExist(PeeringSides sides) {
+        return findAnyVpcEntry(sides.requester().region(), sides.requester().vpcId()).isPresent()
+                && findAnyVpcEntry(sides.accepter().region(), sides.accepter().vpcId()).isPresent();
+    }
+
+    /**
+     * Tells the route table listeners (EC2 instances, EKS clusters) of both VPCs of {@code pcx} that one of its tables
+     * routing to it changed, as the router its routes go through did; once per VPC, as they program a whole VPC.
+     */
+    private void reprogramPeeringRoutes(VpcPeeringConnection pcx) {
+        for (VpcPeeringConnectionVpcInfo side : List.of(pcx.getRequesterVpcInfo(), pcx.getAccepterVpcInfo())) {
+            if (side == null || !isSet(side.getOwnerId()) || !isSet(side.getRegion()) || !isSet(side.getVpcId())) {
+                continue;
+            }
+            try {
+                RequestScopes.runAs(side.getOwnerId(), side.getRegion(), () -> describeRouteTables(side.getOwnerId(),
+                                side.getRegion(), List.of(), Map.of("vpc-id", List.of(side.getVpcId()))).stream()
+                        .filter(table -> table.getRoutes() != null && table.getRoutes().stream()
+                                .anyMatch(route -> pcx.getVpcPeeringConnectionId()
+                                        .equals(route.getVpcPeeringConnectionId())))
+                        .findFirst()
+                        .ifPresent(table -> notifyRouteTableUpdated(side.getRegion(), table)));
+            } catch (RuntimeException e) {
+                LOG.warnv("Could not program the routes of VPC {0} to VPC peering connection {1}: {2}",
+                        side.getVpcId(), pcx.getVpcPeeringConnectionId(), e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Removes the routers joined to {@code accountId}'s VPC {@code vpcId} in {@code region}, deleted already, before
+     * its network goes, and then programs the other VPCs of their connections again.
+     */
+    private void removePeeringRoutersOf(String accountId, String region, String vpcId) {
+        if (peeringRouters == null || !peeringRouters.enabled()) {
+            return;
+        }
+        List<String> removed = peeringRouters.retire(new VpcPeeringRouters.Side(accountId, region, vpcId));
+        // The other VPC's routes to them become blackholes.
+        allVpcPeeringConnections().stream()
+                .filter(pcx -> removed.contains(pcx.getVpcPeeringConnectionId()))
+                .forEach(this::updatePeeringRouter);
+    }
+
+    private static boolean isActive(VpcPeeringConnection pcx) {
+        return pcx.getStatus() != null && "active".equals(pcx.getStatus().getCode());
+    }
+
+    private record PeeringSides(VpcPeeringRouters.Side requester, VpcPeeringRouters.Side accepter) {}
+
+    /** The requester's and the accepter's VPC of {@code pcx}, when both are known. */
+    private static Optional<PeeringSides> peeringSides(VpcPeeringConnection pcx) {
+        VpcPeeringConnectionVpcInfo requester = pcx.getRequesterVpcInfo();
+        VpcPeeringConnectionVpcInfo accepter = pcx.getAccepterVpcInfo();
+        for (VpcPeeringConnectionVpcInfo side : new VpcPeeringConnectionVpcInfo[]{requester, accepter}) {
+            if (side == null || !isSet(side.getOwnerId()) || !isSet(side.getRegion()) || !isSet(side.getVpcId())) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(new PeeringSides(
+                new VpcPeeringRouters.Side(requester.getOwnerId(), requester.getRegion(), requester.getVpcId()),
+                new VpcPeeringRouters.Side(accepter.getOwnerId(), accepter.getRegion(), accepter.getVpcId())));
+    }
+
+    private synchronized ExecutorService peeringRouterUpdates() {
+        if (peeringRouterUpdates == null) {
+            peeringRouterUpdates = Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "ec2-vpc-peering-routers");
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+        return peeringRouterUpdates;
+    }
+
+    /** Waits until the peering router updates queued so far have run; for tests. */
+    void awaitPeeringRouterUpdates() throws Exception {
+        peeringRouterUpdates().submit(() -> { }).get(120, TimeUnit.SECONDS);
+    }
+
+    /** Gives the service peering routers; for tests built without CDI. */
+    void setVpcPeeringRouters(VpcPeeringRouters peeringRouters) {
+        this.peeringRouters = peeringRouters;
     }
 
     /** A peering connection together with the account partition its storage entry lives under. */
@@ -14801,10 +15136,34 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                                        List<String> secondaryPrivateIpAddresses,
                                        String secondaryPrivateIpAddressCount,
                                        List<Tag> natGatewayTags) {
+        return createNatGateway(region, subnetId, allocationId, connectivityType, privateIpAddress,
+                secondaryAllocationIds, secondaryPrivateIpAddresses, secondaryPrivateIpAddressCount, natGatewayTags,
+                false);
+    }
+
+    /**
+     * As above; with {@code dryRun}, it answers DryRunOperation once the subnet and every Elastic IP the request
+     * names exist, and creates nothing. That is all AWS checks on a dry run (measured in us-east-1): an Elastic IP on
+     * a private gateway, a secondary address count out of range or on a public gateway, and a private address outside
+     * the subnet are answered with DryRunOperation too.
+     */
+    public NatGateway createNatGateway(String region, String subnetId, String allocationId,
+                                       String connectivityType, String privateIpAddress,
+                                       List<String> secondaryAllocationIds,
+                                       List<String> secondaryPrivateIpAddresses,
+                                       String secondaryPrivateIpAddressCount,
+                                       List<Tag> natGatewayTags, boolean dryRun) {
         ensureDefaultResources(region);
         Subnet subnet = requireSubnet(region, subnetId);
         boolean privateGateway = "private".equalsIgnoreCase(connectivityType);
         List<String> secondaryEips = secondaryAllocationIds == null ? List.of() : secondaryAllocationIds;
+        if (dryRun) {
+            if (isSet(allocationId)) {
+                getRequiredAddress(region, allocationId);
+            }
+            secondaryEips.forEach(id -> getRequiredAddress(region, id));
+            throw dryRunOperation();
+        }
         if (privateGateway && (isSet(allocationId) || !secondaryEips.isEmpty())) {
             // A private NAT gateway has no route to the internet and so nothing to attach an
             // Elastic IP to. Accepting the pair would have the response report a public address
@@ -17486,12 +17845,22 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      * The resources of {@code type} EC2 holds for the caller under {@code ids}, keyed by id, as its Describe operation
      * answers them, which the IAM condition keys the request-resources table reads from a resource's members are
      * valued from: a network interface of any kind, stored, held by an instance or owned by an endpoint or a NAT
-     * gateway. All of them come from one pass over the stores, so a request naming many costs no more lookups than one
-     * naming a single resource. Empty for a type it does not answer for. An id it holds nothing under is absent, and
-     * the request fails on it. Reads only: it creates no default resources.
+     * gateway, and a peering connection the caller is a party to, seen from the Region of either side. All of them
+     * come from one pass over the stores, so a request naming many costs no more lookups than one naming a single
+     * resource. Empty for a type it does not answer for. An id it holds nothing under is absent, and the request fails
+     * on it. Reads only: it creates no default resources.
      */
     public Map<String, Object> heldResources(String region, String type, Collection<String> ids) {
-        if (!"network-interface".equals(type) || ids.isEmpty()) {
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        if ("vpc-peering-connection".equals(type)) {
+            Map<String, Object> held = new HashMap<>();
+            visibleVpcPeeringConnections(callerAccountId(), region, ids)
+                    .forEach(pcx -> held.put(pcx.getVpcPeeringConnectionId(), pcx));
+            return held;
+        }
+        if (!"network-interface".equals(type)) {
             return Map.of();
         }
         // The id filter rather than the id list: a filter leaves out what it does not match, where an id the store
