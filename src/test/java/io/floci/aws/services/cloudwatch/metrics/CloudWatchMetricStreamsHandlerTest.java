@@ -3,10 +3,10 @@ package io.floci.aws.services.cloudwatch.metrics;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.cloudwatch.dashboards.CloudWatchDashboardsService;
 import io.floci.aws.services.cloudwatch.metricstreams.CloudWatchMetricStreamsService;
 import io.floci.aws.services.cloudwatch.metricstreams.model.MetricStream;
+import io.floci.core.storage.InMemoryStorage;
 import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
@@ -133,6 +133,37 @@ class CloudWatchMetricStreamsHandlerTest {
         assertEquals(1, streamsService.listMetricStreams(REGION).size());
     }
 
+    /**
+     * The Query protocol has no JSON "Names" key to be entirely absent from; it is the request
+     * having none of "Names" or "Names.member.N" at all, which {@code parseNames} must still tell
+     * apart from an explicit empty list.
+     */
+    @Test
+    void queryStartAndStopRefuseAbsentNamesAndChangeNothing() {
+        query("PutMetricStream", putParams("stream-f"));
+
+        for (String op : List.of("StopMetricStreams", "StartMetricStreams")) {
+            AwsException e = assertThrows(AwsException.class,
+                    () -> queryHandler.handle(op, new MultivaluedHashMap<>(), REGION));
+            assertEquals("ValidationError", e.getErrorCode());
+            assertEquals(MetricStream.STATE_RUNNING, streamsService.getMetricStream("stream-f", REGION).getState());
+        }
+    }
+
+    /** AwsQueryLists reads every numbered member in order, with no stop at a gap; Names must too. */
+    @Test
+    void queryStartAndStopReadEveryNameAcrossAGapInTheNumbering() {
+        query("PutMetricStream", putParams("gap-a"));
+        query("PutMetricStream", putParams("gap-b"));
+
+        MultivaluedMap<String, String> names = new MultivaluedHashMap<>();
+        names.add("Names.member.1", "gap-a");
+        names.add("Names.member.3", "gap-b");
+        assertTrue(query("StopMetricStreams", names).contains("<StopMetricStreamsResult"));
+        assertEquals(MetricStream.STATE_STOPPED, streamsService.getMetricStream("gap-a", REGION).getState());
+        assertEquals(MetricStream.STATE_STOPPED, streamsService.getMetricStream("gap-b", REGION).getState());
+    }
+
     @Test
     void bothProtocolsPageTheListWithMaxResultsAndNextToken() throws Exception {
         query("PutMetricStream", putParams("page-a"));
@@ -237,5 +268,20 @@ class CloudWatchMetricStreamsHandlerTest {
 
         jsonHandler.handle("DeleteMetricStream", MAPPER.readTree("{\"Name\": \"json-stream\"}"), REGION);
         assertTrue(streamsService.listMetricStreams(REGION).isEmpty());
+    }
+
+    @Test
+    void jsonStartAndStopRefuseANonStringNameAndChangeNothing() throws Exception {
+        query("PutMetricStream", putParams("ops"));
+        for (String op : List.of("StopMetricStreams", "StartMetricStreams")) {
+            for (String body : List.of("{\"Names\": [\"ops\", 123]}", "{\"Names\": [\"ops\", null]}")) {
+                AwsException e = assertThrows(AwsException.class,
+                        () -> jsonHandler.handle(op, MAPPER.readTree(body), REGION));
+                assertEquals("SerializationException", e.getErrorCode());
+                assertEquals(400, e.getHttpStatus());
+                assertEquals("Names members must be strings", e.getMessage());
+                assertEquals(MetricStream.STATE_RUNNING, streamsService.getMetricStream("ops", REGION).getState());
+            }
+        }
     }
 }

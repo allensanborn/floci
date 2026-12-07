@@ -935,13 +935,24 @@ public class CloudWatchMetricsJsonHandler {
     }
 
     private Response handleStartMetricStreams(JsonNode request, String region) {
-        metricStreamsService.startMetricStreams(parseNamesJson(request.path("Names")), region);
+        metricStreamsAsException(() -> metricStreamsService.startMetricStreams(parseNamesJson(request.path("Names")), region));
         return Response.ok(objectMapper.createObjectNode()).build();
     }
 
     private Response handleStopMetricStreams(JsonNode request, String region) {
-        metricStreamsService.stopMetricStreams(parseNamesJson(request.path("Names")), region);
+        metricStreamsAsException(() -> metricStreamsService.stopMetricStreams(parseNamesJson(request.path("Names")), region));
         return Response.ok(objectMapper.createObjectNode()).build();
+    }
+
+    /** The service speaks the Query protocol's ValidationError; JSON and CBOR bodies name it ValidationException. */
+    private static void metricStreamsAsException(Runnable call) {
+        try {
+            call.run();
+        } catch (AwsException e) {
+            throw "ValidationError".equals(e.getErrorCode())
+                    ? CloudWatchMetricsException.validationError(e)
+                    : e;
+        }
     }
 
     private Response handleGetOTelEnrichment(String region) {
@@ -1042,10 +1053,20 @@ public class CloudWatchMetricsJsonHandler {
                 : JsonBooleanCoercion.fromJson(value, "NUMBER_VALUE can not be converted to a Boolean");
     }
 
+    /** Null when Names is absent, so the service can refuse it while accepting an empty list. */
     private List<String> parseNamesJson(JsonNode node) {
+        if (node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        if (!node.isArray()) {
+            throw new AwsException("SerializationException", "Names must be an array", 400);
+        }
         List<String> names = new ArrayList<>();
-        if (node.isArray()) {
-            node.forEach(n -> names.add(JsonNodes.asText(n)));
+        for (JsonNode n : node) {
+            if (!n.isString()) {
+                throw new AwsException("SerializationException", "Names members must be strings", 400);
+            }
+            names.add(n.asString());
         }
         return names;
     }
