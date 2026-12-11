@@ -9355,23 +9355,47 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         deleteSecurityGroup(region, groupId, null, false);
     }
 
-    public String deleteSecurityGroup(String region, String groupId, String groupName, boolean dryRun) {
+    /** The group id a request names by GroupId, or by GroupName within the default VPC. */
+    private String resolveGroupId(String region, String groupId, String groupName) {
+        if (groupId != null && !groupId.isBlank()) {
+            return groupId;
+        }
+        Vpc defaultVpc = vpcs.scan(k -> k.startsWith(region + "::")).stream()
+                .filter(Vpc::isDefault).findFirst().orElseThrow(() ->
+                        new AwsException("VPCIdNotSpecified", "No default VPC for this user", 400));
+        return securityGroups.scan(k -> k.startsWith(region + "::")).stream()
+                .filter(group -> defaultVpc.getVpcId().equals(group.getVpcId())
+                        && groupName.equals(group.getGroupName()))
+                .map(SecurityGroup::getGroupId).findFirst().orElseThrow(() ->
+                        new AwsException("InvalidGroup.NotFound",
+                                "The security group '" + groupName + "' does not exist in the default VPC", 400));
+    }
+
+    /** The group a request names by GroupId or GroupName; MissingParameter when it names neither. */
+    public String requireGroupId(String region, String groupId, String groupName) {
         if ((groupId == null || groupId.isBlank()) && (groupName == null || groupName.isBlank())) {
             throw new AwsException("MissingParameter", "The request must contain GroupId or GroupName", 400);
         }
         ensureDefaultResources(region);
-        String selectedId = groupId;
-        if (selectedId == null || selectedId.isBlank()) {
-            Vpc defaultVpc = vpcs.scan(k -> k.startsWith(region + "::")).stream()
-                    .filter(Vpc::isDefault).findFirst().orElseThrow(() ->
-                            new AwsException("VPCIdNotSpecified", "No default VPC for this user", 400));
-            selectedId = securityGroups.scan(k -> k.startsWith(region + "::")).stream()
-                    .filter(group -> defaultVpc.getVpcId().equals(group.getVpcId())
-                            && groupName.equals(group.getGroupName()))
-                    .map(SecurityGroup::getGroupId).findFirst().orElseThrow(() ->
-                            new AwsException("InvalidGroup.NotFound",
-                                    "The security group '" + groupName + "' does not exist in the default VPC", 400));
+        return resolveGroupId(region, groupId, groupName);
+    }
+
+    public void updateSecurityGroupRuleDescriptionsByIds(String region, String groupId, String groupName,
+                                                         List<Map<String, String>> ruleUpdates, boolean egress) {
+        String id = requireGroupId(region, groupId, groupName);
+        for (Map<String, String> update : ruleUpdates) {
+            String ruleId = update.get("SecurityGroupRuleId");
+            SecurityGroupRule rule = securityGroupRules.get(key(region, ruleId)).orElse(null);
+            if (rule != null && rule.isEgress() != egress) {
+                throw new AwsException("InvalidSecurityGroupRuleId.NotFound",
+                        "The security group rule ID '" + ruleId + "' does not exist", 400);
+            }
         }
+        modifySecurityGroupRules(region, id, ruleUpdates, false, true);
+    }
+
+    public String deleteSecurityGroup(String region, String groupId, String groupName, boolean dryRun) {
+        String selectedId = requireGroupId(region, groupId, groupName);
         synchronized (attachmentTopologyLock(region)) {
             synchronized (lockFor(key(region, selectedId))) {
                 SecurityGroup selected = getRequiredSecurityGroup(region, selectedId);
@@ -9458,10 +9482,13 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 requireSecurityGroupRuleQuota(region, sg.getIpPermissions(), permissions);
                 List<IpPermission> next = new ArrayList<>(sg.getIpPermissions());
                 for (IpPermission perm : permissions) {
+                    canonicalize(perm);
                     resolveGroupReferences(region, sg.getVpcId(), perm);
                     next.add(perm);
-                    rules.addAll(createRules(region, groupId, perm, false));
+                    rules.addAll(buildRules(groupId, perm, false));
                 }
+                rejectDuplicates(region, groupId, rules, false);
+                rules.forEach(rule -> securityGroupRules.put(key(region, rule.getSecurityGroupRuleId()), rule));
                 sg.setIpPermissions(next);
                 securityGroups.put(key(region, groupId), sg);
             }
@@ -9492,10 +9519,13 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 requireSecurityGroupRuleQuota(region, sg.getIpPermissionsEgress(), permissions);
                 List<IpPermission> next = new ArrayList<>(sg.getIpPermissionsEgress());
                 for (IpPermission perm : permissions) {
+                    canonicalize(perm);
                     resolveGroupReferences(region, sg.getVpcId(), perm);
                     next.add(perm);
-                    rules.addAll(createRules(region, groupId, perm, true));
+                    rules.addAll(buildRules(groupId, perm, true));
                 }
+                rejectDuplicates(region, groupId, rules, true);
+                rules.forEach(rule -> securityGroupRules.put(key(region, rule.getSecurityGroupRuleId()), rule));
                 sg.setIpPermissionsEgress(next);
                 securityGroups.put(key(region, groupId), sg);
             }
@@ -9596,6 +9626,12 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      * permission.
      */
     private List<SecurityGroupRule> createRules(String region, String groupId, IpPermission perm, boolean egress) {
+        List<SecurityGroupRule> rules = buildRules(groupId, perm, egress);
+        rules.forEach(rule -> securityGroupRules.put(key(region, rule.getSecurityGroupRuleId()), rule));
+        return rules;
+    }
+
+    private List<SecurityGroupRule> buildRules(String groupId, IpPermission perm, boolean egress) {
         List<SecurityGroupRule> rules = new ArrayList<>();
         if (perm.getIpRanges() != null) {
             for (IpRange range : perm.getIpRanges()) {
@@ -9637,9 +9673,6 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         if (rules.isEmpty()) {
             rules.add(newRule(groupId, perm, egress));
         }
-        for (SecurityGroupRule rule : rules) {
-            securityGroupRules.put(key(region, rule.getSecurityGroupRuleId()), rule);
-        }
         return rules;
     }
 
@@ -9665,9 +9698,98 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         rule.setGroupOwnerId(callerAccountId());
         rule.setEgress(egress);
         rule.setIpProtocol(perm.getIpProtocol());
-        rule.setFromPort(perm.getFromPort());
-        rule.setToPort(perm.getToPort());
+        // AWS reports "all traffic" with ports -1 on a rule, while the group's permission carries none.
+        boolean all = carriesNoPorts(perm.getIpProtocol());
+        rule.setFromPort(all ? Integer.valueOf(-1) : perm.getFromPort());
+        rule.setToPort(all ? Integer.valueOf(-1) : perm.getToPort());
         return rule;
+    }
+
+    /**
+     * Stores a permission the way AWS does: the protocol keyword folded to one canonical form
+     * ("all" and "-1" alike, "TCP" as tcp) and "all traffic" without ports. Every reader then
+     * compares stored values directly.
+     */
+    public static void canonicalize(IpPermission perm) {
+        // Names fold in case and "all" becomes -1; a protocol number stays as written, as on AWS.
+        String protocol = perm.getIpProtocol() == null ? null : perm.getIpProtocol().toLowerCase(Locale.ROOT);
+        perm.setIpProtocol("all".equals(protocol) ? "-1" : protocol);
+        if (carriesNoPorts(perm.getIpProtocol())) {
+            perm.setFromPort(null);
+            perm.setToPort(null);
+        }
+    }
+
+    /** All traffic and every numbered protocol but tcp, udp, icmp and icmpv6 are stored without ports, as on AWS. */
+    private static boolean carriesNoPorts(String protocol) {
+        return switch (String.valueOf(SecurityGroupPolicy.normalizeProtocol(protocol))) {
+            case "tcp", "udp", "icmp", "icmpv6", "null" -> false;
+            default -> true;
+        };
+    }
+
+    /** Identity of a rule within one group and direction: protocol, ports and its one source. */
+    private static String ruleKey(SecurityGroupRule r) {
+        boolean all = carriesNoPorts(r.getIpProtocol());
+        ReferencedSecurityGroup ref = r.getReferencedGroupInfo();
+        // 6 and tcp name the same protocol, so they share a key even though each is stored as written.
+        return Arrays.asList(SecurityGroupPolicy.normalizeProtocol(r.getIpProtocol()), all ? Integer.valueOf(-1) : r.getFromPort(),
+                all ? Integer.valueOf(-1) : r.getToPort(),
+                r.getCidrIpv4(), r.getCidrIpv6(), r.getPrefixListId(),
+                ref == null ? null : ref.getGroupId(), ref == null ? null : ref.getUserId()).toString();
+    }
+
+    private static boolean sameProtocol(String a, String b) {
+        return Objects.equals(SecurityGroupPolicy.normalizeProtocol(a), SecurityGroupPolicy.normalizeProtocol(b));
+    }
+
+    /**
+     * The rule a previous provisioning recorded, if it still holds exactly what {@code perm} (one
+     * source) would create in its group, so an identical re-provision can keep it instead of
+     * tripping the duplicate check. Descriptions are not part of a rule's identity.
+     */
+    public Optional<SecurityGroupRule> unchangedRule(String region, String ruleId, String groupId, IpPermission perm) {
+        canonicalize(perm);
+        // Stored rules carry the resolved owner, so the candidate must be resolved the same way to compare.
+        SecurityGroup sg = getRequiredSecurityGroup(region, groupId);
+        resolveGroupReferences(region, sg.getVpcId(), perm);
+        return securityGroupRules.get(key(region, ruleId))
+                .filter(prev -> groupId.equals(prev.getGroupId()))
+                // A record whose permission the group dropped is not held, so it must be authorized again.
+                .filter(prev -> findRecordedPermission(
+                        prev.isEgress() ? sg.getIpPermissionsEgress() : sg.getIpPermissions(), prev) != null)
+                .filter(prev -> buildRules(groupId, perm, prev.isEgress()).stream()
+                        .allMatch(n -> ruleKey(n).equals(ruleKey(prev))));
+    }
+
+    private List<SecurityGroupRule> heldRules(String region, String groupId, boolean egress) {
+        SecurityGroup sg = getRequiredSecurityGroup(region, groupId);
+        List<IpPermission> carried = egress ? sg.getIpPermissionsEgress() : sg.getIpPermissions();
+        // A record whose permission the group dropped (a revoke from before records went with it) is not held.
+        return securityGroupRules.scan(k -> k.startsWith(region + "::")).stream()
+                .filter(r -> groupId.equals(r.getGroupId()) && r.isEgress() == egress
+                        && findRecordedPermission(carried, r) != null).toList();
+    }
+
+    private void rejectDuplicates(String region, String groupId, List<SecurityGroupRule> added, boolean egress) {
+        Set<String> held = heldRules(region, groupId, egress).stream()
+                .map(Ec2Service::ruleKey).collect(Collectors.toCollection(HashSet::new));
+        for (SecurityGroupRule rule : added) {
+            if (!held.add(ruleKey(rule))) {
+                ReferencedSecurityGroup ref = rule.getReferencedGroupInfo();
+                String peer = Stream.of(rule.getCidrIpv4(), rule.getCidrIpv6(), rule.getPrefixListId(),
+                        ref == null ? null : ref.getGroupId()).filter(Objects::nonNull).findFirst().orElse("");
+                String shape = "-1".equals(rule.getIpProtocol()) ? "ALL"
+                        : String.valueOf(rule.getIpProtocol()).toUpperCase(Locale.ROOT)
+                                + (carriesNoPorts(rule.getIpProtocol()) ? ""
+                                        : (isIcmpProtocol(rule.getIpProtocol()) ? ", type: " : ", from port: ")
+                                                + rule.getFromPort()
+                                                + (isIcmpProtocol(rule.getIpProtocol()) ? ", code: " : ", to port: ")
+                                                + rule.getToPort());
+                throw new AwsException("InvalidPermission.Duplicate",
+                        "the specified rule \"peer: " + peer + ", " + shape + ", ALLOW\" already exists", 400);
+            }
+        }
     }
 
     /**
@@ -9698,79 +9820,108 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         }
     }
 
-    public void revokeSecurityGroupIngress(String region, String groupId, List<IpPermission> permissions) {
-        revokeSecurityGroupIngress(region, groupId, permissions, false);
+    public List<SecurityGroupRule> revokeSecurityGroupIngress(String region, String groupId, List<IpPermission> permissions) {
+        return revokeSecurityGroupIngress(region, groupId, permissions, false);
     }
 
     /**
      * As above; with {@code dryRun} the group must exist, and the request is then answered with DryRunOperation,
      * no rule removed.
      */
-    public void revokeSecurityGroupIngress(String region, String groupId, List<IpPermission> permissions,
+    public List<SecurityGroupRule> revokeSecurityGroupIngress(String region, String groupId, List<IpPermission> permissions,
                                          boolean dryRun) {
         ensureDefaultResources(region);
+        List<SecurityGroupRule> revoked;
         synchronized (lockFor(key(region, groupId))) {
-            SecurityGroup sg = getRequiredSecurityGroup(region, groupId);
             if (dryRun) {
+                getRequiredSecurityGroup(region, groupId);
                 throw dryRunOperation();
             }
-            // Authorize stores a group reference by id, so a revoke naming it by name alone has to
-            // resolve the same way before the sources can be compared.
-            for (IpPermission perm : permissions) {
-                resolveGroupReferences(region, sg.getVpcId(), perm);
-            }
-            List<IpPermission> next = revokeSources(new ArrayList<>(sg.getIpPermissions()), permissions);
-            sg.setIpPermissions(next);
-            securityGroups.put(key(region, groupId), sg);
+            revoked = revokePermissions(region, groupId, permissions, false);
         }
         reconcilePublishedPortsForGroup(region, groupId);
+        return revoked;
     }
 
-    public void revokeSecurityGroupEgress(String region, String groupId, List<IpPermission> permissions) {
-        revokeSecurityGroupEgress(region, groupId, permissions, false);
+    public List<SecurityGroupRule> revokeSecurityGroupEgress(String region, String groupId, List<IpPermission> permissions) {
+        return revokeSecurityGroupEgress(region, groupId, permissions, false);
     }
 
     /**
      * As above; with {@code dryRun} the group must exist, and the request is then answered with DryRunOperation,
      * no rule removed.
      */
-    public void revokeSecurityGroupEgress(String region, String groupId, List<IpPermission> permissions,
+    public List<SecurityGroupRule> revokeSecurityGroupEgress(String region, String groupId, List<IpPermission> permissions,
                                          boolean dryRun) {
         ensureDefaultResources(region);
+        List<SecurityGroupRule> revoked;
         synchronized (lockFor(key(region, groupId))) {
-            SecurityGroup sg = getRequiredSecurityGroup(region, groupId);
             if (dryRun) {
+                getRequiredSecurityGroup(region, groupId);
                 throw dryRunOperation();
             }
-            for (IpPermission perm : permissions) {
-                resolveGroupReferences(region, sg.getVpcId(), perm);
-            }
-            List<IpPermission> next = revokeSources(new ArrayList<>(sg.getIpPermissionsEgress()), permissions);
-            sg.setIpPermissionsEgress(next);
-            securityGroups.put(key(region, groupId), sg);
+            revoked = revokePermissions(region, groupId, permissions, true);
         }
         reconcileFirewallPolicies(region);
+        return revoked;
+    }
+
+    /**
+     * Resolves each requested permission to the stored rules it names and removes them. A rule the
+     * group does not hold is an {@code InvalidPermission.NotFound}, except in the default VPC where
+     * AWS forgives it (and reports it as unknown; Floci does not echo those). A permission naming no
+     * source revokes every rule sharing its protocol and ports. Callers hold the group lock.
+     */
+    private List<SecurityGroupRule> revokePermissions(String region, String groupId,
+                                                      List<IpPermission> permissions, boolean egress) {
+        SecurityGroup sg = getRequiredSecurityGroup(region, groupId);
+        List<SecurityGroupRule> held = heldRules(region, groupId, egress);
+        Map<String, SecurityGroupRule> revoked = new LinkedHashMap<>();
+        boolean unknown = false;
+        for (IpPermission perm : permissions) {
+            canonicalize(perm);
+            resolveGroupReferences(region, sg.getVpcId(), perm);
+            // A sourceless permission still builds one sourceless rule, which carries the shape to match.
+            SecurityGroupRule shape = newRule(groupId, perm, egress);
+            List<SecurityGroupRule> named = hasSources(perm) ? buildRules(groupId, perm, egress) : List.of();
+            List<SecurityGroupRule> matches = named.isEmpty()
+                    ? held.stream().filter(r -> sameProtocol(r.getIpProtocol(), shape.getIpProtocol())
+                            && (carriesNoPorts(shape.getIpProtocol())
+                                    || Objects.equals(r.getFromPort(), shape.getFromPort())
+                                            && Objects.equals(r.getToPort(), shape.getToPort()))).toList()
+                    : named.stream().map(n -> held.stream()
+                            .filter(r -> ruleKey(r).equals(ruleKey(n))).findFirst().orElse(null))
+                            .filter(Objects::nonNull).toList();
+            unknown |= matches.size() < Math.max(1, named.size());
+            matches.forEach(r -> revoked.put(r.getSecurityGroupRuleId(), r));
+        }
+        if (unknown && !getRequiredVpc(region, sg.getVpcId()).isDefault()) {
+            throw new AwsException("InvalidPermission.NotFound",
+                    "The specified rule does not exist in this security group.", 400);
+        }
+        revoked.values().forEach(r -> removeRuleFromGroup(region, r));
+        return new ArrayList<>(revoked.values());
     }
 
     /**
      * Revokes rules named by their {@code sgr-} ids ({@code SecurityGroupRuleId.N}). Every id must
      * name a rule of the group in the requested direction before any is removed.
      */
-    public void revokeSecurityGroupRulesByIds(String region, String groupId, List<String> ruleIds,
+    public List<SecurityGroupRule> revokeSecurityGroupRulesByIds(String region, String groupId, List<String> ruleIds,
                                               boolean egress) {
-        revokeSecurityGroupRulesByIds(region, groupId, ruleIds, egress, false);
+        return revokeSecurityGroupRulesByIds(region, groupId, ruleIds, egress, false);
     }
 
     /**
      * As above; with {@code dryRun} every id must name a rule of the group in the requested direction, and the
      * request is then answered with DryRunOperation, no rule removed.
      */
-    public void revokeSecurityGroupRulesByIds(String region, String groupId, List<String> ruleIds,
+    public List<SecurityGroupRule> revokeSecurityGroupRulesByIds(String region, String groupId, List<String> ruleIds,
                                               boolean egress, boolean dryRun) {
         ensureDefaultResources(region);
         getRequiredSecurityGroup(region, groupId);
+        List<SecurityGroupRule> rules = new ArrayList<>();
         synchronized (lockFor(key(region, groupId))) {
-            List<SecurityGroupRule> rules = new ArrayList<>();
             for (String ruleId : ruleIds) {
                 SecurityGroupRule rule = securityGroupRules.get(key(region, ruleId)).orElse(null);
                 if (rule == null || !groupId.equals(rule.getGroupId()) || rule.isEgress() != egress) {
@@ -9787,6 +9938,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             }
         }
         reconcileAfterRuleRemoval(region, groupId, egress);
+        return rules;
     }
 
     /**
@@ -9813,6 +9965,31 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         }
         reconcileAfterRuleRemoval(region, groupId, rule.isEgress());
         return true;
+    }
+
+    /**
+     * Retires the rule a re-provision replaced, after its successor was authorized. A predecessor that
+     * names the same permission is a record the group no longer held, so only the record goes:
+     * revoking it would take the successor's permission with it.
+     */
+    public void deleteSupersededRule(String region, String previousRuleId, SecurityGroupRule successor) {
+        // The key has no group or direction, so a rule moved to another group or flipped direction
+        // still holds its old permission and must be revoked.
+        boolean samePermission = false;
+        String groupId = successor.getGroupId();
+        if (groupId != null) {
+            synchronized (lockFor(key(region, groupId))) {
+                SecurityGroupRule prev = securityGroupRules.get(key(region, previousRuleId)).orElse(null);
+                samePermission = prev != null && groupId.equals(prev.getGroupId())
+                        && prev.isEgress() == successor.isEgress() && ruleKey(prev).equals(ruleKey(successor));
+                if (samePermission) {
+                    securityGroupRules.delete(key(region, previousRuleId));
+                }
+            }
+        }
+        if (!samePermission) {
+            deleteSecurityGroupRule(region, previousRuleId);
+        }
     }
 
     /** Deletes the rule record and its peer in the group's permissions. Callers hold the group lock. */
@@ -9861,9 +10038,10 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     /** Locates a source while the caller holds the group lock through its subsequent mutation. */
     private RecordedPermission findRecordedPermission(List<IpPermission> permissions, SecurityGroupRule rule) {
         for (IpPermission permission : permissions) {
-            if (!Objects.equals(permission.getIpProtocol(), rule.getIpProtocol())
-                    || !Objects.equals(permission.getFromPort(), rule.getFromPort())
-                    || !Objects.equals(permission.getToPort(), rule.getToPort())) {
+            boolean all = carriesNoPorts(rule.getIpProtocol());
+            if (!sameProtocol(permission.getIpProtocol(), rule.getIpProtocol())
+                    || !all && (!Objects.equals(permission.getFromPort(), rule.getFromPort())
+                            || !Objects.equals(permission.getToPort(), rule.getToPort()))) {
                 continue;
             }
             if (rule.getCidrIpv6() != null) {
@@ -9938,50 +10116,6 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         return sg;
     }
 
-    /**
-     * Revocation is scoped to the sources it names, as on AWS: revoking one source leaves other
-     * permissions sharing the same protocol and ports in place, and a permission that names
-     * several sources loses only those revoked. A request naming no source at all still removes
-     * the whole matching permission, which is how a bare protocol/port revoke behaves.
-     *
-     * <p>Returns the permissions that remain.
-     */
-    private List<IpPermission> revokeSources(List<IpPermission> existing, List<IpPermission> toRemove) {
-        // A caller can pass permissions stored on the group. Freeze all removal criteria before
-        // mutating any of them; an emptied source list otherwise becomes a wildcard for later rules.
-        List<IpPermission> removals = toRemove.stream().map(Ec2Service::copyPermissionSources).toList();
-        List<IpPermission> remaining = new ArrayList<>();
-        for (IpPermission perm : existing) {
-            boolean dropWholePermission = false;
-            boolean hadSources = hasSources(perm);
-            for (IpPermission removal : removals) {
-                if (!sameProtocolAndPorts(perm, removal)) {
-                    continue;
-                }
-                if (!hasSources(removal)) {
-                    dropWholePermission = true;
-                    break;
-                }
-                List<String> cidrs = removal.getIpRanges().stream().map(IpRange::getCidrIp).toList();
-                List<String> cidrsV6 = removal.getIpv6Ranges().stream().map(Ipv6Range::getCidrIpv6).toList();
-                List<String> lists = removal.getPrefixListIds().stream()
-                        .map(PrefixListId::getPrefixListId).toList();
-                List<String> groups = removal.getUserIdGroupPairs().stream()
-                        .map(UserIdGroupPair::getGroupId).toList();
-                perm.getIpRanges().removeIf(e -> cidrs.contains(e.getCidrIp()));
-                perm.getIpv6Ranges().removeIf(e -> cidrsV6.contains(e.getCidrIpv6()));
-                perm.getPrefixListIds().removeIf(e -> lists.contains(e.getPrefixListId()));
-                perm.getUserIdGroupPairs().removeIf(e -> groups.contains(e.getGroupId()));
-            }
-            // A permission that had sources and has lost them all is gone; one that never had any
-            // survives unless a sourceless revoke named it.
-            if (!dropWholePermission && (!hadSources || hasSources(perm))) {
-                remaining.add(perm);
-            }
-        }
-        return remaining;
-    }
-
     private static IpPermission copyPermissionSources(IpPermission permission) {
         IpPermission copy = new IpPermission();
         copy.setIpProtocol(permission.getIpProtocol());
@@ -9992,17 +10126,6 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         copy.setPrefixListIds(new ArrayList<>(permission.getPrefixListIds()));
         copy.setUserIdGroupPairs(new ArrayList<>(permission.getUserIdGroupPairs()));
         return copy;
-    }
-
-    private boolean sameProtocolAndPorts(IpPermission a, IpPermission b) {
-        String protocol = SecurityGroupPolicy.normalizeProtocol(a.getIpProtocol());
-        if (!Objects.equals(protocol, SecurityGroupPolicy.normalizeProtocol(b.getIpProtocol()))) {
-            return false;
-        }
-        // "All traffic" has no ports, and AWS ignores any a request names: Terraform's
-        // aws_security_group revokes the default egress rule as -1 with FromPort=0, ToPort=0.
-        return "-1".equals(protocol)
-                || (Objects.equals(a.getFromPort(), b.getFromPort()) && Objects.equals(a.getToPort(), b.getToPort()));
     }
 
     private boolean hasSources(IpPermission perm) {
@@ -10029,11 +10152,17 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      */
     public void modifySecurityGroupRules(String region, String groupId, List<Map<String, String>> ruleUpdates,
                                          boolean dryRun) {
+        modifySecurityGroupRules(region, groupId, ruleUpdates, dryRun, false);
+    }
+
+    /** {@code clearOmitted}: an update without Description clears it (UpdateSecurityGroupRuleDescriptions), else keeps it. */
+    private void modifySecurityGroupRules(String region, String groupId, List<Map<String, String>> ruleUpdates,
+                                          boolean dryRun, boolean clearOmitted) {
         ensureDefaultResources(region);
         synchronized (attachmentTopologyLock(region)) {
             synchronized (lockFor(key(region, groupId))) {
                 SecurityGroup group = getRequiredSecurityGroup(region, groupId);
-                List<RuleDescriptionUpdate> updates = requireRuleDescriptionUpdates(region, groupId, ruleUpdates);
+                List<RuleDescriptionUpdate> updates = requireRuleDescriptionUpdates(region, groupId, ruleUpdates, clearOmitted);
                 if (dryRun) {
                     throw dryRunOperation();
                 }
@@ -10051,7 +10180,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     private List<RuleDescriptionUpdate> requireRuleDescriptionUpdates(String region, String groupId,
-                                                                    List<Map<String, String>> ruleUpdates) {
+                                                                    List<Map<String, String>> ruleUpdates,
+                                                                    boolean clearOmitted) {
         List<RuleDescriptionUpdate> updates = new ArrayList<>();
         for (Map<String, String> update : ruleUpdates) {
             String ruleId = update.get("SecurityGroupRuleId");
@@ -10061,7 +10191,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                         "The security group rule ID '" + ruleId + "' does not exist", 400);
             }
             String description = update.get("Description");
-            if (description != null) {
+            if (description != null || clearOmitted) {
                 updates.add(new RuleDescriptionUpdate(rule, description));
             }
         }
@@ -10079,13 +10209,55 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     public void updateSecurityGroupRuleDescriptionsIngress(String region, String groupId, List<IpPermission> permissions) {
-        ensureDefaultResources(region);
-        // no-op for mock
+        updateRuleDescriptions(region, groupId, permissions, false);
     }
 
     public void updateSecurityGroupRuleDescriptionsEgress(String region, String groupId, List<IpPermission> permissions) {
+        updateRuleDescriptions(region, groupId, permissions, true);
+    }
+
+    /** Sets the description of each rule a permission names, on the rule record and on the group's permission. */
+    private void updateRuleDescriptions(String region, String groupId, List<IpPermission> permissions, boolean egress) {
         ensureDefaultResources(region);
-        // no-op for mock
+        synchronized (lockFor(key(region, groupId))) {
+            SecurityGroup sg = getRequiredSecurityGroup(region, groupId);
+            List<SecurityGroupRule> held = heldRules(region, groupId, egress);
+            List<IpPermission> perms = egress ? sg.getIpPermissionsEgress() : sg.getIpPermissions();
+            for (IpPermission perm : permissions) {
+                canonicalize(perm);
+                resolveGroupReferences(region, sg.getVpcId(), perm);
+                for (SecurityGroupRule named : buildRules(groupId, perm, egress)) {
+                    SecurityGroupRule rule = held.stream().filter(r -> ruleKey(r).equals(ruleKey(named)))
+                            .findFirst().orElseThrow(() -> new AwsException("InvalidPermission.NotFound",
+                                    "The specified rule does not exist in this security group.", 400));
+                    rule.setDescription(named.getDescription());
+                    securityGroupRules.put(key(region, rule.getSecurityGroupRuleId()), rule);
+                    describeRecordedPeer(perms, rule);
+                }
+            }
+            securityGroups.put(key(region, groupId), sg);
+        }
+    }
+
+    private void describeRecordedPeer(List<IpPermission> perms, SecurityGroupRule rule) {
+        String refGroup = rule.getReferencedGroupInfo() == null ? null : rule.getReferencedGroupInfo().getGroupId();
+        String refOwner = rule.getReferencedGroupInfo() == null ? null : rule.getReferencedGroupInfo().getUserId();
+        for (IpPermission perm : perms) {
+            if (!sameProtocol(perm.getIpProtocol(), rule.getIpProtocol())
+                    || !carriesNoPorts(rule.getIpProtocol()) && (!Objects.equals(perm.getFromPort(), rule.getFromPort())
+                            || !Objects.equals(perm.getToPort(), rule.getToPort()))) {
+                continue;
+            }
+            perm.getIpRanges().stream().filter(r -> r.getCidrIp().equals(rule.getCidrIpv4()))
+                    .forEach(r -> r.setDescription(rule.getDescription()));
+            perm.getIpv6Ranges().stream().filter(r -> r.getCidrIpv6().equals(rule.getCidrIpv6()))
+                    .forEach(r -> r.setDescription(rule.getDescription()));
+            perm.getPrefixListIds().stream().filter(l -> l.getPrefixListId().equals(rule.getPrefixListId()))
+                    .forEach(l -> l.setDescription(rule.getDescription()));
+            perm.getUserIdGroupPairs().stream().filter(p -> refGroup != null && refGroup.equals(p.getGroupId())
+                            && Objects.equals(refOwner, p.getUserId()))
+                    .forEach(p -> p.setDescription(rule.getDescription()));
+        }
     }
 
     // ─── Key Pairs ─────────────────────────────────────────────────────────────

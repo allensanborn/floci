@@ -3965,13 +3965,14 @@ public class Ec2QueryHandler {
         boolean dryRun = dryRun(p);
         // A dry run naming rule ids is answered once they are checked: the permissions' revoke refuses only a
         // group that doesn't exist, which the ids' check refuses first.
+        List<SecurityGroupRule> revoked = new ArrayList<>();
         if (!ruleIds.isEmpty()) {
-            service.revokeSecurityGroupRulesByIds(region, groupId, ruleIds, false, dryRun);
+            revoked.addAll(service.revokeSecurityGroupRulesByIds(region, groupId, ruleIds, false, dryRun));
         }
         if (!perms.isEmpty() || ruleIds.isEmpty()) {
-            service.revokeSecurityGroupIngress(region, groupId, perms, dryRun);
+            revoked.addAll(service.revokeSecurityGroupIngress(region, groupId, perms, dryRun));
         }
-        return booleanResponse("RevokeSecurityGroupIngress");
+        return revokeResponse("RevokeSecurityGroupIngress", revoked);
     }
 
     private Response handleRevokeSecurityGroupEgress(MultivaluedMap<String, String> p, String region) {
@@ -3980,13 +3981,36 @@ public class Ec2QueryHandler {
         List<String> ruleIds = getList(p, "SecurityGroupRuleId");
         boolean dryRun = dryRun(p);
         // As for RevokeSecurityGroupIngress, a dry run naming rule ids is answered once they are checked.
+        List<SecurityGroupRule> revoked = new ArrayList<>();
         if (!ruleIds.isEmpty()) {
-            service.revokeSecurityGroupRulesByIds(region, groupId, ruleIds, true, dryRun);
+            revoked.addAll(service.revokeSecurityGroupRulesByIds(region, groupId, ruleIds, true, dryRun));
         }
         if (!perms.isEmpty() || ruleIds.isEmpty()) {
-            service.revokeSecurityGroupEgress(region, groupId, perms, dryRun);
+            revoked.addAll(service.revokeSecurityGroupEgress(region, groupId, perms, dryRun));
         }
-        return booleanResponse("RevokeSecurityGroupEgress");
+        return revokeResponse("RevokeSecurityGroupEgress", revoked);
+    }
+
+    private Response revokeResponse(String action, List<SecurityGroupRule> revoked) {
+        XmlBuilder xml = Ec2QueryProtocol.startResponse(action).elem("return", "true")
+                .start("revokedSecurityGroupRuleSet");
+        for (SecurityGroupRule rule : revoked) {
+            ReferencedSecurityGroup ref = rule.getReferencedGroupInfo();
+            xml.start("item")
+                    .elem("securityGroupRuleId", rule.getSecurityGroupRuleId())
+                    .elem("groupId", rule.getGroupId())
+                    .elem("isEgress", String.valueOf(rule.isEgress()))
+                    .elem("ipProtocol", rule.getIpProtocol());
+            if (rule.getFromPort() != null) xml.elem("fromPort", String.valueOf(rule.getFromPort()));
+            if (rule.getToPort() != null) xml.elem("toPort", String.valueOf(rule.getToPort()));
+            xml.elem("cidrIpv4", rule.getCidrIpv4())
+                    .elem("cidrIpv6", rule.getCidrIpv6())
+                    .elem("prefixListId", rule.getPrefixListId())
+                    .elem("referencedGroupId", ref == null ? null : ref.getGroupId())
+                    .elem("description", rule.getDescription())
+                    .end("item");
+        }
+        return Ec2QueryProtocol.endResponse(xml.end("revokedSecurityGroupRuleSet"), action);
     }
 
     private Response handleDescribeSecurityGroupRules(MultivaluedMap<String, String> p, String region) {
@@ -4031,17 +4055,36 @@ public class Ec2QueryHandler {
     }
 
     private Response handleUpdateSgRuleDescriptionsIngress(MultivaluedMap<String, String> p, String region) {
-        checkDryRun(p);
-        String groupId = p.getFirst("GroupId");
-        service.updateSecurityGroupRuleDescriptionsIngress(region, groupId, Collections.emptyList());
-        return booleanResponse("UpdateSecurityGroupRuleDescriptionsIngress");
+        return updateSgRuleDescriptions(p, region, false);
     }
 
     private Response handleUpdateSgRuleDescriptionsEgress(MultivaluedMap<String, String> p, String region) {
+        return updateSgRuleDescriptions(p, region, true);
+    }
+
+    /** Updates by SecurityGroupRuleDescription.N when given, else by the IpPermissions a rule is named by. */
+    private Response updateSgRuleDescriptions(MultivaluedMap<String, String> p, String region, boolean egress) {
         checkDryRun(p);
-        String groupId = p.getFirst("GroupId");
-        service.updateSecurityGroupRuleDescriptionsEgress(region, groupId, Collections.emptyList());
-        return booleanResponse("UpdateSecurityGroupRuleDescriptionsEgress");
+        String response = "UpdateSecurityGroupRuleDescriptions" + (egress ? "Egress" : "Ingress");
+        List<Map<String, String>> updates = new ArrayList<>();
+        for (int i = 1; p.getFirst("SecurityGroupRuleDescription." + i + ".SecurityGroupRuleId") != null; i++) {
+            Map<String, String> update = new LinkedHashMap<>();
+            update.put("SecurityGroupRuleId", p.getFirst("SecurityGroupRuleDescription." + i + ".SecurityGroupRuleId"));
+            update.put("Description", p.getFirst("SecurityGroupRuleDescription." + i + ".Description"));
+            updates.add(update);
+        }
+        if (!updates.isEmpty()) {
+            service.updateSecurityGroupRuleDescriptionsByIds(region, p.getFirst("GroupId"), p.getFirst("GroupName"),
+                    updates, egress);
+        } else {
+            String groupId = service.requireGroupId(region, p.getFirst("GroupId"), p.getFirst("GroupName"));
+            if (egress) {
+                service.updateSecurityGroupRuleDescriptionsEgress(region, groupId, parseIpPermissions(p, "IpPermissions"));
+            } else {
+                service.updateSecurityGroupRuleDescriptionsIngress(region, groupId, parseIpPermissions(p, "IpPermissions"));
+            }
+        }
+        return booleanResponse(response);
     }
 
     // ─── Key Pair handlers ────────────────────────────────────────────────────
