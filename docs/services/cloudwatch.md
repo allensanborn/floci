@@ -868,6 +868,10 @@ Alarms stored before Floci recorded it report their last state update.
 `SetAlarmState` enforces the modeled maximum lengths of 1023 characters for
 `StateReason` and 4000 characters for `StateReasonData` before changing alarm state.
 Length checks count Unicode code points and preserve empty and whitespace values.
+An empty `StateReasonData` is accepted; any other `StateReasonData` that is not valid JSON, including
+whitespace only, is refused with `InvalidFormat` (`InvalidFormatFault` in a JSON
+or CBOR body's `__type`) and an empty message, and the alarm is left unchanged. A missing alarm is
+`ResourceNotFound` with no message.
 
 ### PromQL alarms {#promql-alarms}
 
