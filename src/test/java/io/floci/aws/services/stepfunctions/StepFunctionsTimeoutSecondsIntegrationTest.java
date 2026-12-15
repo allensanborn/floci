@@ -1,19 +1,27 @@
 package io.floci.aws.services.stepfunctions;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.response.Response;
+import jakarta.inject.Inject;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static io.restassured.RestAssured.given;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -25,13 +33,22 @@ import static org.junit.jupiter.api.Assertions.fail;
  * <p>The bounds here are one to ten seconds where the report that measured them against us-east-1
  * used three and five; the shape of the terminal execution is what the assertions pin, not the
  * duration.
+ *
+ * <p>Each clock keeps one case here that runs it end to end, in real time. The budget cutting a
+ * task token, a Parallel branch and a Retry backoff, and a Catch on either heartbeat error name,
+ * run on a test clock in {@code AslExecutorExecutionBudgetTest}; the budget cutting a nested
+ * execution does in {@code AslExecutorNestedSyncTimeoutTest}. The Map cases stay here because
+ * {@code MapIterationScheduler} measures the budget on {@code System.nanoTime()} directly.
  */
 @QuarkusTest
 class StepFunctionsTimeoutSecondsIntegrationTest {
 
     private static final String SFN_CONTENT_TYPE = "application/x-amz-json-1.0";
     private static final String ROLE_ARN = "arn:aws:iam::000000000000:role/test-role";
-    private static final ObjectMapper mapper = new ObjectMapper();
+    private static final ObjectMapper mapper = JacksonConfig.jsonMapper();
+
+    @Inject
+    StepFunctionsService states;
 
     @BeforeAll
     static void configureRestAssured() {
@@ -50,159 +67,24 @@ class StepFunctionsTimeoutSecondsIntegrationTest {
                 }
                 """);
 
-        Response timedOut = waitForTerminalExecution(startExecution(smArn, "{}"));
+        String execArn = startExecution(smArn, "{}");
+        Response timedOut = waitForTerminalExecution(execArn);
 
         assertEquals("TIMED_OUT", timedOut.jsonPath().getString("status"));
         JsonNode body = mapper.readTree(timedOut.body().asString());
         assertTrue(body.has("stopDate"), "stopDate must be set on a timed out execution");
         assertFalse(body.has("error"), "TIMED_OUT carries no error key: " + body);
         assertFalse(body.has("cause"), "TIMED_OUT carries no cause key: " + body);
-    }
-
-    @Test
-    void timedOutExecutionEmitsExecutionTimedOutAndNoStateExitedForTheCutState() throws Exception {
-        String smArn = createStateMachine("top-level-timeout-history", """
-                {
-                    "StartAt": "Linger",
-                    "TimeoutSeconds": 1,
-                    "States": {
-                        "Linger": {"Type": "Wait", "Seconds": 3, "End": true}
-                    }
-                }
-                """);
-
-        String execArn = startExecution(smArn, "{}");
-        waitForTerminalExecution(execArn);
+        // The cut state gets no Exited event, and the terminal event carries only the error.
         JsonNode events = mapper.readTree(getExecutionHistory(execArn).body().asString()).path("events");
-
         assertEquals(List.of("ExecutionStarted", "WaitStateEntered", "ExecutionTimedOut"),
                 eventTypes(events), "history was " + events);
-        JsonNode timedOut = events.get(events.size() - 1);
-        assertEquals(0, timedOut.path("previousEventId").asLong());
+        JsonNode timedOutEvent = events.get(events.size() - 1);
+        assertEquals(0, timedOutEvent.path("previousEventId").asLong());
         assertEquals("States.Timeout",
-                timedOut.path("executionTimedOutEventDetails").path("error").asText());
-        assertFalse(timedOut.path("executionTimedOutEventDetails").has("cause"),
-                "ExecutionTimedOut carries only the error: " + timedOut);
-    }
-
-    @Test
-    void stateMachineTimeoutSecondsCutsTheWaitForAParallelBranch() throws Exception {
-        // A branch is never cut mid-state, so its Wait sleeps out in full on its own thread. What
-        // the budget cuts is the join: the execution ends while the branch is still running, and
-        // the Parallel state gets no Exited event and no state after it is entered.
-        String smArn = createStateMachine("top-level-timeout-loop", """
-                {
-                    "StartAt": "Fork",
-                    "TimeoutSeconds": 1,
-                    "States": {
-                        "Fork": {
-                            "Type": "Parallel",
-                            "Branches": [{
-                                "StartAt": "Linger",
-                                "States": {"Linger": {"Type": "Wait", "Seconds": 3, "End": true}}
-                            }],
-                            "Next": "Unreached"
-                        },
-                        "Unreached": {"Type": "Pass", "End": true}
-                    }
-                }
-                """);
-
-        String execArn = startExecution(smArn, "{}");
-        long startedAt = System.currentTimeMillis();
-        Response timedOut = waitForTerminalExecution(execArn);
-        long elapsedMillis = System.currentTimeMillis() - startedAt;
-
-        assertEquals("TIMED_OUT", timedOut.jsonPath().getString("status"));
-        assertTrue(elapsedMillis < 3_000,
-                "the branch's 3-second Wait outlasted the 1-second budget: " + elapsedMillis + " ms");
-        JsonNode events = mapper.readTree(getExecutionHistory(execArn).body().asString()).path("events");
-        // The branch's Wait was entered and never exited: the budget cut it.
-        assertEquals(List.of("ExecutionStarted", "ParallelStateEntered", "ParallelStateStarted",
-                        "WaitStateEntered", "ExecutionTimedOut"),
-                eventTypes(events), "history was " + events);
-    }
-
-    @Test
-    void stateMachineTimeoutSecondsCutsTheWaitForATaskToken() throws Exception {
-        // Measured against us-east-1: a state machine whose budget is shorter than the Task's own
-        // TimeoutSeconds ends TIMED_OUT the instant the budget runs out, and writes nothing about
-        // the task it cut. No ActivityTimedOut, no TaskFailed, no ExecutionFailed.
-        String activityArn = createActivity("top-level-timeout-token");
-        String smArn = createStateMachine("top-level-timeout-token", """
-                {
-                    "StartAt": "Await",
-                    "TimeoutSeconds": 1,
-                    "States": {
-                        "Await": {
-                            "Type": "Task",
-                            "Resource": "%s",
-                            "TimeoutSeconds": 60,
-                            "End": true
-                        }
-                    }
-                }
-                """.formatted(activityArn));
-
-        String execArn = startExecution(smArn, "{}");
-        long startedAt = System.currentTimeMillis();
-        Response timedOut = waitForTerminalExecution(execArn);
-        long elapsedMillis = System.currentTimeMillis() - startedAt;
-
-        assertEquals("TIMED_OUT", timedOut.jsonPath().getString("status"), timedOut.body().asString());
-        assertTrue(elapsedMillis < 5_000,
-                "the task's 60-second wait outlasted the 1-second budget: " + elapsedMillis + " ms");
-        JsonNode events = mapper.readTree(getExecutionHistory(execArn).body().asString()).path("events");
-        assertEquals(List.of("ExecutionStarted", "TaskStateEntered", "ActivityScheduled",
-                "ActivityStarted", "ExecutionTimedOut"), eventTypes(events), "history was " + events);
-    }
-
-    @Test
-    void stateMachineTimeoutSecondsCutsTheWaitForANestedExecution() throws Exception {
-        // The child sleeps far past the parent's budget. The parent ends TIMED_OUT where its budget
-        // runs out, and the child is aborted with it, as AWS does (measured: ABORTED, no error).
-        String childArn = createStateMachine("nested-child", """
-                {
-                    "StartAt": "Linger",
-                    "States": {"Linger": {"Type": "Wait", "Seconds": 10, "End": true}}
-                }
-                """);
-        String parentArn = createStateMachine("nested-parent", """
-                {
-                    "StartAt": "RunChild",
-                    "TimeoutSeconds": 1,
-                    "States": {
-                        "RunChild": {
-                            "Type": "Task",
-                            "Resource": "arn:aws:states:::states:startExecution.sync",
-                            "Parameters": {"StateMachineArn": "%s", "Input": {}},
-                            "End": true
-                        }
-                    }
-                }
-                """.formatted(childArn));
-
-        String execArn = startExecution(parentArn, "{}");
-        long startedAt = System.currentTimeMillis();
-        Response timedOut = waitForTerminalExecution(execArn);
-        long elapsedMillis = System.currentTimeMillis() - startedAt;
-
-        assertEquals("TIMED_OUT", timedOut.jsonPath().getString("status"), timedOut.body().asString());
-        assertTrue(elapsedMillis < 5_000,
-                "the child's 10-second Wait outlasted the 1-second budget: " + elapsedMillis + " ms");
-        JsonNode events = mapper.readTree(getExecutionHistory(execArn).body().asString()).path("events");
-        assertEquals("ExecutionTimedOut", events.get(events.size() - 1).path("type").asText(),
-                "history was " + events);
-        Response children = given()
-                .header("X-Amz-Target", "AWSStepFunctions.ListExecutions")
-                .contentType(SFN_CONTENT_TYPE)
-                .body("""
-                        {"stateMachineArn": "%s"}
-                        """.formatted(childArn))
-                .when()
-                .post("/");
-        assertEquals(List.of("ABORTED"), children.jsonPath().getList("executions.status"),
-                children.body().asString());
+                timedOutEvent.path("executionTimedOutEventDetails").path("error").asString());
+        assertFalse(timedOutEvent.path("executionTimedOutEventDetails").has("cause"),
+                "ExecutionTimedOut carries only the error: " + timedOutEvent);
     }
 
     @Test
@@ -283,52 +165,86 @@ class StepFunctionsTimeoutSecondsIntegrationTest {
     }
 
     @Test
-    void stateMachineTimeoutSecondsCutsARetryBackoffLongerThanTheRemainingBudget() throws Exception {
-        // The Lambda does not exist, so every attempt fails immediately and the only thing this
-        // state spends time on is the backoff between attempts. AWS ends the execution when the
-        // budget runs out, mid-backoff; before this the backoff ran in full and the state failed
-        // on its own error afterwards, so the execution ended FAILED past its budget.
-        String smArn = createStateMachine("top-level-timeout-retry", """
-                {
-                    "StartAt": "Flaky",
-                    "TimeoutSeconds": 1,
-                    "States": {
-                        "Flaky": {
-                            "Type": "Task",
-                            "Resource": "arn:aws:states:::lambda:invoke",
-                            "Parameters": {"FunctionName": "absent-function"},
-                            "Retry": [{"ErrorEquals": ["States.ALL"], "IntervalSeconds": 10, "MaxAttempts": 1}],
-                            "End": true
-                        }
-                    }
-                }
-                """);
-
-        String execArn = startExecution(smArn, "{}");
-        long startedAt = System.currentTimeMillis();
-        Response timedOut = waitForTerminalExecution(execArn);
-        long elapsedMillis = System.currentTimeMillis() - startedAt;
-
-        assertEquals("TIMED_OUT", timedOut.jsonPath().getString("status"), timedOut.body().asString());
-        assertTrue(elapsedMillis < 5_000,
-                "the 10-second backoff outlasted the 1-second budget: " + elapsedMillis + " ms");
-        JsonNode events = mapper.readTree(getExecutionHistory(execArn).body().asString()).path("events");
-        assertEquals("ExecutionTimedOut", events.get(events.size() - 1).path("type").asText(),
-                "history was " + events);
-    }
-
-    @Test
-    void taskTimeoutSecondsBoundsTheWholeWaitForTheTaskToken() throws Exception {
+    void taskTimeoutSecondsBoundsTheWorkerWaitAfterPickup() throws Exception {
         String activityArn = createActivity("timeout-seconds-total");
         String smArn = createStateMachine("task-timeout-seconds", activityTask(activityArn, 1, 0));
 
-        Response failed = waitForTerminalExecution(startExecution(smArn, "{}"));
+        String execArn = startExecution(smArn, "{}");
+        getActivityTask(activityArn);
+        Response failed = waitForTerminalExecution(execArn);
 
         assertEquals("FAILED", failed.jsonPath().getString("status"));
         assertEquals("States.Timeout", failed.jsonPath().getString("error"));
         JsonNode body = mapper.readTree(failed.body().asString());
         assertFalse(body.has("cause"),
                 "a task that ran out of time carries no cause key: " + body);
+    }
+
+    @Test
+    void activityRemainsScheduledUntilAWorkerReceivesTheTask() throws Exception {
+        String activityArn = createActivity("activity-clock-pickup");
+        String smArn = createStateMachine("activity-clock-pickup", activityTask(activityArn, 2, 1));
+        String execArn = startExecution(smArn, "{}");
+
+        JsonNode scheduled = waitForEvent(execArn, "ActivityScheduled");
+        assertEquals(List.of("ExecutionStarted", "TaskStateEntered", "ActivityScheduled"),
+                eventTypes(scheduled), "history when scheduled was " + scheduled);
+        Response waiting = describeExecution(execArn);
+        assertEquals("RUNNING", waiting.jsonPath().getString("status"), waiting.body().asString());
+        JsonNode beforePickup = mapper.readTree(getExecutionHistory(execArn).body().asString()).path("events");
+        assertEquals(List.of("ExecutionStarted", "TaskStateEntered", "ActivityScheduled"),
+                eventTypes(beforePickup), "history before pickup was " + beforePickup);
+
+        String taskToken = getActivityTask(activityArn);
+        sendTaskSuccess(taskToken, "{\"answered\":true}");
+        Response succeeded = waitForTerminalExecution(execArn);
+        assertEquals("SUCCEEDED", succeeded.jsonPath().getString("status"), succeeded.body().asString());
+        JsonNode afterPickup = mapper.readTree(getExecutionHistory(execArn).body().asString()).path("events");
+        assertTrue(eventTypes(afterPickup).contains("ActivityStarted"), "history was " + afterPickup);
+    }
+
+    @Test
+    void stoppingAnUnclaimedActivityRetiresItsToken() throws Exception {
+        String activityArn = createActivity("activity-stop-unclaimed");
+        String smArn = createStateMachine("activity-stop-unclaimed", activityTask(activityArn, 60, 1));
+        String execArn = startExecution(smArn, "{}");
+        waitForEvent(execArn, "ActivityScheduled");
+
+        given()
+                .header("X-Amz-Target", "AWSStepFunctions.StopExecution")
+                .contentType(SFN_CONTENT_TYPE)
+                .body("{\"executionArn\": %s}".formatted(quote(execArn)))
+                .when()
+                .post("/")
+                .then()
+                .statusCode(200);
+
+        Response stopped = describeExecution(execArn);
+        assertEquals("ABORTED", stopped.jsonPath().getString("status"), stopped.body().asString());
+
+        // StopExecution may beat registration on the execution thread. That late token must be
+        // rejected before it can enter the Activity queue.
+        String lateToken = "late-" + System.nanoTime();
+        CompletableFuture<JsonNode> late = states.registerPendingToken(lateToken, "000000000000",
+                activityArn, execArn);
+        ExecutionException rejected = assertThrows(ExecutionException.class,
+                () -> late.get(1, TimeUnit.SECONDS));
+        assertTrue(rejected.getCause() instanceof AslExecutor.ExecutionAbortedException);
+        states.enqueueActivityTask(activityArn, lateToken, "{\"generation\":0}");
+
+        String nextExecArn = startExecution(smArn, "{\"generation\":2}");
+        waitForEvent(nextExecArn, "ActivityScheduled");
+        Response nextTask = given()
+                .header("X-Amz-Target", "AWSStepFunctions.GetActivityTask")
+                .contentType(SFN_CONTENT_TYPE)
+                .body("{\"activityArn\": %s, \"workerName\": \"after-stop\"}".formatted(quote(activityArn)))
+                .when()
+                .post("/");
+        nextTask.then().statusCode(200);
+        assertEquals("{\"generation\":2}", nextTask.jsonPath().getString("input"),
+                "a worker must receive the live task, not the stopped execution's token");
+        sendTaskSuccess(nextTask.jsonPath().getString("taskToken"), "{}");
+        assertEquals("SUCCEEDED", waitForTerminalExecution(nextExecArn).jsonPath().getString("status"));
     }
 
     @Test
@@ -354,28 +270,9 @@ class StepFunctionsTimeoutSecondsIntegrationTest {
                 eventTypes(events), "history was " + events);
         JsonNode timedOut = events.get(events.size() - 2);
         assertEquals("States.Timeout",
-                timedOut.path("activityTimedOutEventDetails").path("error").asText());
+                timedOut.path("activityTimedOutEventDetails").path("error").asString());
         assertFalse(timedOut.path("activityTimedOutEventDetails").has("cause"),
                 "ActivityTimedOut carries only the error: " + timedOut);
-    }
-
-    @Test
-    void aCatchMatchesAHeartbeatExpiryUnderEitherErrorName() throws Exception {
-        for (String errorEquals : List.of("States.HeartbeatTimeout", "States.Timeout")) {
-            String activityArn = createActivity("heartbeat-seconds-catch");
-            String smArn = createStateMachine("task-heartbeat-catch",
-                    caughtActivityTask(activityArn, errorEquals));
-            String execArn = startExecution(smArn, "{}");
-
-            getActivityTask(activityArn);
-            Response caught = waitForTerminalExecution(execArn);
-
-            assertEquals("SUCCEEDED", caught.jsonPath().getString("status"),
-                    "Catch on " + errorEquals + " left the execution " + caught.body().asString());
-            assertEquals("States.Timeout",
-                    mapper.readTree(caught.jsonPath().getString("output")).path("Error").asText(),
-                    "Catch on " + errorEquals + " reported the wrong error");
-        }
     }
 
     @Test
@@ -416,28 +313,9 @@ class StepFunctionsTimeoutSecondsIntegrationTest {
                 """.formatted(activityArn, timeoutSeconds, heartbeat);
     }
 
-    private static String caughtActivityTask(String activityArn, String errorEquals) {
-        return """
-                {
-                    "StartAt": "Await",
-                    "States": {
-                        "Await": {
-                            "Type": "Task",
-                            "Resource": "%s",
-                            "TimeoutSeconds": 10,
-                            "HeartbeatSeconds": 1,
-                            "Catch": [{"ErrorEquals": ["%s"], "Next": "Recovered"}],
-                            "End": true
-                        },
-                        "Recovered": {"Type": "Pass", "End": true}
-                    }
-                }
-                """.formatted(activityArn, errorEquals);
-    }
-
     private static List<String> eventTypes(JsonNode events) {
         List<String> types = new ArrayList<>();
-        events.forEach(event -> types.add(event.path("type").asText()));
+        events.forEach(event -> types.add(event.path("type").asString()));
         return types;
     }
 
@@ -541,6 +419,14 @@ class StepFunctionsTimeoutSecondsIntegrationTest {
                         """.formatted(execArn))
                 .when()
                 .post("/");
+    }
+
+    private static JsonNode waitForEvent(String execArn, String type) throws Exception {
+        return await("execution " + execArn + " to record " + type)
+                .atMost(Duration.ofSeconds(10))
+                .pollInterval(Duration.ofMillis(100))
+                .until(() -> mapper.readTree(getExecutionHistory(execArn).body().asString()).path("events"),
+                        events -> eventTypes(events).contains(type));
     }
 
     /**

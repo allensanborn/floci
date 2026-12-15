@@ -3,6 +3,10 @@ package io.floci.aws.services.dynamodb;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.SmithyValidationErrors;
+import io.floci.aws.services.dynamodb.backend.DynamoDbTableAccess.CapacityUnits;
+import io.floci.aws.services.dynamodb.backend.DynamoDbTableAccess.ThroughputChange;
+import io.floci.aws.services.dynamodb.backend.DynamoDbTableAccess.ThroughputSpec;
+import io.floci.aws.services.dynamodb.backend.DynamoDbTableAccess.WarmUnits;
 import io.floci.aws.services.dynamodb.model.AttributeDefinition;
 import io.floci.aws.services.dynamodb.model.GlobalSecondaryIndex;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
@@ -77,7 +81,7 @@ public class NativeDynamoDbTableService {
                               List<GsiThroughputUpdate> gsiUpdates,
                               List<DynamoDbService.VectorIndexCreate> vectorCreates, List<String> vectorDeletes,
                               List<String> replicaAdds, List<String> replicaRemoves, List<String> replicaUpdates,
-                              TableSettings settings, WarmThroughput warmThroughput) {}
+                              TableSettings settings, WarmThroughput warmThroughput, boolean indexWindows) {}
 
     /**
      * What one Enable or Disable call applied. The values are the ones the call itself wrote, not a
@@ -149,9 +153,8 @@ public class NativeDynamoDbTableService {
                 throughput != null ? throughput.readCapacityUnits() : null,
                 throughput != null ? throughput.writeCapacityUnits() : null,
                 request.globalSecondaryIndexes(), request.localSecondaryIndexes(), request.vectorIndexes(),
-                billingMode, region,
-                () -> requireCreateWarmThroughput(request, "PAY_PER_REQUEST".equals(billingMode)));
-        table.setTableStatus(initialStatus);
+                billingMode, region, initialStatus,
+                () -> requireCreateWarmThroughput(request, "PAY_PER_REQUEST".equals(billingMode), region));
 
         table.setDeletionProtectionEnabled(Boolean.TRUE.equals(settings.deletionProtectionEnabled()));
 
@@ -408,6 +411,47 @@ public class NativeDynamoDbTableService {
         return new AwsException("ValidationException", "Invalid Request: " + message, 400);
     }
 
+    /** The CreateTable a template's declared throughput asks for, with the checks of the API. */
+    public TableDefinition createTable(String tableName, List<KeySchemaElement> keySchema,
+                                       List<AttributeDefinition> attributeDefinitions, boolean onDemand,
+                                       ThroughputSpec throughput, List<GlobalSecondaryIndex> globalSecondaryIndexes,
+                                       List<LocalSecondaryIndex> localSecondaryIndexes, String region) {
+        TableSettings settings = new TableSettings(onDemand ? "PAY_PER_REQUEST" : null, null, null, null, null,
+                null, null, null, null);
+        return createTable(new CreateTableRequest(tableName, keySchema, attributeDefinitions,
+                throughput(throughput.capacity()), globalSecondaryIndexes, localSecondaryIndexes, List.of(),
+                Map.of(), settings, warm(throughput.warm())), "ACTIVE", region);
+    }
+
+    /** The one UpdateTable a template's declared throughput asks for, with the checks of the API. */
+    public TableDefinition updateThroughput(String tableName, ThroughputChange change, String region) {
+        List<GsiThroughputUpdate> indexUpdates = new ArrayList<>();
+        change.indexes().forEach((indexName, spec) -> indexUpdates.add(new GsiThroughputUpdate(indexName,
+                throughput(spec.capacity()), null, warm(spec.warm()))));
+        TableSettings settings = new TableSettings(null, null, null, null, null, null, null, null, null);
+        return updateTable(new UpdateTableRequest(tableName, throughput(change.table().capacity()), List.of(),
+                List.of(), List.of(), indexUpdates, List.of(), List.of(), List.of(), List.of(), List.of(), settings,
+                warm(change.table().warm()), false), region);
+    }
+
+    /** The UpdateTable that turns server-side encryption on, with the checks of the API. */
+    public TableDefinition enableServerSideEncryption(String tableName, String sseType, String kmsMasterKeyId,
+                                                      String region) {
+        requireValidSseSpecification(sseType, kmsMasterKeyId);
+        TableSettings settings = new TableSettings(null, null, null, null, null, null, true, sseType,
+                kmsMasterKeyId);
+        return updateTable(new UpdateTableRequest(tableName, null, List.of(), List.of(), List.of(), List.of(),
+                List.of(), List.of(), List.of(), List.of(), List.of(), settings, null, false), region);
+    }
+
+    private static Throughput throughput(CapacityUnits capacity) {
+        return capacity == null ? null : new Throughput(capacity.readCapacityUnits(), capacity.writeCapacityUnits());
+    }
+
+    private static WarmThroughput warm(WarmUnits warm) {
+        return warm == null ? null : new WarmThroughput(warm.readUnitsPerSecond(), warm.writeUnitsPerSecond());
+    }
+
     /**
      * Updates the table, applies the request's settings and replica changes to it and persists
      * the result.
@@ -445,14 +489,23 @@ public class NativeDynamoDbTableService {
         }
 
         requireUpdateWarmThroughput(request, region);
-
         Throughput throughput = request.provisionedThroughput();
+        dynamoDbService.requireNoChangeDuringIndexAllocation(tableName, throughput != null, settings.billingMode(),
+                settings.onDemandThroughput() != null, settings.streamEnabled() != null, settings.tableClass(),
+                region);
+        if (request.indexWindows()) {
+            dynamoDbService.requireNoChangeDuringIopsUpdate(tableName, throughput != null, settings.billingMode(),
+                    settings.streamEnabled() != null, settings.tableClass() != null,
+                    !request.gsiCreates().isEmpty() || !request.gsiDeletes().isEmpty(), region);
+        }
+        requireStreamStatusChange(settings, tableName, region);
+
         TableDefinition table = dynamoDbService.updateTable(tableName,
                 throughput != null ? throughput.readCapacityUnits() : null,
                 throughput != null ? throughput.writeCapacityUnits() : null,
                 request.gsiCreates(), request.gsiDeletes(), request.gsiUpdates(), request.attributeDefinitions(),
                 request.vectorCreates(), request.vectorDeletes(),
-                settings.billingMode(), region);
+                settings.billingMode(), region, request.indexWindows());
 
         for (GsiThroughputUpdate update : request.gsiUpdates()) {
             GlobalSecondaryIndex gsi = table.findGsi(update.indexName()).orElseThrow();
@@ -675,35 +728,39 @@ public class NativeDynamoDbTableService {
         table.setStreamViewType(viewType);
     }
 
-    private static void requireCreateWarmThroughput(CreateTableRequest request, boolean onDemand) {
+    private static void requireCreateWarmThroughput(CreateTableRequest request, boolean onDemand, String region) {
         Throughput provisioned = request.provisionedThroughput();
         WarmThroughput tableWarm = request.warmThroughput();
         if (tableWarm != null) {
             requireCreateWarmThroughput("table", tableWarm.readUnitsPerSecond(), tableWarm.writeUnitsPerSecond(),
                     onDemand, provisioned != null ? provisioned.readCapacityUnits() : null,
-                    provisioned != null ? provisioned.writeCapacityUnits() : null);
+                    provisioned != null ? provisioned.writeCapacityUnits() : null, region);
         }
-        requireNewIndexWarmThroughput(request.globalSecondaryIndexes(), onDemand);
+        requireNewIndexWarmThroughput(request.globalSecondaryIndexes(), onDemand, region);
     }
 
-    private static void requireNewIndexWarmThroughput(List<GlobalSecondaryIndex> indexes, boolean onDemand) {
+    private static void requireNewIndexWarmThroughput(List<GlobalSecondaryIndex> indexes, boolean onDemand,
+                                                      String region) {
         for (GlobalSecondaryIndex gsi : indexes) {
             requireCreateWarmThroughput("index " + gsi.getIndexName(), gsi.getWarmReadUnitsPerSecond(),
                     gsi.getWarmWriteUnitsPerSecond(), onDemand, gsi.getProvisionedThroughput().getReadCapacityUnits(),
-                    gsi.getProvisionedThroughput().getWriteCapacityUnits());
+                    gsi.getProvisionedThroughput().getWriteCapacityUnits(), region);
         }
     }
 
     private static void requireCreateWarmThroughput(String target, Long read, Long write, boolean onDemand,
-                                                    Long readCapacity, Long writeCapacity) {
+                                                    Long readCapacity, Long writeCapacity, String region) {
         if (onDemand) {
             String reason = "initial throughput for OnDemand. See: https://docs.aws.amazon.com/amazondynamodb/"
                     + "latest/developerguide/on-demand-capacity-mode.html#on-demand-capacity-mode-initial";
-            requireWarmThroughputAtLeast(target, read, write, TableDefinition.defaultWarmReadUnits("PAY_PER_REQUEST", null),
-                    TableDefinition.defaultWarmWriteUnits("PAY_PER_REQUEST", null), reason, reason);
-        } else if (readCapacity != null && writeCapacity != null) {
-            requireWarmThroughputAtLeast(target, read, write, readCapacity, writeCapacity,
-                    "ReadCapacityUnits of ProvisionedThroughput", "WriteCapacityUnits of ProvisionedThroughput");
+            requireWarmThroughputInRange(target, read, write, TableDefinition.defaultWarmReadUnits("PAY_PER_REQUEST", null),
+                    TableDefinition.defaultWarmWriteUnits("PAY_PER_REQUEST", null), reason, reason, region);
+        } else {
+            requireWarmThroughputInRange(target, read, write,
+                    readCapacity != null && writeCapacity != null ? readCapacity : Long.MIN_VALUE,
+                    readCapacity != null && writeCapacity != null ? writeCapacity : Long.MIN_VALUE,
+                    "ReadCapacityUnits of ProvisionedThroughput", "WriteCapacityUnits of ProvisionedThroughput",
+                    region);
         }
     }
 
@@ -721,9 +778,9 @@ public class NativeDynamoDbTableService {
                 // AWS answers an empty table WarmThroughput with InternalFailure.
                 throw new AwsException("InternalFailure", null, 500);
             }
-            requireWarmThroughputAtLeast("table", tableWarm.readUnitsPerSecond(), tableWarm.writeUnitsPerSecond(),
+            requireWarmThroughputInRange("table", tableWarm.readUnitsPerSecond(), tableWarm.writeUnitsPerSecond(),
                     table.getWarmReadUnitsPerSecond(), table.getWarmWriteUnitsPerSecond(),
-                    CURRENT_WARM_REASON, CURRENT_WARM_REASON);
+                    CURRENT_WARM_REASON, CURRENT_WARM_REASON, region);
         }
         for (GsiThroughputUpdate update : request.gsiUpdates()) {
             WarmThroughput warm = update.warmThroughput();
@@ -736,20 +793,32 @@ public class NativeDynamoDbTableService {
                         + "ReadUnitsPerSecond or WriteUnitsPerSecond specified for index: " + update.indexName(), 400);
             }
             GlobalSecondaryIndex gsi = table.findGsi(update.indexName()).orElseThrow();
-            requireWarmThroughputAtLeast("index " + update.indexName(), warm.readUnitsPerSecond(),
+            requireWarmThroughputInRange("index " + update.indexName(), warm.readUnitsPerSecond(),
                     warm.writeUnitsPerSecond(), table.gsiWarmReadUnits(gsi), table.gsiWarmWriteUnits(gsi),
-                    CURRENT_WARM_REASON, CURRENT_WARM_REASON);
+                    CURRENT_WARM_REASON, CURRENT_WARM_REASON, region);
         }
-        requireNewIndexWarmThroughput(request.gsiCreates(), "PAY_PER_REQUEST".equals(table.getBillingMode()));
+        requireNewIndexWarmThroughput(request.gsiCreates(), "PAY_PER_REQUEST".equals(table.getBillingMode()),
+                region);
     }
 
-    private static void requireWarmThroughputAtLeast(String target, Long read, Long write, long minimumRead,
-                                                     long minimumWrite, String readReason, String writeReason) {
+    private static void requireWarmThroughputInRange(String target, Long read, Long write, long minimumRead,
+                                                     long minimumWrite, String readReason, String writeReason,
+                                                     String region) {
         if (read != null && read < minimumRead) {
             throw lowWarmThroughput("ReadUnitsPerSecond", target, readReason);
         }
+        requireWarmThroughputWithinQuota("Read", target, read, region);
         if (write != null && write < minimumWrite) {
             throw lowWarmThroughput("WriteUnitsPerSecond", target, writeReason);
+        }
+        requireWarmThroughputWithinQuota("Write", target, write, region);
+    }
+
+    private static void requireWarmThroughputWithinQuota(String kind, String target, Long units, String region) {
+        if (units != null && units > DynamoDbCapacityQuotas.TABLE_MAX_CAPACITY_UNITS) {
+            throw new AwsException("LimitExceededException", "Subscriber limit exceeded: Requested " + kind
+                    + "UnitsPerSecond for WarmThroughput for " + target + " exceeds TableMax" + kind
+                    + "CapacityUnits of the account in region " + region, 400);
         }
     }
 
@@ -796,6 +865,45 @@ public class NativeDynamoDbTableService {
 
     private static String kmsMasterKeyArn(String kmsMasterKeyId, String region) {
         return kmsMasterKeyId != null ? kmsMasterKeyId : defaultKmsMasterKeyArn(region);
+    }
+
+    /** CreateTable's checks on the members of {@code SSESpecification}, in the order DynamoDB reports them. */
+    static List<String> sseSpecificationViolations(String sseType, String kmsMasterKeyId) {
+        List<String> violations = new ArrayList<>();
+        if (kmsMasterKeyId != null) {
+            String keyViolation = SmithyValidationErrors.lengthOutOfRange("sSESpecification.kMSMasterKeyId",
+                    kmsMasterKeyId, 1, 2048);
+            if (keyViolation != null) {
+                violations.add(keyViolation);
+            }
+        }
+        if (sseType != null && !SSE_TYPES.contains(sseType)) {
+            violations.add(SmithyValidationErrors.notInEnum(sseType, "sSESpecification.sSEType", SSE_TYPES));
+        }
+        return violations;
+    }
+
+    /** Refuses an {@code SSESpecification} that CreateTable would refuse, whichever engine keeps the table. */
+    public static void requireValidSseSpecification(String sseType, String kmsMasterKeyId) {
+        List<String> violations = sseSpecificationViolations(sseType, kmsMasterKeyId);
+        if (!violations.isEmpty()) {
+            throw SmithyValidationErrors.validationException(violations);
+        }
+    }
+
+    private void requireStreamStatusChange(TableSettings settings, String tableName, String region) {
+        if (settings.streamEnabled() == null) {
+            return;
+        }
+        TableDefinition current = dynamoDbService.describeTable(tableName, region);
+        if (settings.streamEnabled() && current.isStreamEnabled()) {
+            throw new AwsException("ValidationException",
+                    "Table already has an enabled stream: TableName: " + current.getTableName(), 400);
+        }
+        if (!settings.streamEnabled() && !current.isStreamEnabled()) {
+            throw new AwsException("ValidationException",
+                    "Table has no stream to disable: TableName: " + current.getTableName(), 400);
+        }
     }
 
     private static void validateSseType(String sseType) {

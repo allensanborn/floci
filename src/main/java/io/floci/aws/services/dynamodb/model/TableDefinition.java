@@ -42,6 +42,7 @@ public class TableDefinition {
     private int pointInTimeRecoveryRecoveryPeriodInDays;
     private Instant pointInTimeRecoveryStartDateTime;
     private boolean deletionProtectionEnabled;
+    private boolean iopsUpdating;
     private boolean streamEnabled;
     private String streamArn;
     private String streamViewType;
@@ -151,6 +152,17 @@ public class TableDefinition {
     public List<AttributeDefinition> getAttributeDefinitions() { return attributeDefinitions; }
     public void setAttributeDefinitions(List<AttributeDefinition> attributeDefinitions) { this.attributeDefinitions = attributeDefinitions; }
 
+    public String attributeType(String attributeName) {
+        if (attributeDefinitions == null) {
+            return null;
+        }
+        return attributeDefinitions.stream()
+                .filter(definition -> attributeName.equals(definition.getAttributeName()))
+                .map(AttributeDefinition::getAttributeType)
+                .findFirst()
+                .orElse(null);
+    }
+
     public String getTableStatus() { return tableStatus; }
     public void setTableStatus(String tableStatus) { this.tableStatus = tableStatus; }
 
@@ -231,6 +243,9 @@ public class TableDefinition {
     public void setPointInTimeRecoveryStartDateTime(Instant pointInTimeRecoveryStartDateTime) {
         this.pointInTimeRecoveryStartDateTime = pointInTimeRecoveryStartDateTime;
     }
+
+    public boolean isIopsUpdating() { return iopsUpdating; }
+    public void setIopsUpdating(boolean iopsUpdating) { this.iopsUpdating = iopsUpdating; }
 
     public boolean isDeletionProtectionEnabled() { return deletionProtectionEnabled; }
     public void setDeletionProtectionEnabled(boolean deletionProtectionEnabled) { this.deletionProtectionEnabled = deletionProtectionEnabled; }

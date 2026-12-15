@@ -1,10 +1,9 @@
 package io.floci.aws.services.iot;
 
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.Resettable;
 import io.floci.aws.core.common.tls.ReloadingKeyManager;
+import io.floci.aws.core.common.tls.SniHostNames;
 import io.floci.aws.services.iot.model.IotRetainedMessage;
 import io.netty.handler.codec.TooLongFrameException;
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
@@ -27,18 +26,22 @@ import io.vertx.mqtt.MqttEndpoint;
 import io.vertx.mqtt.MqttServer;
 import io.vertx.mqtt.MqttServerOptions;
 import io.vertx.mqtt.MqttTopicSubscription;
+import io.vertx.mqtt.MqttWill;
 import io.vertx.mqtt.messages.MqttPublishMessage;
 import io.vertx.mqtt.messages.MqttSubscribeMessage;
 import io.vertx.mqtt.messages.MqttUnsubscribeMessage;
+import io.vertx.mqtt.messages.codes.MqttDisconnectReasonCode;
+import io.vertx.mqtt.messages.codes.MqttPubAckReasonCode;
+import io.vertx.mqtt.messages.codes.MqttSubAckReasonCode;
 import jakarta.annotation.Priority;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.node.ObjectNode;
 
-import javax.net.ssl.ExtendedSSLSession;
-import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
@@ -51,6 +54,7 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -58,11 +62,13 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 @ApplicationScoped
@@ -114,8 +120,18 @@ public class IotMqttBrokerService implements Resettable {
     /** AWS IoT Core's MQTT payload quota; a larger PUBLISH disconnects the client unacknowledged. */
     private static final int MAX_PAYLOAD_SIZE = 128 * 1024;
 
+    /** A shared subscription is {@code $share/<share name>/<topic filter>}. */
+    private static final String SHARED_SUBSCRIPTION_PREFIX = "$share/";
+
+    /** AWS IoT Core's limits on a shared subscription's share name and topic filter, in characters. */
+    private static final int MAX_SHARE_NAME_LENGTH = 128;
+    private static final int MAX_SHARED_TOPIC_FILTER_LENGTH = 256;
+
     /** AWS IoT Core's MQTT packet quota, counted as Netty's decoder counts: variable header plus payload. */
     private static final int MAX_PACKET_SIZE = 146 * 1024;
+
+    /** The QoS value MQTT reserves; a CONNECT whose Will QoS is this value is malformed. */
+    private static final int RESERVED_QOS = 3;
 
     /** AWS IoT Core's default persistent session expiry period quota, which also bounds an MQTT 5 Session Expiry Interval. */
     static final long PERSISTENT_SESSION_EXPIRY_SECONDS = 3600;
@@ -131,6 +147,7 @@ public class IotMqttBrokerService implements Resettable {
     static final String DUPLICATE_CLIENTID = "DUPLICATE_CLIENTID";
     static final String API_INITIATED_DISCONNECT = "API_INITIATED_DISCONNECT";
     private static final String CLIENT_ERROR = "CLIENT_ERROR";
+    private static final String AUTH_ERROR = "AUTH_ERROR";
     private static final long KEEP_ALIVE_SLACK_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
 
     private static final long RULES_RESETTING = 1;
@@ -345,7 +362,7 @@ public class IotMqttBrokerService implements Resettable {
         tlsServer = null;
         keyManager = null;
         sessionsByClient.values().forEach(session -> {
-            // Ended before the close, so a broker shutdown publishes no disconnected event.
+            // Ended before the close, so a broker shutdown publishes neither the will nor a disconnected event.
             session.ended().set(true);
             closeEndpoint(session);
         });
@@ -391,11 +408,32 @@ public class IotMqttBrokerService implements Resettable {
         fanOut(topic, payload, qos, MqttProperties.NO_PROPERTIES);
     }
 
+    /**
+     * Delivers {@code payload} at QoS 0 only to the live sessions of {@code accountId} in {@code region}, for a
+     * message that carries one account's data, as a shadow reply does: AWS gives each account a broker of its own
+     * in each region. A plaintext session counts in the default account and region.
+     */
+    void publishInAccount(String accountId, String region, String topic, byte[] payload) {
+        // Fails closed: a message without an owner counts in the default account and region, never in all of them.
+        String owner = accountId != null ? accountId : config.defaultAccountId();
+        String ownerRegion = region != null ? region : config.defaultRegion();
+        fanOut(topic, payload, 0, MqttProperties.NO_PROPERTIES, nanoTime.getAsLong(),
+                session -> owner.equals(session.accountId()) && ownerRegion.equals(session.region()));
+    }
+
     boolean disconnectClient(String clientId, boolean cleanSession) {
+        return disconnectClient(clientId, cleanSession, false);
+    }
+
+    boolean disconnectClient(String clientId, boolean cleanSession, boolean preventWillMessage) {
         ClientSession session;
         synchronized (sessionLock) {
             session = sessionsByClient.get(clientId);
-            if (session == null || !endSession(session, API_INITIATED_DISCONNECT)) {
+            if (session == null) {
+                return false;
+            }
+            boolean sessionEnded = endSession(session, API_INITIATED_DISCONNECT, session.sessionExpirySeconds(), !preventWillMessage);
+            if (!sessionEnded) {
                 return false;
             }
             if (cleanSession) {
@@ -407,10 +445,12 @@ public class IotMqttBrokerService implements Resettable {
         return true;
     }
 
+    // Vert.x MQTT reports an endpoint that is already closed with an IllegalStateException up to 4.x and an
+    // IllegalArgumentException from 5.0.
     private static void closeEndpoint(ClientSession session) {
         try {
             session.endpoint().close();
-        } catch (IllegalStateException e) {
+        } catch (IllegalStateException | IllegalArgumentException e) {
             LOG.debugv("IoT MQTT client {0} was already closed", session.clientId());
         }
     }
@@ -467,14 +507,24 @@ public class IotMqttBrokerService implements Resettable {
      * connection. The plaintext listener stays open to every client except one that names a custom
      * authorizer, see {@link #authorizeCustom}. A WebSocket client that names none goes through the
      * default authorizer unless its upgrade carries a SigV4 signature, which is not verified.
+     * A will no client could publish, QoS above 1, a wildcard in its topic or a disallowed
+     * {@code $} topic, is refused before any of this on either listener: MQTT 5 with AWS's
+     * reason code, MQTT 3.1.1 closed without a CONNACK.
      */
     void handleEndpoint(MqttEndpoint endpoint, boolean verifyDevice) {
         long connectNanos = nanoTime.getAsLong();
         String clientId = endpoint.clientIdentifier();
         SocketAddress remoteAddress = endpoint.remoteAddress();
+        Refusal refusal = willRefusal(endpoint.will());
+        if (refusal != null) {
+            LOG.debugv("IoT MQTT client {0} refused for its will: {1}", clientId, refusal);
+            refuseConnect(endpoint, refusal);
+            return;
+        }
         String sourceIp = remoteAddress == null ? null : remoteAddress.host();
         int sourcePort = remoteAddress == null ? -1 : remoteAddress.port();
         IotService.RegisteredDevice device = null;
+        IotService.ConnectionPolicies policies = null;
         if (verifyDevice) {
             device = admittedDevice(endpoint, clientId, sourceIp);
             if (device == null) {
@@ -483,6 +533,7 @@ public class IotMqttBrokerService implements Resettable {
                         : MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED);
                 return;
             }
+            policies = iotService.get().devicePolicies(device, clientId, sourceIp, requestedServerName(endpoint.sslSession()));
         } else {
             IotCustomAuthorizer.WebSocketUpgrade upgrade = remoteAddress == null ? null : webSocketUpgrades.remove(remoteAddress);
             if (upgrade != null && upgrade.sourceIp() != null) {
@@ -496,15 +547,16 @@ public class IotMqttBrokerService implements Resettable {
                 return;
             }
         }
-        admit(endpoint, device, sourceIp, sourcePort, connectNanos);
+        admit(endpoint, device, policies, sourceIp, sourcePort, connectNanos);
     }
 
     /**
      * A CONNECT through the named custom authorizer, or the default authorizer when
      * {@code authorizerName} is null, is admitted only when the authorizer's function allows it and
      * the policies it returns allow {@code iot:Connect} for the client id; with no default authorizer
-     * set it is refused. The function runs off the event loop. A refusal closes an MQTT 3.1.1
-     * connection without a CONNACK and answers MQTT 5 with reason code 0x87, as AWS IoT does.
+     * set it is refused. Those policies then decide the session's publish, subscribe and receive.
+     * The function runs off the event loop. A refusal closes an MQTT 3.1.1 connection without a
+     * CONNACK and answers MQTT 5 with reason code 0x87, as AWS IoT does.
      */
     private void authorizeCustom(MqttEndpoint endpoint, String authorizerName, IotCustomAuthorizer.WebSocketUpgrade upgrade,
                                  String sourceIp, int sourcePort, long connectNanos) {
@@ -516,45 +568,49 @@ public class IotMqttBrokerService implements Resettable {
         endpoint.closeHandler(ignored -> closed.set(true));
         vertx.executeBlocking(() -> {
             List<String> policies = customAuthorizer.connectPolicies(authorizerName, clientId, username, password, upgrade);
-            return iotService.get().isConnectAllowedBy(policies, clientId, sourceIp, serverName);
+            return iotService.get().isConnectAllowedBy(policies, clientId, sourceIp, serverName) ? policies : null;
         }, false).onComplete(decision -> {
             if (closed.get()) {
                 return;
             }
-            if (decision.succeeded() && decision.result()) {
-                admit(endpoint, null, sourceIp, sourcePort, connectNanos);
+            if (decision.succeeded() && decision.result() != null) {
+                admit(endpoint, null, iotService.get().authorizerPolicies(decision.result(), clientId, sourceIp, serverName),
+                        sourceIp, sourcePort, connectNanos);
                 return;
             }
             LOG.debugv("IoT MQTT client {0} refused by custom authorizer {1}: {2}", clientId,
                     authorizerName == null ? "(default)" : authorizerName,
                     decision.failed() ? decision.cause().getMessage() : "iot:Connect is not allowed");
-            if (endpoint.protocolVersion() != 5) {
-                endpoint.close();
-                return;
-            }
-            MqttProperties properties = new MqttProperties();
-            properties.add(new MqttProperties.StringProperty(MqttProperties.MqttPropertyType.REASON_STRING.value(),
-                    "CONNACK:Client is not authenticated/authorized to send the message:" + UUID.randomUUID()));
-            endpoint.reject(MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED_5, properties);
+            refuseConnect(endpoint, Refusal.NOT_AUTHORIZED);
         });
     }
 
     /**
      * {@code device} is the registered device a TLS client was admitted as, null otherwise; its
      * certificate id is the session's principal, and its account and region the session's.
-     * {@code clientIp} and {@code clientPort} are the address the client connected from: the
-     * socket's, or for a WebSocket client the one the bridge recorded at the upgrade, as the
-     * bridge's own socket is loopback. {@code connectNanos} is when the CONNECT arrived, which
+     * {@code policies} decide the session's publish, subscribe and receive, null for a session that
+     * went through no authorizer on the plaintext listener or the WebSocket bridge, which is
+     * unrestricted. {@code clientIp} and {@code clientPort} are the address the client connected
+     * from: the socket's, or for a WebSocket client the one the bridge recorded at the upgrade, as
+     * the bridge's own socket is loopback. {@code connectNanos} is when the CONNECT arrived, which
      * the keep-alive runs from. A CONNECT without a clean session resumes the client id's
      * persistent session created in the same account and region over the same MQTT version: the
-     * CONNACK reports it present and its stored messages follow; any other CONNECT from that
-     * account and region discards it, and one from elsewhere leaves it stored.
+     * CONNACK reports it present and its stored messages follow, each only if its Message Expiry
+     * Interval has not passed and the new session's policies allow {@code iot:Receive} on its
+     * topic; any other CONNECT from that account and region discards it, and one from elsewhere
+     * leaves it stored.
+     * A will whose topic {@code policies} do not allow {@code iot:Publish} on refuses the CONNECT
+     * first, so the client id's existing session stays.
      */
-    private void admit(MqttEndpoint endpoint, IotService.RegisteredDevice device, String clientIp, int clientPort,
-                       long connectNanos) {
+    private void admit(MqttEndpoint endpoint, IotService.RegisteredDevice device, IotService.ConnectionPolicies policies,
+                       String clientIp, int clientPort, long connectNanos) {
         String clientId = endpoint.clientIdentifier();
         boolean cleanSession = endpoint.isCleanSession();
         int protocolVersion = endpoint.protocolVersion();
+        if (!isWillAllowed(policies, endpoint.will(), clientId)) {
+            refuseConnect(endpoint, Refusal.NOT_AUTHORIZED);
+            return;
+        }
         long requestedSessionExpiry = protocolVersion == 5
                 ? sessionExpiryInterval(endpoint.connectProperties(), 0)
                 : cleanSession ? 0 : PERSISTENT_SESSION_EXPIRY_SECONDS;
@@ -582,7 +638,8 @@ public class IotMqttBrokerService implements Resettable {
                     device == null ? config.defaultRegion() : device.region(),
                     System.currentTimeMillis(),
                     endpoint.keepAliveTimeSeconds(),
-                    new AtomicInteger());
+                    new AtomicInteger(),
+                    policies);
             ClientSession previous = sessionsByClient.put(clientId, session);
             boolean takeover = previous != null && previous.endpoint() != endpoint;
             StoredSession stored = storedSessions.get(session.historyKey());
@@ -620,9 +677,12 @@ public class IotMqttBrokerService implements Resettable {
             endpoint.publishHandler(message -> handlePublish(session, message));
             endpoint.pingHandler(ignored -> received(session));
             endpoint.publishAcknowledgeHandler(ignored -> received(session));
-            endpoint.disconnectMessageHandler(message -> endSession(session, CLIENT_INITIATED_DISCONNECT,
-                    session.sessionExpirySeconds() == 0 ? 0 : Math.min(PERSISTENT_SESSION_EXPIRY_SECONDS,
-                            sessionExpiryInterval(message.properties(), session.sessionExpirySeconds()))));
+            endpoint.disconnectMessageHandler(message -> {
+                long expirySeconds = session.sessionExpirySeconds() == 0 ? 0 : Math.min(PERSISTENT_SESSION_EXPIRY_SECONDS,
+                        sessionExpiryInterval(message.properties(), session.sessionExpirySeconds()));
+                boolean withWill = message.code() != MqttDisconnectReasonCode.NORMAL;
+                endSession(session, CLIENT_INITIATED_DISCONNECT, expirySeconds, withWill);
+            });
             endpoint.closeHandler(ignored -> endSession(session, keepAliveExpired(session) ? MQTT_KEEP_ALIVE_TIMEOUT : CONNECTION_LOST));
             MqttProperties connack = new MqttProperties();
             if (requestedSessionExpiry > sessionExpirySeconds) {
@@ -638,10 +698,16 @@ public class IotMqttBrokerService implements Resettable {
                 }
             }
             for (QueuedMessage message : resumed) {
+                if (!isAllowed(session, "iot:Receive", "topic/" + message.topic())) {
+                    continue;
+                }
+                if (nanoTime.getAsLong() - message.receivedNanos() >= message.expiryNanos()) {
+                    continue;
+                }
                 endpoint.publish(message.topic(), Buffer.buffer(message.payload()), MqttQoS.AT_LEAST_ONCE, false, false,
                         session.packetId(MqttQoS.AT_LEAST_ONCE), message.properties());
             }
-        } catch (IllegalStateException e) {
+        } catch (IllegalStateException | IllegalArgumentException e) {
             // Only another thread closes the endpoint here: a takeover, DeleteConnection or stop,
             // each of which has already ended the session, so its connected event pairs with that.
             LOG.debugv("IoT MQTT client {0} closed before it was accepted: {1}", clientId, e.getMessage());
@@ -650,6 +716,64 @@ public class IotMqttBrokerService implements Resettable {
             LOG.debugv("IoT MQTT TLS client {0} admitted as {1}", clientId, principal);
         }
         publishPresence(session, "connected", null);
+    }
+
+    /** Why the will's QoS, topic or retain flag makes the broker refuse the CONNECT, or null if valid. */
+    private static Refusal willRefusal(MqttWill will) {
+        if (will == null || !will.isWillFlag()) {
+            return null;
+        }
+        int qos = will.getWillQos();
+        if (qos == MqttQoS.EXACTLY_ONCE.value()) {
+            return Refusal.QOS_2_NOT_SUPPORTED;
+        }
+        if (qos == RESERVED_QOS) {
+            return Refusal.MALFORMED_PACKET;
+        }
+        String topic = will.getWillTopic();
+        // AWS IoT Core answers a wildcard as not authorized, even when the policies allow every topic.
+        if (topic.contains("#") || topic.contains("+")) {
+            return Refusal.NOT_AUTHORIZED;
+        }
+        if (topic.startsWith("$")) {
+            if (will.isWillRetain()) {
+                return Refusal.RETAIN_ON_RESERVED_TOPIC;
+            }
+            // AWS IoT Core accepts a will on a reserved topic only under $aws/things/ and $aws/rules/.
+            if (!topic.startsWith("$aws/things/") && !topic.startsWith("$aws/rules/")) {
+                return Refusal.RESERVED_TOPIC;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Whether the client's policies let it publish its will. A failure while deciding refuses the
+     * client rather than leaving the CONNECT unanswered.
+     */
+    private boolean isWillAllowed(IotService.ConnectionPolicies policies, MqttWill will, String clientId) {
+        if (policies == null || will == null || !will.isWillFlag()) {
+            return true;
+        }
+        try {
+            if (!iotService.get().isAllowed(policies, "iot:Publish", "topic/" + will.getWillTopic())) {
+                LOG.debugv("IoT MQTT client {0} refused: iot:Publish on its will topic is not allowed", clientId);
+                return false;
+            }
+            return true;
+        } catch (RuntimeException e) {
+            LOG.warnv(e, "IoT MQTT client {0} refused: will authorization failed: {1}", clientId, e.getMessage());
+            return false;
+        }
+    }
+
+    /** Answers a refused CONNECT as AWS IoT Core does: MQTT 3.1.1 is closed without a CONNACK. */
+    private void refuseConnect(MqttEndpoint endpoint, Refusal refusal) {
+        if (endpoint.protocolVersion() != 5) {
+            endpoint.close();
+            return;
+        }
+        endpoint.reject(refusal.code, refusal.reason("CONNACK"));
     }
 
     private static long sessionExpiryInterval(MqttProperties properties, long absent) {
@@ -713,15 +837,8 @@ public class IotMqttBrokerService implements Resettable {
      * host they dialled as SNI even when it is an IP.
      */
     static String requestedServerName(SSLSession sslSession) {
-        if (!(sslSession instanceof ExtendedSSLSession session)) {
-            return null;
-        }
-        return session.getRequestedServerNames().stream()
-                .filter(SNIHostName.class::isInstance)
-                .map(name -> ((SNIHostName) name).getAsciiName())
-                .filter(name -> !isAddressLiteral(name))
-                .findFirst()
-                .orElse(null);
+        String name = SniHostNames.requested(sslSession);
+        return name == null || isAddressLiteral(name) ? null : name;
     }
 
     /** An IPv4 dotted quad, or anything carrying a colon, which only an IPv6 literal does. */
@@ -731,20 +848,29 @@ public class IotMqttBrokerService implements Resettable {
 
     private void handleSubscribe(ClientSession session, MqttSubscribeMessage message) {
         received(session);
-        List<MqttQoS> grantedQos = new ArrayList<>();
+        List<MqttSubAckReasonCode> reasonCodes = new ArrayList<>();
         List<Subscription> accepted = new ArrayList<>();
 
         for (MqttTopicSubscription requested : message.topicSubscriptions()) {
             String topicFilter = requested.topicName();
             MqttQoS qos = requested.qualityOfService();
             if (!isValidTopicFilter(topicFilter) || qos == MqttQoS.EXACTLY_ONCE) {
-                grantedQos.add(MqttQoS.FAILURE);
+                reasonCodes.add(MqttSubAckReasonCode.qosGranted(MqttQoS.FAILURE));
+                continue;
+            }
+            if (!isSubscribeAllowed(session, topicFilter)) {
+                if (session.endpoint().protocolVersion() != 5) {
+                    endSession(session, AUTH_ERROR);
+                    session.endpoint().close();
+                    return;
+                }
+                reasonCodes.add(MqttSubAckReasonCode.NOT_AUTHORIZED);
                 continue;
             }
 
             int granted = qos == MqttQoS.AT_LEAST_ONCE ? 1 : 0;
             accepted.add(new Subscription(topicFilter, granted));
-            grantedQos.add(granted == 1 ? MqttQoS.AT_LEAST_ONCE : MqttQoS.AT_MOST_ONCE);
+            reasonCodes.add(MqttSubAckReasonCode.qosGranted(MqttQoS.valueOf(granted)));
         }
         synchronized (sessionLock) {
             // An ended session no longer owns its client id's subscriptions; a newer connection may.
@@ -758,8 +884,27 @@ public class IotMqttBrokerService implements Resettable {
             }
         }
 
-        session.endpoint().subscribeAcknowledge(message.messageId(), grantedQos);
+        session.endpoint().subscribeAcknowledge(message.messageId(), reasonCodes, MqttProperties.NO_PROPERTIES);
         deliverRetained(session, accepted);
+    }
+
+    /**
+     * AWS does not document which resource it checks for a shared subscription, so one is allowed only
+     * when both {@code topicfilter/$share/<name>/<filter>} and {@code topicfilter/<filter>} are: a deny on
+     * the plain filter cannot be sidestepped through {@code $share/}.
+     */
+    private boolean isSubscribeAllowed(ClientSession session, String topicFilter) {
+        boolean allowed = isAllowed(session, "iot:Subscribe", "topicfilter/" + topicFilter);
+        if (!allowed || !topicFilter.startsWith(SHARED_SUBSCRIPTION_PREFIX)) {
+            return allowed;
+        }
+        return isAllowed(session, "iot:Subscribe", "topicfilter/" + sharedTopicFilter(topicFilter));
+    }
+
+    /** The topic filter of a {@code $share/<name>/<filter>} subscription. */
+    private static String sharedTopicFilter(String topicFilter) {
+        int shareNameEnd = topicFilter.indexOf('/', SHARED_SUBSCRIPTION_PREFIX.length());
+        return topicFilter.substring(shareNameEnd + 1);
     }
 
     private void handleUnsubscribe(ClientSession session, MqttUnsubscribeMessage message) {
@@ -782,7 +927,7 @@ public class IotMqttBrokerService implements Resettable {
     }
 
     private void handlePublish(ClientSession session, MqttPublishMessage message) {
-        received(session);
+        long receivedNanos = received(session);
         if (message.payload().length() > MAX_PAYLOAD_SIZE) {
             LOG.debugv("IoT MQTT client {0} disconnected: {1} byte payload on {2} exceeds the AWS limit",
                     session.clientId(), Integer.toString(message.payload().length()), message.topicName());
@@ -796,19 +941,41 @@ public class IotMqttBrokerService implements Resettable {
             session.endpoint().close();
             return;
         }
+        String topic = message.topicName();
+        if (!isAllowed(session, "iot:Publish", "topic/" + topic)) {
+            refusePublish(session, message);
+            return;
+        }
         if (message.qosLevel() == MqttQoS.AT_LEAST_ONCE) {
             session.endpoint().publishAcknowledge(message.messageId());
         }
 
-        String topic = message.topicName();
         if (topic.startsWith("$aws/")) {
-            iotService.get().handleReservedMqttPublish(topic, payload, rules -> evaluateRulesOnWorker(topic, rules));
+            iotService.get().handleReservedMqttPublish(topic, payload, session.accountId(), session.region(),
+                    rules -> evaluateRulesOnWorker(topic, rules));
             return;
         }
 
         iotService.get().publish(topic, payload, message.isRetain(), message.qosLevel().value(), null,
                 session.clientId(), rules -> evaluateRulesOnWorker(topic, rules));
-        fanOut(topic, payload, message.qosLevel().value(), userProperties(message.properties()));
+        fanOut(topic, payload, message.qosLevel().value(), message.properties(), receivedNanos, ignored -> true);
+    }
+
+    private void refusePublish(ClientSession session, MqttPublishMessage message) {
+        if (session.endpoint().protocolVersion() == 5 && message.qosLevel() == MqttQoS.AT_LEAST_ONCE) {
+            session.endpoint().publishAcknowledge(message.messageId(), MqttPubAckReasonCode.NOT_AUTHORIZED, MqttProperties.NO_PROPERTIES);
+            return;
+        }
+        endSession(session, AUTH_ERROR);
+        if (session.endpoint().protocolVersion() == 5) {
+            session.endpoint().disconnect(MqttDisconnectReasonCode.NOT_AUTHORIZED, Refusal.NOT_AUTHORIZED.reason("DISCONNECT"));
+            return;
+        }
+        session.endpoint().close();
+    }
+
+    private boolean isAllowed(ClientSession session, String action, String resource) {
+        return session.policies() == null || iotService.get().isAllowed(session.policies(), action, resource);
     }
 
     /** A publish's user properties in the order sent, which AWS IoT forwards unchanged to an MQTT 5 subscriber. */
@@ -816,6 +983,14 @@ public class IotMqttBrokerService implements Resettable {
         MqttProperties forwarded = new MqttProperties();
         received.getProperties(MqttProperties.MqttPropertyType.USER_PROPERTY.value()).forEach(forwarded::add);
         return forwarded;
+    }
+
+    /** A publish's Message Expiry Interval in nanoseconds, at least one second, or {@link Long#MAX_VALUE} if absent. */
+    private static long messageExpiryNanos(MqttProperties received) {
+        MqttProperties.MqttProperty<?> interval = received.getProperty(
+                MqttProperties.MqttPropertyType.PUBLICATION_EXPIRY_INTERVAL.value());
+        return interval == null ? Long.MAX_VALUE
+                : TimeUnit.SECONDS.toNanos(Math.max(1L, Integer.toUnsignedLong((Integer) interval.value())));
     }
 
     /**
@@ -874,45 +1049,81 @@ public class IotMqttBrokerService implements Resettable {
     }
 
     /**
-     * Delivers a live copy, RETAIN 0 as on AWS, to each subscriber with a matching subscription, at the
-     * lower of {@code qos} and the highest QoS among its matching subscriptions. Netty encodes
-     * {@code properties} only for an MQTT 5 subscriber. A QoS 1 publish matching a QoS 1
-     * subscription of a disconnected persistent session is stored for it instead.
+     * Delivers a live copy, RETAIN 0 as on AWS, to each subscriber with a matching subscription,
+     * unless the subscriber's policies deny {@code iot:Receive} on {@code topic}, at the lower of
+     * {@code qos} and the highest QoS among its matching subscriptions. Only the user properties
+     * of {@code properties} are forwarded, and Netty encodes them only for an MQTT 5 subscriber.
+     * A QoS 1 publish matching a QoS 1 subscription of a disconnected persistent session is stored
+     * for it instead, and its Message Expiry Interval and {@code iot:Receive} are checked when it
+     * is delivered on the reconnect. Each shared subscription group with a matching filter gets
+     * one copy, sent to a connected member chosen at random as AWS IoT chooses; a group with no
+     * connected member gets nothing.
      */
     private void fanOut(String topic, byte[] payload, int qos, MqttProperties properties) {
+        fanOut(topic, payload, qos, properties, nanoTime.getAsLong(), session -> true);
+    }
+
+    private void fanOut(String topic, byte[] payload, int qos, MqttProperties properties,
+                        long receivedNanos, Predicate<ClientSession> audience) {
         byte[] safePayload = payload == null ? new byte[0] : payload.clone();
+        MqttProperties forwarded = userProperties(properties);
         if (qos > 0) {
+            long expiryNanos = messageExpiryNanos(properties);
             storedSessions.forEach((key, stored) -> {
                 if (grantedQos(stored.subscriptions().values(), topic) < 1) {
                     return;
                 }
                 synchronized (sessionLock) {
                     if (storedSessions.get(key) == stored) {
-                        stored.queued().add(new QueuedMessage(topic, safePayload, properties));
+                        stored.queued().add(new QueuedMessage(topic, safePayload, forwarded, receivedNanos, expiryNanos));
                     }
                 }
             });
         }
+        Map<String, List<SharedMember>> sharedGroups = new HashMap<>();
         for (ClientSession session : sessionsByClient.values()) {
             Map<String, Subscription> subscriptions = subscriptionsByClient.get(session.clientId());
-            int granted = subscriptions == null ? -1 : grantedQos(subscriptions.values(), topic);
-            if (!session.endpoint().isConnected() || granted < 0) {
+            if (subscriptions == null || !session.endpoint().isConnected() || !audience.test(session)) {
                 continue;
             }
-            MqttQoS delivered = MqttQoS.valueOf(Math.min(qos, granted));
-            try {
-                session.endpoint().publish(topic, Buffer.buffer(safePayload), delivered, false, false, session.packetId(delivered),
-                        properties);
-            } catch (IllegalStateException e) {
-                LOG.debugv("IoT MQTT client {0} closed before the publish on {1} reached it", session.clientId(), topic);
+            int granted = grantedQos(subscriptions.values(), topic);
+            List<Subscription> shared = subscriptions.values().stream()
+                    .filter(subscription -> subscription.isShared() && topicMatches(subscription.sharedTopicFilter(), topic))
+                    .toList();
+            if ((granted < 0 && shared.isEmpty()) || !isAllowed(session, "iot:Receive", "topic/" + topic)) {
+                continue;
             }
+            if (granted >= 0) {
+                publishLive(session, topic, safePayload, MqttQoS.valueOf(Math.min(qos, granted)), forwarded);
+            }
+            for (Subscription subscription : shared) {
+                sharedGroups.computeIfAbsent(subscription.sharedGroup(), ignored -> new ArrayList<>())
+                        .add(new SharedMember(session, subscription.qos()));
+            }
+        }
+        for (List<SharedMember> members : sharedGroups.values()) {
+            SharedMember chosen = members.get(ThreadLocalRandom.current().nextInt(members.size()));
+            publishLive(chosen.session(), topic, safePayload, MqttQoS.valueOf(Math.min(qos, chosen.qos())), forwarded);
         }
     }
 
-    /** The highest QoS among the subscriptions matching {@code topic}, or -1 when none does. */
+    private void publishLive(ClientSession session, String topic, byte[] payload, MqttQoS delivered,
+                             MqttProperties properties) {
+        try {
+            session.endpoint().publish(topic, Buffer.buffer(payload), delivered, false, false, session.packetId(delivered),
+                    properties);
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            LOG.debugv("IoT MQTT client {0} closed before the publish on {1} reached it", session.clientId(), topic);
+        }
+    }
+
+    /**
+     * The highest QoS among the non-shared subscriptions matching {@code topic}, or -1 when none
+     * does. Shared subscriptions are left out: they get no retained messages and no stored copies.
+     */
     private int grantedQos(Collection<Subscription> subscriptions, String topic) {
         return subscriptions.stream()
-                .filter(subscription -> topicMatches(subscription.topicFilter(), topic))
+                .filter(subscription -> !subscription.isShared() && topicMatches(subscription.topicFilter(), topic))
                 .mapToInt(Subscription::qos)
                 .max()
                 .orElse(-1);
@@ -928,7 +1139,7 @@ public class IotMqttBrokerService implements Resettable {
                 continue;
             }
             int granted = grantedQos(subscriptions, retained.getTopic());
-            if (granted < 0) {
+            if (granted < 0 || !isAllowed(session, "iot:Receive", "topic/" + retained.getTopic())) {
                 continue;
             }
             byte[] payload = Base64.getDecoder().decode(retained.getPayload());
@@ -944,12 +1155,14 @@ public class IotMqttBrokerService implements Resettable {
      * versionNumber counts up only while the session is still the client id's current one, so a
      * session replaced by a newer connection leaves it alone. A current session with a session
      * expiry is stored for its reconnect with its subscriptions; one without drops them.
+     * The will is published as well, except after an MQTT 3.1.1 DISCONNECT, an MQTT 5 DISCONNECT
+     * with reason code 0x00 or a DeleteConnection that sets preventWillMessage.
      */
     private boolean endSession(ClientSession session, String reason) {
-        return endSession(session, reason, session.sessionExpirySeconds());
+        return endSession(session, reason, session.sessionExpirySeconds(), true);
     }
 
-    private boolean endSession(ClientSession session, String reason, long sessionExpirySeconds) {
+    private boolean endSession(ClientSession session, String reason, long sessionExpirySeconds, boolean withWill) {
         synchronized (sessionLock) {
             if (!session.ended().compareAndSet(false, true)) {
                 return false;
@@ -965,6 +1178,9 @@ public class IotMqttBrokerService implements Resettable {
             }
             if (sessionExpirySeconds == 0) {
                 subscriptionsByClient.remove(session.clientId());
+            }
+            if (withWill) {
+                publishWill(session);
             }
             publishPresence(session, "disconnected", reason);
             return true;
@@ -995,6 +1211,26 @@ public class IotMqttBrokerService implements Resettable {
             vertx.cancelTimer(stored.expiryTimer());
         }
         return stored;
+    }
+
+    private void publishWill(ClientSession session) {
+        MqttWill will = session.endpoint().will();
+        if (will == null || !will.isWillFlag()) {
+            return;
+        }
+        long endedNanos = nanoTime.getAsLong();
+        long admitted = ruleState.get();
+        vertx.runOnContext(ignored -> {
+            if ((admitted & (RULES_RESETTING | RULES_STOPPED)) != 0 || ruleState.get() != admitted) {
+                return;
+            }
+            String topic = will.getWillTopic();
+            byte[] payload = will.getWillMessageBytes();
+            // The Device Shadow service ignores a will, but subscribers and topic rules still receive it.
+            iotService.get().publish(topic, payload, will.isWillRetain(), will.getWillQos(), null,
+                    session.clientId(), rules -> evaluateRulesOnWorker(topic, rules, admitted));
+            fanOut(topic, payload, will.getWillQos(), will.getWillProperties(), endedNanos, subscriber -> true);
+        });
     }
 
     /**
@@ -1040,6 +1276,9 @@ public class IotMqttBrokerService implements Resettable {
         if (topicFilter == null || topicFilter.isBlank()) {
             return false;
         }
+        if (topicFilter.startsWith(SHARED_SUBSCRIPTION_PREFIX)) {
+            return isValidSharedTopicFilter(topicFilter.substring(SHARED_SUBSCRIPTION_PREFIX.length()));
+        }
         String[] levels = topicFilter.split("/", -1);
         for (int i = 0; i < levels.length; i++) {
             String level = levels[i];
@@ -1051,6 +1290,22 @@ public class IotMqttBrokerService implements Resettable {
             }
         }
         return true;
+    }
+
+    /** {@code group} is a shared subscription after {@code $share/}: its share name, a slash, and its topic filter. */
+    private boolean isValidSharedTopicFilter(String group) {
+        int slash = group.indexOf('/');
+        if (slash <= 0) {
+            return false;
+        }
+        String shareName = group.substring(0, slash);
+        String topicFilter = group.substring(slash + 1);
+        if (shareName.contains("+") || shareName.contains("#")
+                || shareName.codePointCount(0, shareName.length()) > MAX_SHARE_NAME_LENGTH
+                || topicFilter.codePointCount(0, topicFilter.length()) > MAX_SHARED_TOPIC_FILTER_LENGTH) {
+            return false;
+        }
+        return isValidTopicFilter(topicFilter);
     }
 
     private boolean topicMatches(String topicFilter, String topic) {
@@ -1078,8 +1333,10 @@ public class IotMqttBrokerService implements Resettable {
         return filterLevels.length == topicLevels.length;
     }
 
-    private void received(ClientSession session) {
-        session.lastPacketNanos().set(nanoTime.getAsLong());
+    private long received(ClientSession session) {
+        long receivedNanos = nanoTime.getAsLong();
+        session.lastPacketNanos().set(receivedNanos);
+        return receivedNanos;
     }
 
     private boolean keepAliveExpired(ClientSession session) {
@@ -1107,7 +1364,8 @@ public class IotMqttBrokerService implements Resettable {
             String region,
             long connectedAt,
             int keepAliveDuration,
-            AtomicInteger packetIds) {
+            AtomicInteger packetIds,
+            IotService.ConnectionPolicies policies) {
 
         /**
          * The packet identifier of a copy sent at {@code qos}: none at QoS 0, otherwise the session's
@@ -1132,10 +1390,53 @@ public class IotMqttBrokerService implements Resettable {
         }
     }
 
+    /** An answer AWS IoT Core gives a client it refuses: the MQTT 5 CONNACK reason code and the reason text. */
+    private enum Refusal {
+        NOT_AUTHORIZED(MqttConnectReturnCode.CONNECTION_REFUSED_NOT_AUTHORIZED_5,
+                "Client is not authenticated/authorized to send the message"),
+        QOS_2_NOT_SUPPORTED(MqttConnectReturnCode.CONNECTION_REFUSED_QOS_NOT_SUPPORTED, "QOS 2 is not supported"),
+        MALFORMED_PACKET(MqttConnectReturnCode.CONNECTION_REFUSED_MALFORMED_PACKET, "Packet is malformed"),
+        RETAIN_ON_RESERVED_TOPIC(MqttConnectReturnCode.CONNECTION_REFUSED_UNSPECIFIED_ERROR,
+                "The retain parameter can't be true when publishing to a reserved topic."),
+        RESERVED_TOPIC(MqttConnectReturnCode.CONNECTION_REFUSED_TOPIC_NAME_INVALID, "Topic can't start with $");
+
+        private final MqttConnectReturnCode code;
+        private final String text;
+
+        Refusal(MqttConnectReturnCode code, String text) {
+            this.code = code;
+            this.text = text;
+        }
+
+        /** The reason string as AWS IoT Core forms it: the answering packet, the text and a request id. */
+        MqttProperties reason(String packet) {
+            MqttProperties properties = new MqttProperties();
+            properties.add(new MqttProperties.StringProperty(MqttProperties.MqttPropertyType.REASON_STRING.value(),
+                    packet + ":" + text + ":" + UUID.randomUUID()));
+            return properties;
+        }
+    }
+
     private record HistoryKey(String accountId, String region, String clientId) {
     }
 
     private record Subscription(String topicFilter, int qos) {
+
+        boolean isShared() {
+            return topicFilter.startsWith(SHARED_SUBSCRIPTION_PREFIX);
+        }
+
+        /** The share name and topic filter, which together name the group the subscription joins. */
+        String sharedGroup() {
+            return topicFilter.substring(SHARED_SUBSCRIPTION_PREFIX.length());
+        }
+
+        String sharedTopicFilter() {
+            return IotMqttBrokerService.sharedTopicFilter(topicFilter);
+        }
+    }
+
+    private record SharedMember(ClientSession session, int qos) {
     }
 
     /** A disconnected persistent session; its queue is only touched under the session lock. */
@@ -1143,7 +1444,8 @@ public class IotMqttBrokerService implements Resettable {
                                  long expiryTimer) {
     }
 
-    private record QueuedMessage(String topic, byte[] payload, MqttProperties properties) {
+    private record QueuedMessage(String topic, byte[] payload, MqttProperties properties, long receivedNanos,
+                                 long expiryNanos) {
     }
 
     record ConnectionInfo(String clientId, String address, int port) {

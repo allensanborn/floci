@@ -9,6 +9,7 @@ import io.floci.aws.services.docdb.DocDbQueryHandler;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.neptune.NeptuneQueryHandler;
 import io.floci.aws.services.rds.export.RdsExportTaskService;
+import io.floci.aws.services.rds.integration.RdsIntegrationService;
 import io.floci.aws.services.rds.model.DatabaseEngine;
 import io.floci.aws.services.rds.model.DbCluster;
 import io.floci.aws.services.rds.model.DbClusterParameterGroup;
@@ -60,6 +61,7 @@ class RdsQueryHandlerTest {
 
     private RdsService service;
     private RdsExportTaskService exportTaskService;
+    private RdsIntegrationService integrationService;
     private DocDbQueryHandler docDbHandler;
     private NeptuneQueryHandler neptuneHandler;
     private RdsQueryHandler handler;
@@ -68,6 +70,9 @@ class RdsQueryHandlerTest {
     @BeforeEach
     void setUp() {
         service = mock(RdsService.class);
+        when(service.getDbCluster(any(), any())).thenAnswer(inv -> makeCluster(inv.getArgument(0)));
+        when(service.setDbClusterRequestSettings(any(), any(), any(), any(), any()))
+                .thenAnswer(inv -> makeCluster(inv.getArgument(0)));
         when(service.instanceCertificate(any())).thenReturn(
                 new RdsService.InstanceCertificate("rds-ca-rsa2048-g1", Instant.parse("2061-05-25T23:34:57Z")));
         EmulatorConfig config = mock(EmulatorConfig.class);
@@ -75,12 +80,14 @@ class RdsQueryHandlerTest {
         EmulatorConfig.RdsServiceConfig rdsConfig = mock(EmulatorConfig.RdsServiceConfig.class);
         when(config.services()).thenReturn(servicesConfig);
         when(servicesConfig.rds()).thenReturn(rdsConfig);
-        when(config.defaultAvailabilityZone()).thenReturn("us-east-1a");
+        when(config.defaultRegion()).thenReturn("us-east-1");
+        when(config.defaultAvailabilityZone()).thenReturn("us-east-1c");
         docDbHandler = mock(DocDbQueryHandler.class);
         neptuneHandler = mock(NeptuneQueryHandler.class);
         exportTaskService = mock(RdsExportTaskService.class);
-        handler = new RdsQueryHandler(service, exportTaskService, config, regionResolver, docDbHandler,
-                neptuneHandler);
+        integrationService = mock(RdsIntegrationService.class);
+        handler = new RdsQueryHandler(service, exportTaskService, integrationService, config,
+                regionResolver, docDbHandler, neptuneHandler);
     }
 
     @ParameterizedTest
@@ -298,7 +305,7 @@ class RdsQueryHandlerTest {
         boolean enabled = Boolean.parseBoolean(value);
         Boolean setting = value == null ? null : enabled;
         ArgumentCaptor<DbInstanceSettings> settings = ArgumentCaptor.forClass(DbInstanceSettings.class);
-        when(service.createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 isNull(), isNull(), isNull(), eq("db.t3.micro"), eq(20), eq(enabled),
                 isNull(), isNull(), isNull(), isNull(), eq(enabled), eq(enabled), isNull(),
                 eq(Map.of()), eq(List.of()), isNull(), isNull(), eq(true), settings.capture(),
@@ -350,7 +357,7 @@ class RdsQueryHandlerTest {
     @Test
     void caCertificateIdentifierReachesTheServiceFromEveryActionThatTakesIt() {
         ArgumentCaptor<DbInstanceSettings> created = ArgumentCaptor.forClass(DbInstanceSettings.class);
-        when(service.createDbInstance(eq("mydb"), any(), any(), any(), any(), any(), any(), anyInt(), anyBoolean(),
+        when(service.beginCreateDbInstance(eq("mydb"), any(), any(), any(), any(), any(), any(), anyInt(), anyBoolean(),
                 any(), any(), any(), any(), anyBoolean(), anyBoolean(), any(), any(), any(), any(), any(),
                 anyBoolean(), created.capture(), any(), any(), any())).thenReturn(makeInstance("mydb"));
         ArgumentCaptor<DbInstanceSettings> modified = ArgumentCaptor.forClass(DbInstanceSettings.class);
@@ -453,6 +460,33 @@ class RdsQueryHandlerTest {
     }
 
     @Test
+    void describeDbInstances_anInstanceWithNoZoneReportsTheDefaultZoneOfItsRegion() {
+        DbInstance elsewhere = makeInstance("elsewhere");
+        elsewhere.setDbInstanceArn("arn:aws:rds:eu-west-1:000000000000:db:elsewhere");
+        DbInstance china = makeInstance("china");
+        china.setDbInstanceArn("arn:aws-cn:rds:cn-north-1:000000000000:db:china");
+        DbInstance home = makeInstance("home");
+        home.setDbInstanceArn("arn:aws:rds:us-east-1:000000000000:db:home");
+        DbInstance stored = makeInstance("stored-without-arn");
+
+        assertEquals("eu-west-1a", describedZone(elsewhere));
+        assertEquals("cn-north-1a", describedZone(china));
+        // The configured zone describes the configured default Region, and a record with no ARN is in it.
+        assertEquals("us-east-1c", describedZone(home));
+        assertEquals("us-east-1c", describedZone(stored));
+    }
+
+    private String describedZone(DbInstance instance) {
+        when(service.listDbInstances(null, null)).thenReturn(List.of(instance));
+        String body = (String) handler.handle("DescribeDBInstances", params()).getEntity();
+        String open = "<AvailabilityZone>";
+        int start = body.indexOf(open) + open.length();
+        assertEquals("<Name>" + body.substring(start, body.indexOf("</AvailabilityZone>")) + "</Name>",
+                body.substring(body.indexOf("<Name>"), body.indexOf("</Name>") + "</Name>".length()), body);
+        return body.substring(start, body.indexOf("</AvailabilityZone>"));
+    }
+
+    @Test
     void describeDbInstances_standardStorageReportsZeroThroughput() {
         // The API refuses StorageType=standard, so only a stored record can carry it.
         DbInstance instance = makeInstance("std");
@@ -480,6 +514,53 @@ class RdsQueryHandlerTest {
             assertTrue(body.contains("<Iops>" + row[1] + "</Iops>"), body);
             assertTrue(body.contains("<StorageThroughput>" + row[2] + "</StorageThroughput>"), body);
         }
+    }
+
+    @Test
+    void describeDbInstances_reportsTheStandbyZoneOfAMultiAzInstance() {
+        // No request field sets the standby zone: RDS picks a second zone from the DB subnet group,
+        // and Terraform's aws_db_instance reads the answer back as drift when it is absent.
+        DbInstance instance = makeInstance("multiaz");
+        instance.setMultiAz(true);
+        when(service.listDbInstances(null, null)).thenReturn(List.of(instance));
+        when(service.standbyAvailabilityZone(instance)).thenReturn("us-east-1b");
+
+        String body = (String) handler.handle("DescribeDBInstances", params()).getEntity();
+
+        assertTrue(body.contains("<SecondaryAvailabilityZone>us-east-1b</SecondaryAvailabilityZone>"), body);
+    }
+
+    @Test
+    void describeDbInstances_reportsNoStandbyZoneForAClusterMember() {
+        // A cluster member reports MultiAZ for the cluster, but the cluster owns the zone pairing.
+        DbInstance instance = makeInstance("clustermember");
+        instance.setAvailabilityZone("us-east-1a");
+        instance.setMultiAz(true);
+        instance.setDbClusterIdentifier("cluster-multiaz");
+        when(service.listDbInstances(null, null)).thenReturn(List.of(instance));
+
+        Response response = handler.handle("DescribeDBInstances", params());
+        String body = (String) response.getEntity();
+
+        assertEquals(200, response.getStatus(), body);
+        assertTrue(body.contains("<DBInstanceIdentifier>clustermember</DBInstanceIdentifier>"), body);
+
+        assertFalse(body.contains("SecondaryAvailabilityZone"), body);
+    }
+
+    @Test
+    void describeDbInstances_reportsNoStandbyZoneWithoutMultiAz() {
+        DbInstance instance = makeInstance("singleaz");
+        instance.setAvailabilityZone("us-east-1a");
+        when(service.listDbInstances(null, null)).thenReturn(List.of(instance));
+
+        Response response = handler.handle("DescribeDBInstances", params());
+        String body = (String) response.getEntity();
+
+        assertEquals(200, response.getStatus(), body);
+        assertTrue(body.contains("<DBInstanceIdentifier>singleaz</DBInstanceIdentifier>"), body);
+
+        assertFalse(body.contains("SecondaryAvailabilityZone"), body);
     }
 
     @Test
@@ -654,7 +735,7 @@ class RdsQueryHandlerTest {
     @Test
     void createDbInstance_forwardsDeletionProtection() {
         DbInstance instance = makeInstance("mydb");
-        when(service.createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 eq(null), eq(null), eq(null), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq(null), eq(null), eq(null), eq(false), eq(false), eq(null),
                 any(), any(), isNull(), isNull(), eq(true), any(DbInstanceSettings.class), isNull(), isNull(), eq(true)))
@@ -667,7 +748,7 @@ class RdsQueryHandlerTest {
 
         handler.handle("CreateDBInstance", p);
 
-        verify(service).createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        verify(service).beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 eq(null), eq(null), eq(null), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq(null), eq(null), eq(null), eq(false), eq(false), eq(null),
                 any(), any(), isNull(), isNull(), eq(true), any(DbInstanceSettings.class), isNull(), isNull(), eq(true));
@@ -808,6 +889,63 @@ class RdsQueryHandlerTest {
     }
 
     @Test
+    void describeDbInstances_filterByDbClusterId_keepsOnlyThatClustersInstances() {
+        DbInstance writer = makeInstance("c1-writer");
+        writer.setDbClusterIdentifier("c1");
+        DbInstance other = makeInstance("c2-writer");
+        other.setDbClusterIdentifier("c2");
+        DbInstance standalone = makeInstance("standalone");
+        when(service.listDbInstances(null, null)).thenReturn(List.of(writer, other, standalone));
+
+        MultivaluedMap<String, String> p = params();
+        p.add("Filters.Filter.1.Name", "db-cluster-id");
+        p.add("Filters.Filter.1.Values.Value.1", "c1");
+        String body = (String) handler.handle("DescribeDBInstances", p).getEntity();
+
+        assertTrue(body.contains("<DBInstanceIdentifier>c1-writer</DBInstanceIdentifier>"));
+        assertFalse(body.contains("c2-writer"), "an instance of another cluster must not be listed");
+        assertFalse(body.contains("standalone"), "an instance outside any cluster must not be listed");
+    }
+
+    @Test
+    void describeDbInstances_filterByDbClusterId_acceptsAClusterArnAndSeveralValues() {
+        DbInstance first = makeInstance("c1-writer");
+        first.setDbClusterIdentifier("c1");
+        DbInstance second = makeInstance("c2-writer");
+        second.setDbClusterIdentifier("C2");
+        DbInstance third = makeInstance("c3-writer");
+        third.setDbClusterIdentifier("c3");
+        when(service.listDbInstances(null, null)).thenReturn(List.of(first, second, third));
+
+        MultivaluedMap<String, String> p = params();
+        p.add("Filters.Filter.1.Name", "db-cluster-id");
+        p.add("Filters.Filter.1.Values.Value.1", "arn:aws:rds:us-east-1:000000000000:cluster:c1");
+        p.add("Filters.Filter.1.Values.Value.2", "c2");
+        String body = (String) handler.handle("DescribeDBInstances", p).getEntity();
+
+        assertTrue(body.contains("<DBInstanceIdentifier>c1-writer</DBInstanceIdentifier>"));
+        assertTrue(body.contains("<DBInstanceIdentifier>c2-writer</DBInstanceIdentifier>"),
+                "the identifier is matched without regard to case");
+        assertFalse(body.contains("c3-writer"));
+    }
+
+    @Test
+    void describeDbInstances_filterByDbClusterIdAndInstanceId_appliesBoth() {
+        DbInstance writer = makeInstance("c1-writer");
+        writer.setDbClusterIdentifier("c1");
+        when(service.listDbInstances("c1-writer", null)).thenReturn(List.of(writer));
+
+        MultivaluedMap<String, String> p = params();
+        p.add("Filters.Filter.1.Name", "db-instance-id");
+        p.add("Filters.Filter.1.Values.Value.1", "c1-writer");
+        p.add("Filters.Filter.2.Name", "db-cluster-id");
+        p.add("Filters.Filter.2.Values.Value.1", "another-cluster");
+        String body = (String) handler.handle("DescribeDBInstances", p).getEntity();
+
+        assertFalse(body.contains("c1-writer"), "both filters must hold: the instance is not in that cluster");
+    }
+
+    @Test
     void describeDbInstances_directIdentifierTakesPriorityOverFilters() {
         when(service.listDbInstances(any(), ArgumentMatchers.isNull()))
                 .thenReturn(List.of());
@@ -913,7 +1051,7 @@ class RdsQueryHandlerTest {
                 any(DbInstanceSettings.class), isNull(), any(DbInstanceScalingChanges.class), isNull(), isNull());
         verify(service).rebootDbInstance("mydb", "us-west-2");
         verify(service).listDbClusters(null, "us-west-2");
-        verify(service).getDbCluster("mycluster", "us-west-2");
+        verify(service, times(2)).getDbCluster("mycluster", "us-west-2");
         verify(service).deleteDbCluster("mycluster", "us-west-2", true);
         verify(service).modifyDbCluster("mycluster", null, null,
                 null, null, null, null, null, null, false, false, "us-west-2");
@@ -925,6 +1063,7 @@ class RdsQueryHandlerTest {
         cluster.setMasterUserSecretArn("arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!cluster-ABC");
         cluster.setMasterUserSecretStatus("active");
         cluster.setMasterUserSecretKmsKeyId("kms-key-1");
+        when(service.setDbClusterRequestSettings(any(), any(), any(), any(), any())).thenReturn(cluster);
         when(service.createDbCluster(eq("mycluster"), eq("aurora-postgresql"), any(),
                 eq("omni_admin"), isNull(), eq("omni"), eq(false), isNull(),
                 isNull(), isNull(), eq(false), any(),
@@ -1033,6 +1172,7 @@ class RdsQueryHandlerTest {
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void modifyDbClusterForwardsRotationAndApplyImmediately(boolean rotatePassword, boolean applyImmediately) {
         DbCluster cluster = makeCluster("mycluster");
+        when(service.setDbClusterRequestSettings(any(), any(), any(), any(), any())).thenReturn(cluster);
         when(service.modifyDbCluster("mycluster", null, null, null, null, null,
                 null, null, null, rotatePassword, applyImmediately, "us-west-2")).thenReturn(cluster);
         MultivaluedMap<String, String> p = params();
@@ -1148,7 +1288,7 @@ class RdsQueryHandlerTest {
     @Test
     void createDbInstance_passesCreateTagsToService() {
         DbInstance instance = makeInstance("mydb");
-        when(service.createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 eq(null), eq(null), eq(null), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq(null), eq(null), eq(null), eq(false), eq(false), eq(null),
                 eq(Map.of("example:ClusterId", "cluster-a", "Name", "mydb")), eq(List.of()), isNull(), isNull(), eq(true), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
@@ -1163,7 +1303,7 @@ class RdsQueryHandlerTest {
         p.add("Tags.member.2.Value", "mydb");
         handler.handle("CreateDBInstance", p);
 
-        verify(service).createDbInstance("mydb", "postgres", "16.3",
+        verify(service).beginCreateDbInstance("mydb", "postgres", "16.3",
                 null, null, null, "db.t3.micro", 20, false, null, null, null, null, false, false, null,
                 Map.of("example:ClusterId", "cluster-a", "Name", "mydb"), List.of(), null, null, true, DbInstanceSettings.defaults(), null, null, null);
     }
@@ -1172,7 +1312,7 @@ class RdsQueryHandlerTest {
     void createDbInstance_passesVpcSecurityGroupsToServiceAndXml() {
         DbInstance instance = makeInstance("mydb");
         instance.setVpcSecurityGroupIds(List.of("sg-123", "sg-456"));
-        when(service.createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 eq(null), eq(null), eq(null), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq(null), eq(null), eq(null), eq(false), eq(false), eq(null),
                 eq(Map.of()), eq(List.of("sg-123", "sg-456")), isNull(), isNull(), eq(true), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
@@ -1188,7 +1328,7 @@ class RdsQueryHandlerTest {
         String body = (String) response.getEntity();
         assertTrue(body.contains("<VpcSecurityGroupId>sg-123</VpcSecurityGroupId>"));
         assertTrue(body.contains("<VpcSecurityGroupId>sg-456</VpcSecurityGroupId>"));
-        verify(service).createDbInstance("mydb", "postgres", "16.3",
+        verify(service).beginCreateDbInstance("mydb", "postgres", "16.3",
                 null, null, null, "db.t3.micro", 20, false, null, null, null, null, false, false, null,
                 Map.of(), List.of("sg-123", "sg-456"), null, null, true, DbInstanceSettings.defaults(), null, null, null);
     }
@@ -1204,7 +1344,7 @@ class RdsQueryHandlerTest {
 
         assertEquals(400, response.getStatus());
         assertTrue(((String) response.getEntity()).contains("InvalidParameterValue"));
-        verify(service, never()).createDbInstance(any(), any(), any(), any(), any(), any(), any(),
+        verify(service, never()).beginCreateDbInstance(any(), any(), any(), any(), any(), any(), any(),
                 anyInt(), anyBoolean(), any(), any(), any(), any(), anyBoolean(), anyBoolean(),
                 any(), any(), any(), any(), any(), anyBoolean(), any(DbInstanceSettings.class), isNull(), isNull(), isNull());
     }
@@ -1319,7 +1459,7 @@ class RdsQueryHandlerTest {
     @Test
     void createDbInstance_invalidAllocatedStorageFallsBackToDefaultAndEngineVersionDefaults() {
         DbInstance instance = makeInstance("mydb");
-        when(service.createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 eq("admin"), eq("secret"), eq("dbname"), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq(null), eq(null), eq(null), eq(false), eq(false),
                 eq(null), eq(Map.of()), eq(List.of()), isNull(), isNull(), eq(true), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
@@ -1334,7 +1474,7 @@ class RdsQueryHandlerTest {
         p.add("AllocatedStorage", "not-a-number");
         handler.handle("CreateDBInstance", p);
 
-        verify(service).createDbInstance("mydb", "postgres", "16.3",
+        verify(service).beginCreateDbInstance("mydb", "postgres", "16.3",
                 "admin", "secret", "dbname", "db.t3.micro", 20, false, null, null, null, null, false, false,
                 null, Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, null, null);
     }
@@ -1345,7 +1485,7 @@ class RdsQueryHandlerTest {
         instance.setMasterUserSecretArn("arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-123456");
         instance.setMasterUserSecretStatus("active");
         instance.setMasterUserSecretKmsKeyId("kms-key-1");
-        when(service.createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 eq("admin"), eq(null), eq("dbname"), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq(null), eq(null), eq(null), eq(false), eq(true),
                 eq("kms-key-1"), eq(Map.of()), eq(List.of()), isNull(), isNull(), eq(true), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
@@ -1365,7 +1505,7 @@ class RdsQueryHandlerTest {
         assertTrue(body.contains("<SecretArn>arn:aws:secretsmanager:us-east-1:000000000000:secret:rds!db-123456</SecretArn>"));
         assertTrue(body.contains("<SecretStatus>active</SecretStatus>"));
         assertTrue(body.contains("<KmsKeyId>kms-key-1</KmsKeyId>"));
-        verify(service).createDbInstance("mydb", "postgres", "16.3",
+        verify(service).beginCreateDbInstance("mydb", "postgres", "16.3",
                 "admin", null, "dbname", "db.t3.micro", 20, false, null, null, null, null, false, true,
                 "kms-key-1", Map.of(), List.of(), null, null, true, DbInstanceSettings.defaults(), null, null, null);
     }
@@ -1377,7 +1517,7 @@ class RdsQueryHandlerTest {
         instance.setDbSubnetGroupName("default");
         instance.setAvailabilityZone("ap-northeast-1a");
         instance.setMultiAz(true);
-        when(service.createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 eq("admin"), eq("secret"), eq("dbname"), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq("default"), eq(null), eq("ap-northeast-1a"), eq(true),
                 eq(false), eq(null), eq(Map.of()), eq(List.of()), isNull(), isNull(), eq(true), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
@@ -1407,7 +1547,7 @@ class RdsQueryHandlerTest {
     void createDbInstance_honorsExplicitAutoMinorVersionUpgradeFalse() {
         DbInstance instance = makeInstance("mydb");
         instance.setAutoMinorVersionUpgrade(false);
-        when(service.createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 eq(null), eq(null), eq(null), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq(null), eq(null), eq(null), eq(false),
                 eq(false), eq(null), eq(Map.of()), eq(List.of()), isNull(), isNull(), eq(false), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
@@ -1427,7 +1567,7 @@ class RdsQueryHandlerTest {
 
     @Test
     void createDbInstance_unknownSubnetGroupShouldFailValidation() {
-        when(service.createDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("postgres"), eq("16.3"),
                 eq("admin"), eq("secret"), eq("dbname"), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq("missing-subnet-group"), eq(null), eq(null), eq(false),
                 eq(false), eq(null), eq(Map.of()), eq(List.of()), isNull(), isNull(), eq(true), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
@@ -1519,7 +1659,7 @@ class RdsQueryHandlerTest {
         // Handler defaults version to "1.0" for unknown engines, then the service
         // rejects the engine. Verify the full error path: version defaulting +
         // AwsException wrapping into a 400 query error.
-        when(service.createDbInstance(eq("mydb"), eq("oracle"), eq("1.0"),
+        when(service.beginCreateDbInstance(eq("mydb"), eq("oracle"), eq("1.0"),
                 eq(null), eq(null), eq(null), eq("db.t3.micro"),
                 eq(20), eq(false), eq(null), eq(null), eq(null), eq(null), eq(false), eq(false),
                 eq(null), eq(Map.of()), eq(List.of()), isNull(), isNull(), eq(true), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
@@ -3022,7 +3162,7 @@ class RdsQueryHandlerTest {
     void restoreClusterActionsPreserveIamValuesAndOmission(String value) {
         Boolean enabled = value == null ? null : Boolean.parseBoolean(value);
         when(service.restoreDbClusterFromSnapshot(eq("restored"), eq("snapshot"), eq("aurora-postgresql"),
-                isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), eq(enabled), isNull(),
+                isNull(), isNull(), isNull(), isNull(), isNull(), eq(List.of()), eq(enabled), isNull(),
                 eq(false), eq(Map.of()), isNull())).thenReturn(makeCluster("restored"));
         when(service.restoreDbClusterToPointInTime(eq("restored"), eq("source"), isNull(), isNull(),
                 isNull(), eq(true), isNull(), isNull(), isNull(), eq(enabled), isNull(),
@@ -3037,7 +3177,7 @@ class RdsQueryHandlerTest {
 
         assertEquals(200, handler.handle("RestoreDBClusterFromSnapshot", p).getStatus());
         verify(service).restoreDbClusterFromSnapshot("restored", "snapshot", "aurora-postgresql",
-                null, null, null, null, null, null, enabled, null, false, Map.of(), null);
+                null, null, null, null, null, List.of(), enabled, null, false, Map.of(), null);
         p.putSingle("SourceDBClusterIdentifier", "source");
         p.putSingle("UseLatestRestorableTime", "true");
         assertEquals(200, handler.handle("RestoreDBClusterToPointInTime", p).getStatus());
@@ -3335,6 +3475,35 @@ class RdsQueryHandlerTest {
         assertEquals("MEMCACHED", include.getValue().getFirst().getOptionName());
     }
 
+    /**
+     * Options and their settings are read as every Query list is, past a gap in the numbering too, which is what IAM
+     * reads the roles an option setting passes from.
+     */
+    @Test
+    void modifyOptionGroup_readsOptionsAndSettingsPastAGap() {
+        when(service.modifyOptionGroup(eq("og1"), anyList(), anyList(), isNull()))
+                .thenReturn(makeOptionGroup("og1"));
+
+        MultivaluedMap<String, String> p = params();
+        p.add("OptionGroupName", "og1");
+        p.add("OptionsToInclude.OptionConfiguration.1.OptionName", "SQLSERVER_AUDIT");
+        String settings = "OptionsToInclude.OptionConfiguration.1.OptionSettings.OptionSetting.";
+        p.add(settings + "1.Name", "ENABLE_COMPRESSION");
+        p.add(settings + "1.Value", "true");
+        p.add(settings + "3.Name", "IAM_ROLE_ARN");
+        p.add(settings + "3.Value", "arn:aws:iam::000000000000:role/audit");
+        p.add("OptionsToInclude.OptionConfiguration.3.OptionName", "MEMCACHED");
+        handler.handle("ModifyOptionGroup", p);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<OptionGroupOption>> include = ArgumentCaptor.forClass(List.class);
+        verify(service).modifyOptionGroup(eq("og1"), include.capture(), anyList(), isNull());
+        assertEquals(List.of("SQLSERVER_AUDIT", "MEMCACHED"),
+                include.getValue().stream().map(OptionGroupOption::getOptionName).toList());
+        assertEquals(Map.of("ENABLE_COMPRESSION", "true", "IAM_ROLE_ARN", "arn:aws:iam::000000000000:role/audit"),
+                include.getValue().getFirst().getOptionSettings());
+    }
+
     @Test
     void modifyOptionGroup_parsesOptionsToRemove() {
         when(service.modifyOptionGroup(eq("og1"), anyList(), anyList(), isNull()))
@@ -3435,7 +3604,7 @@ class RdsQueryHandlerTest {
     @Test
     void createDbInstance_passesOptionGroupName() {
         DbInstance instance = makeInstance("mydb");
-        when(service.createDbInstance(any(), any(), any(), any(), any(), any(), any(),
+        when(service.beginCreateDbInstance(any(), any(), any(), any(), any(), any(), any(),
                 anyInt(), anyBoolean(), any(), any(), any(), any(), anyBoolean(), anyBoolean(),
                 any(), any(), anyList(), any(), any(), anyBoolean(), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
                 .thenReturn(instance);
@@ -3447,7 +3616,7 @@ class RdsQueryHandlerTest {
         Response response = handler.handle("CreateDBInstance", p);
 
         assertEquals(200, response.getStatus());
-        verify(service).createDbInstance(eq("mydb"), eq("mysql"), any(), any(), any(), any(),
+        verify(service).beginCreateDbInstance(eq("mydb"), eq("mysql"), any(), any(), any(), any(),
                 any(), anyInt(), anyBoolean(), any(), any(), any(), any(), anyBoolean(),
                 anyBoolean(), any(), any(), anyList(), eq("og1"), any(), anyBoolean(), any(DbInstanceSettings.class), isNull(), isNull(), isNull());
     }
@@ -3583,8 +3752,8 @@ class RdsQueryHandlerTest {
         group.setDbSubnetGroupArn("arn:aws:rds:us-east-1:123456789012:subgrp:default");
         group.setVpcId("vpc-default");
         group.setSubnetGroupStatus("Complete");
-        group.setSubnetIds(List.of(Ec2Service.defaultSubnetId("us-east-1", "a"), Ec2Service.defaultSubnetId("us-east-1", "b")));
-        group.setSubnetAvailabilityZones(Map.of(Ec2Service.defaultSubnetId("us-east-1", "a"), "us-east-1a", Ec2Service.defaultSubnetId("us-east-1", "b"), "us-east-1b"));
+        group.setSubnetIds(List.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000")));
+        group.setSubnetAvailabilityZones(Map.of(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), "us-east-1a", Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000"), "us-east-1b"));
         return group;
     }
 
@@ -3821,7 +3990,7 @@ class RdsQueryHandlerTest {
     @Test
     void createDbInstance_passesStorageAndBackupSettingsToService() {
         DbInstance instance = makeInstance("mydb");
-        when(service.createDbInstance(any(), any(), any(), any(), any(), any(), any(),
+        when(service.beginCreateDbInstance(any(), any(), any(), any(), any(), any(), any(),
                 anyInt(), anyBoolean(), any(), any(), any(), any(), anyBoolean(), anyBoolean(),
                 any(), any(), anyList(), any(), any(), anyBoolean(), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
                 .thenReturn(instance);
@@ -3839,7 +4008,7 @@ class RdsQueryHandlerTest {
         assertEquals(200, handler.handle("CreateDBInstance", p).getStatus());
 
         ArgumentCaptor<DbInstanceSettings> captor = ArgumentCaptor.forClass(DbInstanceSettings.class);
-        verify(service).createDbInstance(any(), any(), any(), any(), any(), any(), any(),
+        verify(service).beginCreateDbInstance(any(), any(), any(), any(), any(), any(), any(),
                 anyInt(), anyBoolean(), any(), any(), any(), any(), anyBoolean(), anyBoolean(),
                 any(), any(), anyList(), any(), any(), anyBoolean(), captor.capture(), isNull(), isNull(), isNull());
         DbInstanceSettings settings = captor.getValue();
@@ -3854,7 +4023,7 @@ class RdsQueryHandlerTest {
     @Test
     void createDbInstance_omittedSettingsReachServiceAsNull() {
         DbInstance instance = makeInstance("mydb");
-        when(service.createDbInstance(any(), any(), any(), any(), any(), any(), any(),
+        when(service.beginCreateDbInstance(any(), any(), any(), any(), any(), any(), any(),
                 anyInt(), anyBoolean(), any(), any(), any(), any(), anyBoolean(), anyBoolean(),
                 any(), any(), anyList(), any(), any(), anyBoolean(), any(DbInstanceSettings.class), isNull(), isNull(), isNull()))
                 .thenReturn(instance);
@@ -3865,7 +4034,7 @@ class RdsQueryHandlerTest {
         handler.handle("CreateDBInstance", p);
 
         ArgumentCaptor<DbInstanceSettings> captor = ArgumentCaptor.forClass(DbInstanceSettings.class);
-        verify(service).createDbInstance(any(), any(), any(), any(), any(), any(), any(),
+        verify(service).beginCreateDbInstance(any(), any(), any(), any(), any(), any(), any(),
                 anyInt(), anyBoolean(), any(), any(), any(), any(), anyBoolean(), anyBoolean(),
                 any(), any(), anyList(), any(), any(), anyBoolean(), captor.capture(), isNull(), isNull(), isNull());
         assertEquals(DbInstanceSettings.defaults(), captor.getValue());
@@ -3883,7 +4052,7 @@ class RdsQueryHandlerTest {
         assertEquals(400, response.getStatus());
         String body = (String) response.getEntity();
         assertTrue(body.contains("<Code>InvalidParameterValue</Code>"), body);
-        verify(service, never()).createDbInstance(any(), any(), any(), any(), any(), any(), any(),
+        verify(service, never()).beginCreateDbInstance(any(), any(), any(), any(), any(), any(), any(),
                 anyInt(), anyBoolean(), any(), any(), any(), any(), anyBoolean(), anyBoolean(),
                 any(), any(), anyList(), any(), any(), anyBoolean(), any(DbInstanceSettings.class), isNull(), isNull(), isNull());
     }
@@ -4013,7 +4182,7 @@ class RdsQueryHandlerTest {
 
     @Test
     void unhandledExceptionRendersXmlInternalFailure() {
-        when(service.createDbInstance(any(), any(), any(), any(), any(), any(),
+        when(service.beginCreateDbInstance(any(), any(), any(), any(), any(), any(),
                 any(), anyInt(), anyBoolean(), any(), any(), any(), any(), anyBoolean(),
                 anyBoolean(), any(), any(), any(), any(), any(), anyBoolean(), any(), any(), any(), any()))
                 .thenThrow(new RuntimeException("Docker daemon connection failed"));
@@ -4121,5 +4290,32 @@ class RdsQueryHandlerTest {
     @Test
     void modifyDbInstanceAcceptsFalseWithoutAPasswordOnAnUnmanagedInstance() {
         assertEquals(200, modifyInstanceManage(false, null).getStatus());
+    }
+
+    @Test
+    void createIntegration_rejectsIncompleteEncryptionContextEntry() {
+        MultivaluedMap<String, String> missingValue = params();
+        missingValue.add("IntegrationName", "orders-zero-etl");
+        missingValue.add("SourceArn", "arn:aws:rds:us-east-1:000000000000:cluster:orders-src");
+        missingValue.add("TargetArn", "arn:aws:redshift-serverless:us-east-1:000000000000:namespace/ns-1");
+        missingValue.add("KMSKeyId", "alias/orders");
+        missingValue.add("AdditionalEncryptionContext.entry.1.key", "purpose");
+
+        Response missingValueResponse = handler.handle("CreateIntegration", missingValue);
+        assertEquals(400, missingValueResponse.getStatus());
+        assertTrue(((String) missingValueResponse.getEntity()).contains("<Code>InvalidParameterValue</Code>"));
+
+        MultivaluedMap<String, String> missingKey = params();
+        missingKey.add("IntegrationName", "orders-zero-etl");
+        missingKey.add("SourceArn", "arn:aws:rds:us-east-1:000000000000:cluster:orders-src");
+        missingKey.add("TargetArn", "arn:aws:redshift-serverless:us-east-1:000000000000:namespace/ns-1");
+        missingKey.add("KMSKeyId", "alias/orders");
+        missingKey.add("AdditionalEncryptionContext.entry.1.value", "analytics");
+
+        Response missingKeyResponse = handler.handle("CreateIntegration", missingKey);
+        assertEquals(400, missingKeyResponse.getStatus());
+        assertTrue(((String) missingKeyResponse.getEntity()).contains("<Code>InvalidParameterValue</Code>"));
+
+        verifyNoInteractions(integrationService);
     }
 }

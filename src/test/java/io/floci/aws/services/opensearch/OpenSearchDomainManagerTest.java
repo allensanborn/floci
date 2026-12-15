@@ -1,5 +1,9 @@
 package io.floci.aws.services.opensearch;
 
+import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.command.CopyArchiveToContainerCmd;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.docker.ContainerBuilder;
@@ -8,33 +12,51 @@ import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
 import io.floci.aws.core.common.docker.PortAllocator;
+import io.floci.aws.services.opensearch.model.AdvancedSecurityOptions;
 import io.floci.aws.services.opensearch.model.Domain;
 import io.floci.aws.services.opensearch.model.VolumeOwnership;
+import io.floci.aws.testing.ParallelLocks;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatchers;
 import org.mockito.InOrder;
 import org.mockito.MockMakers;
 import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -46,16 +68,20 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
+// The readiness test binds an ephemeral port for its HTTP server and dials it while it is bound.
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class OpenSearchDomainManagerTest {
 
     private EmulatorConfig config;
     private EmulatorConfig.DockerConfig docker;
     private EmulatorConfig.StorageConfig storage;
     private EmulatorConfig.OpenSearchServiceConfig opensearch;
+    private EmulatorConfig.OpenSearchServiceConfig.FineGrainedAccessControlConfig fineGrainedAccessControl;
     private ContainerLifecycleManager lifecycleManager;
     private ContainerBuilder.Builder builder;
     private ContainerDetector containerDetector;
     private PortAllocator portAllocator;
+    private OpenSearchSecurityFronts securityFronts;
     private OpenSearchDomainManager manager;
 
     @BeforeEach
@@ -78,6 +104,8 @@ class OpenSearchDomainManagerTest {
         when(opensearch.proxyMaxPort()).thenReturn(9499);
         when(opensearch.defaultImage()).thenReturn(Optional.of("opensearchproject/opensearch:2.11.0"));
         when(opensearch.dataVolume()).thenReturn(Optional.empty());
+        fineGrainedAccessControl = mock(EmulatorConfig.OpenSearchServiceConfig.FineGrainedAccessControlConfig.class);
+        when(opensearch.fineGrainedAccessControl()).thenReturn(fineGrainedAccessControl);
 
         portAllocator = mock(PortAllocator.class);
         when(portAllocator.allocate(9400, 9499)).thenReturn(9400);
@@ -90,8 +118,9 @@ class OpenSearchDomainManagerTest {
         when(containerBuilder.newContainer(anyString())).thenReturn(builder);
         when(builder.build()).thenReturn(new ContainerSpec("test-image"));
         containerDetector = mock(ContainerDetector.class);
+        securityFronts = mock(OpenSearchSecurityFronts.class);
         manager = new OpenSearchDomainManager(containerBuilder, lifecycleManager,
-                containerDetector, portAllocator, config);
+                containerDetector, portAllocator, securityFronts, config);
     }
 
     @Test
@@ -101,6 +130,171 @@ class OpenSearchDomainManagerTest {
         manager.startDomain(domain);
 
         verify(builder).withInit();
+    }
+
+    @Test
+    void aFineGrainedDomainCreatedWithoutTheOptInRunsWithTheSecurityPluginDisabled() {
+        // Created while the opt-in was off, so it kept nothing for the plugin; turning the opt-in on doesn't change it.
+        when(fineGrainedAccessControl.enabled()).thenReturn(true);
+        Domain domain = fineGrainedDomain();
+        domain.setSecurityPluginMasterUser(null);
+        domain.setMasterUserPasswordHash(null);
+
+        manager.startDomain(domain);
+
+        verify(builder).withEnv("DISABLE_SECURITY_PLUGIN", "true");
+        verify(builder, never()).withEnv(eq("plugins.security.ssl.http.enabled"), anyString());
+        verify(lifecycleManager).createAndStart(any(ContainerSpec.class));
+        assertFalse(domain.getSecurityPluginEnabled());
+    }
+
+    @Test
+    void anOptedInDomainRunsTheSecurityPluginFromTheConfigurationPlacedBeforeItStarts() throws IOException {
+        // The opt-in is off now: a domain created under it keeps the plugin, as AWS doesn't let it be disabled.
+        when(fineGrainedAccessControl.enabled()).thenReturn(false);
+        DockerClient dockerClient = mock(DockerClient.class, RETURNS_DEEP_STUBS);
+        when(lifecycleManager.getDockerClient()).thenReturn(dockerClient);
+        when(lifecycleManager.createAndStart(any(ContainerSpec.class), ArgumentMatchers.<Consumer<String>>any()))
+                .thenAnswer(invocation -> {
+                    invocation.<Consumer<String>>getArgument(1).accept("container-id");
+                    return new ContainerLifecycleManager.ContainerInfo("container-id", Map.of(
+                            9200, new ContainerLifecycleManager.EndpointInfo("172.17.0.5", 9200)));
+                });
+        Domain domain = fineGrainedDomain();
+
+        manager.startDomain(domain);
+
+        verify(builder, never()).withEnv(eq("DISABLE_SECURITY_PLUGIN"), anyString());
+        verify(builder).withEnv("plugins.security.ssl.http.enabled", "false");
+        assertTrue(domain.getSecurityPluginEnabled());
+        CopyArchiveToContainerCmd copy = dockerClient.copyArchiveToContainerCmd("container-id");
+        verify(copy, times(3)).withRemotePath(OpenSearchSecurityPlugin.CONFIG_DIRECTORY);
+        ArgumentCaptor<InputStream> archives = ArgumentCaptor.forClass(InputStream.class);
+        verify(copy.withRemotePath(OpenSearchSecurityPlugin.CONFIG_DIRECTORY), times(3))
+                .withTarInputStream(archives.capture());
+        List<String> placed = new ArrayList<>();
+        for (InputStream archive : archives.getAllValues()) {
+            try (TarArchiveInputStream entries = new TarArchiveInputStream(archive)) {
+                TarArchiveEntry entry = entries.getNextEntry();
+                placed.add(entry.getName() + " " + Integer.toOctalString(entry.getMode() & 0777));
+            }
+        }
+        assertEquals(List.of("config.yml 644", "internal_users.yml 644", "roles_mapping.yml 644"), placed);
+    }
+
+    @Test
+    void aDomainKeptWithASigningKeyStartsItsSigV4FrontOnItsRunningNode() {
+        Domain domain = runsThePlugin(fineGrainedDomain());
+        domain.setSecurityPluginSigningKey("a2V5");
+        List<String> endpointsSeen = new ArrayList<>();
+        Mockito.doAnswer(start -> endpointsSeen.add(start.<Domain>getArgument(0).getEndpoint()))
+                .when(securityFronts).start(domain);
+
+        manager.startDomain(domain);
+
+        assertEquals(List.of("http://172.17.0.5:9200"), endpointsSeen, "the front relays to the node's endpoint");
+    }
+
+    @Test
+    void aDomainKeptWithoutASigningKeyHasNoFront() {
+        manager.startDomain(runsThePlugin(fineGrainedDomain()));
+
+        verify(securityFronts, never()).start(any());
+    }
+
+    @Test
+    void aFrontThatCannotListenTakesTheDomainsNewContainerWithIt() {
+        Domain domain = runsThePlugin(fineGrainedDomain());
+        domain.setSecurityPluginSigningKey("a2V5");
+        doThrow(new IllegalStateException("no port")).when(securityFronts).start(domain);
+
+        assertThrows(IllegalStateException.class, () -> manager.startDomain(domain));
+
+        verify(lifecycleManager).stopAndRemove("container-id", null);
+        verify(portAllocator).release(9400);
+    }
+
+    @Test
+    void aFrontStartedAsShutdownOvertookItStopsAgain() {
+        Domain domain = runsThePlugin(fineGrainedDomain());
+        domain.setSecurityPluginSigningKey("a2V5");
+        Mockito.doAnswer(start -> {
+            manager.markShuttingDown();
+            return null;
+        }).when(securityFronts).start(domain);
+
+        assertThrows(OpenSearchDomainManager.ShuttingDownException.class, () -> manager.startDomain(domain));
+
+        verify(securityFronts, Mockito.atLeastOnce()).stop(domain);
+        verify(lifecycleManager).stopAndRemove("container-id", null);
+    }
+
+    @Test
+    void stoppingOrRemovingADomainStopsItsFront() {
+        Domain stopped = domain("000000000000", "us-east-1");
+        manager.stopDomain(stopped);
+        verify(securityFronts).stop(stopped);
+
+        Domain removed = domain("000000000000", "us-west-2");
+        manager.removeDomainContainers(removed);
+        verify(securityFronts).stop(removed);
+    }
+
+    @Test
+    void aClientReachesADomainWithAFrontOnlyAtItsFront() {
+        Domain plain = domain("000000000000", "us-east-1");
+        plain.setEndpoint("http://172.17.0.5:9200");
+        assertEquals("http://172.17.0.5:9200", manager.clientEndpoint(plain));
+
+        Domain fronted = fineGrainedDomain();
+        fronted.setSecurityPluginSigningKey("a2V5");
+        fronted.setSecurityPluginEnabled(true);
+        fronted.setEndpoint("http://172.17.0.5:9200");
+        assertNull(manager.clientEndpoint(fronted), "not the node's, before its front has a port");
+
+        when(securityFronts.endpoint(fronted)).thenReturn(Optional.of("localhost:9500"));
+        assertEquals("localhost:9500", manager.clientEndpoint(fronted));
+    }
+
+    @Test
+    void aKeptRunningContainerGetsItsFrontAgain() {
+        Domain domain = fineGrainedDomain();
+        domain.setSecurityPluginSigningKey("a2V5");
+        domain.setSecurityPluginEnabled(true);
+        domain.setContainerId("old-id");
+        when(lifecycleManager.adopt(eq("old-id"), eq(List.of(9200)), any())).thenReturn(
+                new ContainerLifecycleManager.ContainerInfo("old-id",
+                        Map.of(9200, new ContainerLifecycleManager.EndpointInfo("172.17.0.9", 9200)),
+                        Map.of(9200, 9411)));
+
+        assertTrue(manager.adoptRunningDomain(domain));
+        verify(securityFronts).start(domain);
+
+        doThrow(new IllegalStateException("no port")).when(securityFronts).start(domain);
+        assertFalse(manager.adoptRunningDomain(domain), "not kept: the restart starts it afresh");
+    }
+
+    @Test
+    void aDomainRunningTheSecurityPluginIsReadyByThePluginsOwnHealthCheck() throws IOException {
+        AtomicReference<String> pluginHealth = new AtomicReference<>("503 {\"status\":\"DOWN\"}");
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(OpenSearchSecurityPlugin.HEALTH_PATH, exchange -> respond(exchange, pluginHealth.get()));
+        // Without credentials, as the plugin answers the cluster health it guards.
+        server.createContext("/_cluster/health", exchange -> respond(exchange, "401 Unauthorized"));
+        server.start();
+        try {
+            Domain domain = fineGrainedDomain();
+            domain.setEndpoint("http://127.0.0.1:" + server.getAddress().getPort());
+            domain.setSecurityPluginEnabled(true);
+
+            assertFalse(manager.isReady(domain), "the plugin has not read its security index yet");
+            pluginHealth.set("200 {\"message\":null,\"mode\":\"strict\",\"status\":\"UP\"}");
+            assertTrue(manager.isReady(domain));
+            domain.setSecurityPluginEnabled(false);
+            assertFalse(manager.isReady(domain), "a domain without the plugin is ready by its cluster health");
+        } finally {
+            server.stop(0);
+        }
     }
 
     @Test
@@ -296,6 +490,8 @@ class OpenSearchDomainManagerTest {
         verify(builder, never()).withNamedVolume(anyString(), anyString());
         assertNull(domain.getDockerVolumeName());
         assertEquals(VolumeOwnership.OPERATOR_BIND, domain.getVolumeOwnership());
+        // Kept, for the domain started again to find its data whatever the setting says then.
+        assertEquals(expectedBind, domain.getDataDirectory());
     }
 
     /**
@@ -360,6 +556,90 @@ class OpenSearchDomainManagerTest {
         verify(lifecycleManager, never()).ensureUnmanagedVolume(anyString());
         assertNull(domain.getDockerVolumeName());
         assertEquals(VolumeOwnership.OPERATOR_BIND, domain.getVolumeOwnership());
+    }
+
+    /**
+     * A domain created on an operator-named volume and started again once that volume is no longer configured keeps
+     * it, data included, and it stays the operator's: deleting the domain does not remove it.
+     */
+    @Test
+    void aDomainStartedAgainKeepsItsOperatorNamedVolume() {
+        when(storage.pruneVolumesOnDelete()).thenReturn(true);
+        Domain domain = domain("000000000000", "us-east-1");
+        domain.setVolumeId("abc123");
+        domain.setDockerVolumeName("opensearch-data-000000000000-us-east-1-my-domain");
+        domain.setVolumeOwnership(VolumeOwnership.OPERATOR_NAMED);
+
+        manager.tryRestartDomain(domain);
+
+        verify(lifecycleManager).ensureUnmanagedVolume("opensearch-data-000000000000-us-east-1-my-domain");
+        verify(builder).withNamedVolume("opensearch-data-000000000000-us-east-1-my-domain", "/usr/share/opensearch/data");
+        assertEquals("opensearch-data-000000000000-us-east-1-my-domain", domain.getDockerVolumeName());
+        assertEquals(VolumeOwnership.OPERATOR_NAMED, domain.getVolumeOwnership());
+        manager.removeDomainStorage(domain);
+        verify(lifecycleManager, never()).removeVolume(anyString());
+    }
+
+    /** A domain started again keeps the operator-named volume its record names, whatever the setting names now. */
+    @Test
+    void aDomainStartedAgainKeepsItsOperatorNamedVolumeWhateverTheSettingSays() {
+        when(opensearch.dataVolume()).thenReturn(Optional.of("other-data"));
+        Domain domain = domain("000000000000", "us-east-1");
+        domain.setDockerVolumeName("opensearch-data-000000000000-us-east-1-my-domain");
+        domain.setVolumeOwnership(VolumeOwnership.OPERATOR_NAMED);
+
+        manager.tryRestartDomain(domain);
+
+        verify(builder).withNamedVolume("opensearch-data-000000000000-us-east-1-my-domain", "/usr/share/opensearch/data");
+        verify(lifecycleManager, never()).ensureUnmanagedVolume("other-data-000000000000-us-east-1-my-domain");
+        assertEquals("opensearch-data-000000000000-us-east-1-my-domain", domain.getDockerVolumeName());
+    }
+
+    /** A domain started again keeps the bind-mounted directory its record names, once the setting is gone too. */
+    @Test
+    void aDomainStartedAgainKeepsItsBindDirectory() {
+        Domain domain = domain("000000000000", "us-east-1");
+        domain.setVolumeOwnership(VolumeOwnership.OPERATOR_BIND);
+        domain.setDataDirectory("/srv/opensearch/000000000000/us-east-1/my-domain");
+
+        manager.tryRestartDomain(domain);
+
+        verify(lifecycleManager).ensureBindDirectory("/srv/opensearch/000000000000/us-east-1/my-domain",
+                "opensearchproject/opensearch:2.11.0", "/usr/share/opensearch/data");
+        verify(builder).withBind("/srv/opensearch/000000000000/us-east-1/my-domain", "/usr/share/opensearch/data");
+        verify(builder, never()).withNamedVolume(anyString(), anyString());
+        assertEquals(VolumeOwnership.OPERATOR_BIND, domain.getVolumeOwnership());
+    }
+
+    /**
+     * A domain whose record names a bind-mounted directory without its path, from before the path was kept, is not
+     * started once the setting that named it is gone, rather than started on other, empty storage.
+     */
+    @Test
+    void aDomainWhoseDirectoryIsNoLongerKnownIsNotStartedOnOtherStorage() {
+        Domain domain = domain("000000000000", "us-east-1");
+        domain.setVolumeOwnership(VolumeOwnership.OPERATOR_BIND);
+
+        IllegalStateException refused = assertThrows(IllegalStateException.class,
+                () -> manager.tryRestartDomain(domain));
+
+        assertTrue(refused.getMessage().contains("floci.services.opensearch.data-volume"), refused.getMessage());
+        verify(lifecycleManager, never()).createAndStart(any());
+    }
+
+    /** A Floci-managed domain started again keeps its own volume, though a data volume is configured now. */
+    @Test
+    void aFlociManagedDomainStartedAgainKeepsItsVolume() {
+        when(opensearch.dataVolume()).thenReturn(Optional.of("opensearch-data"));
+        Domain domain = domain("000000000000", "us-east-1");
+        domain.setDockerVolumeName("floci-aws-opensearch-abc123");
+        domain.setVolumeOwnership(VolumeOwnership.FLOCI_MANAGED);
+
+        manager.tryRestartDomain(domain);
+
+        verify(builder).withNamedVolume("floci-aws-opensearch-abc123", "/usr/share/opensearch/data");
+        verify(lifecycleManager, never()).ensureUnmanagedVolume(anyString());
+        assertEquals(VolumeOwnership.FLOCI_MANAGED, domain.getVolumeOwnership());
     }
 
     /** An operator-named volume is never deleted with the domain, whatever the storage policy. */
@@ -641,6 +921,161 @@ class OpenSearchDomainManagerTest {
         verify(builder).withBind(hostRoot.resolve("opensearch")
                 .resolve("floci-aws-opensearch-000000000000-us-east-1-my-domain")
                 .toAbsolutePath().normalize().toString(), "/usr/share/opensearch/data");
+    }
+
+    /** A start shutdown overtakes removes the container it started and gives its port back. */
+    @Test
+    void aStartShutdownOvertakesRemovesItsContainer() {
+        Domain domain = domain("000000000000", "us-east-1");
+        when(lifecycleManager.createAndStart(any())).thenAnswer(start -> {
+            manager.markShuttingDown();
+            return new ContainerLifecycleManager.ContainerInfo("container-id", Map.of(
+                    9200, new ContainerLifecycleManager.EndpointInfo("172.17.0.5", 9200)));
+        });
+
+        assertThrows(OpenSearchDomainManager.ShuttingDownException.class, () -> manager.startDomain(domain));
+
+        verify(lifecycleManager).stopAndRemove("container-id", null);
+        verify(portAllocator).release(9400);
+        assertNull(domain.getContainerId());
+    }
+
+    /** Once shutdown is under way no container starts, and the refusal is not mistaken for a missing daemon. */
+    @Test
+    void noDomainStartsAfterShutdown() {
+        manager.markShuttingDown();
+        when(lifecycleManager.isDockerReachable()).thenReturn(false);
+
+        assertThrows(OpenSearchDomainManager.ShuttingDownException.class,
+                () -> manager.tryStartDomain(domain("000000000000", "us-east-1")));
+
+        verify(lifecycleManager, never()).createAndStart(any());
+    }
+
+    /** The container a domain's record names is kept: its endpoint read afresh, its host port reserved again. */
+    @Test
+    void aRunningContainerIsKept() {
+        Domain domain = domain("000000000000", "us-east-1");
+        domain.setContainerId("old-id");
+        domain.setEndpoint("http://172.17.0.2:9200");
+        when(lifecycleManager.adopt(eq("old-id"), eq(List.of(9200)), any())).thenReturn(
+                new ContainerLifecycleManager.ContainerInfo("old-id",
+                        Map.of(9200, new ContainerLifecycleManager.EndpointInfo("172.17.0.9", 9200)),
+                        Map.of(9200, 9411)));
+
+        assertTrue(manager.adoptRunningDomain(domain));
+
+        verify(portAllocator).markReserved(9411);
+        assertEquals(9411, domain.getHostPort());
+        assertEquals("http://172.17.0.9:9200", domain.getEndpoint());
+        assertEquals("old-id", domain.getContainerId());
+    }
+
+    /**
+     * No container is kept for a domain whose record names none, whose container is gone, which publishes no port, or
+     * once shutdown is under way, before or while it is looked for.
+     */
+    @Test
+    void aContainerThatCannotBeKeptIsNot() {
+        Domain none = domain("000000000000", "us-east-1");
+        assertFalse(manager.adoptRunningDomain(none));
+        verify(lifecycleManager, never()).adopt(anyString(), any(), any());
+
+        Domain gone = domain("000000000000", "us-east-1");
+        gone.setContainerId("gone-id");
+        when(lifecycleManager.adopt(eq("gone-id"), any(), any()))
+                .thenThrow(new IllegalStateException("No such container: gone-id"));
+        assertFalse(manager.adoptRunningDomain(gone));
+
+        Domain unpublished = domain("000000000000", "us-east-1");
+        unpublished.setContainerId("unpublished-id");
+        when(lifecycleManager.adopt(eq("unpublished-id"), any(), any())).thenReturn(
+                new ContainerLifecycleManager.ContainerInfo("unpublished-id",
+                        Map.of(9200, new ContainerLifecycleManager.EndpointInfo("172.17.0.9", 9200))));
+        assertFalse(manager.adoptRunningDomain(unpublished));
+
+        Domain overtaken = domain("000000000000", "us-east-1");
+        overtaken.setContainerId("overtaken-id");
+        when(lifecycleManager.adopt(eq("overtaken-id"), any(), any())).thenAnswer(adopt -> {
+            manager.markShuttingDown();
+            return new ContainerLifecycleManager.ContainerInfo("overtaken-id",
+                    Map.of(9200, new ContainerLifecycleManager.EndpointInfo("172.17.0.9", 9200)), Map.of(9200, 9412));
+        });
+        assertFalse(manager.adoptRunningDomain(overtaken));
+        verify(portAllocator, never()).markReserved(Mockito.anyInt());
+        assertEquals("overtaken-id", overtaken.getContainerId(), "shutdown still finds it by the ID its record names");
+
+        Domain late = domain("000000000000", "us-east-1");
+        late.setContainerId("late-id");
+        assertFalse(manager.adoptRunningDomain(late));
+        verify(lifecycleManager, never()).adopt(eq("late-id"), any(), any());
+    }
+
+    /** A deleted domain's container goes by its ID and under both name forms, each removal confirmed. */
+    @Test
+    void removingADeletedDomainsContainersConfirmsEach() {
+        Domain domain = domain("000000000000", "us-east-1");
+        domain.setContainerId("old-id");
+        domain.setHostPort(9405);
+
+        manager.removeDomainContainers(domain);
+
+        String current = ContainerStorageHelper.resourceName(config, "opensearch", null,
+                "000000000000-us-east-1-my-domain");
+        ArgumentCaptor<String> removed = ArgumentCaptor.forClass(String.class);
+        verify(lifecycleManager, times(3)).removeIfExistsStrict(removed.capture());
+        assertEquals(List.of("old-id", current, ContainerStorageHelper.legacyDockerName(config, current)),
+                removed.getAllValues());
+        verify(portAllocator).release(9405);
+        assertNull(domain.getContainerId());
+        assertNull(domain.getHostPort());
+    }
+
+    /** A container Docker will not remove stays named in the record, for a later attempt. */
+    @Test
+    void aContainerDockerKeepsStaysNamed() {
+        Domain domain = domain("000000000000", "us-east-1");
+        domain.setContainerId("kept-id");
+        doThrow(new IllegalStateException("Failed to remove stale container kept-id"))
+                .when(lifecycleManager).removeIfExistsStrict("kept-id");
+
+        assertThrows(IllegalStateException.class, () -> manager.removeDomainContainers(domain));
+
+        assertEquals("kept-id", domain.getContainerId());
+    }
+
+    // Answers with the status and body "<status> <body>" gives.
+    private static void respond(HttpExchange exchange, String statusAndBody) throws IOException {
+        byte[] body = statusAndBody.substring(4).getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(Integer.parseInt(statusAndBody.substring(0, 3)), body.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(body);
+        }
+    }
+
+    // The domain, with Docker placing the Security plugin's files when its container is created.
+    private Domain runsThePlugin(Domain domain) {
+        when(lifecycleManager.getDockerClient()).thenReturn(mock(DockerClient.class, RETURNS_DEEP_STUBS));
+        when(lifecycleManager.createAndStart(any(ContainerSpec.class), ArgumentMatchers.<Consumer<String>>any()))
+                .thenReturn(new ContainerLifecycleManager.ContainerInfo("container-id", Map.of(
+                        9200, new ContainerLifecycleManager.EndpointInfo("172.17.0.5", 9200))));
+        return domain;
+    }
+
+    // An OpenSearch domain with fine-grained access control and an internal master user, created while it was opted in.
+    private Domain fineGrainedDomain() {
+        Domain domain = domain("000000000000", "us-east-1");
+        domain.setEngineVersion("OpenSearch_2.19");
+        AdvancedSecurityOptions.MasterUserOptions master = new AdvancedSecurityOptions.MasterUserOptions();
+        master.setMasterUserName("master");
+        AdvancedSecurityOptions options = new AdvancedSecurityOptions();
+        options.setEnabled(true);
+        options.setInternalUserDatabaseEnabled(true);
+        options.setMasterUserOptions(master);
+        domain.setAdvancedSecurityOptions(options);
+        domain.setSecurityPluginMasterUser("master");
+        domain.setMasterUserPasswordHash("$2y$12$abcdefghijklmnopqrstuuabcdefghijklmnopqrstuvwxyz01234");
+        return domain;
     }
 
     private Domain domain(String accountId, String region) {

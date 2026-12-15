@@ -1,5 +1,6 @@
 package io.floci.aws.services.cloudformation;
 
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.XmlParser;
 import io.floci.aws.testing.CfnStackWaits;
 import io.floci.aws.testing.RestAssuredJsonUtils;
@@ -9,6 +10,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.HashMap;
 import java.util.List;
@@ -24,7 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * <p>Previously the type had no provisioner case, so it fell through to the generic stub: the resource
  * reported CREATE_COMPLETE with a physical id but the bus was never registered with the EventBridge
  * service. Any {@code AWS::Events::Rule} referencing it via {@code {"Ref": bus}} then failed
- * "EventBus not found", rolling the whole stack back. Per the AWS spec {@code Ref} returns the bus
+ * "Event bus ... does not exist.", rolling the whole stack back. Per the AWS spec {@code Ref} returns the bus
  * <em>name</em> and {@code Fn::GetAtt "Arn"} the ARN.
  *
  * <p>All resources are metadata-only (no container), so the test is Docker-free.
@@ -266,7 +270,7 @@ class CloudFormationEventBusIntegrationTest {
         String busName = "domain-events-" + suffix;
         String stackName = "eventbus-stack-" + suffix;
 
-        // The stub-only behaviour failed the Rule with "EventBus not found" -> ROLLBACK.
+        // The stub-only behaviour failed the Rule with "Event bus ... does not exist." -> ROLLBACK.
         createStack(stackName, eventBusAndRuleTemplate(busName));
         assertStackStatus(stackName, "CREATE_COMPLETE");
 
@@ -365,22 +369,8 @@ class CloudFormationEventBusIntegrationTest {
         }
     }
 
-    private void awaitStackStatus(String stackName, String expectedStatus) throws InterruptedException {
-        String lastBody = null;
-        for (int i = 0; i < 100; i++) {
-            lastBody = given()
-                .contentType("application/x-www-form-urlencoded")
-                .header("Authorization", CFN_AUTH)
-                .formParam("Action", "DescribeStacks")
-                .formParam("StackName", stackName)
-            .when().post("/").then().extract().asString();
-            if (lastBody.contains("<StackStatus>" + expectedStatus + "</StackStatus>")) {
-                return;
-            }
-            Thread.sleep(50);
-        }
-        throw new AssertionError("Timed out waiting for stack " + stackName + " to reach "
-                + expectedStatus + ". Last response: " + lastBody);
+    private static void awaitStackStatus(String stackName, String expectedStatus) {
+        CfnStackWaits.awaitStatus(stackName, expectedStatus, CFN_AUTH);
     }
 
     @Test
@@ -401,7 +391,7 @@ class CloudFormationEventBusIntegrationTest {
             throw new AssertionError("collision failure was not preserved: " + resources);
         }
         String events = describeStackEvents(stackB);
-        if (!events.contains("EventBus already exists: " + busName)) {
+        if (!events.contains("Event bus " + busName + " already exists.")) {
             throw new AssertionError("collision reason was not preserved: " + events);
         }
 
@@ -883,6 +873,44 @@ class CloudFormationEventBusIntegrationTest {
         return callEventBridge("AWSEvents.DescribeEventBus", "{\"Name\":\"" + busName + "\"}", 200).getMap("");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"object", "string", "substitution"})
+    void eventBusPolicyJsonSurvivesResolutionAndNoOpUpdate(String form) throws Exception {
+        String suffix = Long.toString(System.nanoTime(), 36);
+        String busName = "resolved-policy-bus-" + suffix;
+        String stackName = "resolved-policy-stack-" + suffix;
+        ObjectMapper mapper = JacksonConfig.jsonMapper();
+        ObjectNode template = (ObjectNode) mapper.readTree(eventBusWithPolicyTemplate(busName, "AllowEvents"));
+        ObjectNode properties = (ObjectNode) template.path("Resources").path("Bus").path("Properties");
+        JsonNode policy = properties.get("Policy");
+        if ("string".equals(form)) {
+            properties.put("Policy", policy.toString());
+        } else if ("substitution".equals(form)) {
+            ((ObjectNode) policy.path("Statement").get(0)).put("Resource",
+                    "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/" + busName);
+            properties.set("Policy", mapper.createObjectNode().put("Fn::Sub", policy.toString()));
+        }
+        String body = template.toString();
+
+        createStack(stackName, body);
+        try {
+            assertStackStatus(stackName, "CREATE_COMPLETE");
+            JsonNode stored = mapper.readTree((String) describeBus(busName).get("Policy"));
+            assertEquals("AllowEvents", stored.path("Statement").get(0).path("Sid").asString());
+            if ("substitution".equals(form)) {
+                assertEquals("arn:aws:events:us-east-1:000000000000:event-bus/" + busName,
+                        stored.path("Statement").get(0).path("Resource").asString());
+            }
+            updateStack(stackName, CfnUpdates.forceUpdate(body));
+            assertStackStatus(stackName, "UPDATE_COMPLETE");
+            assertEquals(stored, mapper.readTree((String) describeBus(busName).get("Policy")));
+        } finally {
+            deleteStack(stackName);
+            CfnStackWaits.awaitStackDeleted(stackName);
+        }
+        callEventBridge("AWSEvents.DescribeEventBus", "{\"Name\":\"" + busName + "\"}", 400);
+    }
+
     @Test
     void mutableEventBusPolicyUpdateRollsBackWithoutChangingPolicy() {
         String suffix = Long.toString(System.nanoTime(), 36);
@@ -993,7 +1021,7 @@ class CloudFormationEventBusIntegrationTest {
     }
 
     @Test
-    void updateDoesNotAdoptBusRecreatedUnderSameName() throws InterruptedException {
+    void updateDoesNotAdoptBusRecreatedUnderSameName() {
         String suffix = Long.toString(System.nanoTime(), 36);
         String busName = "recreated-bus-" + suffix;
         String stackName = "eventbus-recreated-" + suffix;
@@ -1002,17 +1030,16 @@ class CloudFormationEventBusIntegrationTest {
         createStack(stackName, template);
         assertStackStatus(stackName, "CREATE_COMPLETE");
         callEventBridge("AWSEvents.DeleteEventBus", "{\"Name\":\"" + busName + "\"}", 200);
-        Thread.sleep(2);
         callEventBridge("AWSEvents.CreateEventBus",
                 "{\"Name\":\"" + busName + "\",\"Description\":\"external\"}", 200);
 
         updateStack(stackName, eventBusOnlyTemplate(busName, "updating"));
         assertStackStatus(stackName, "UPDATE_ROLLBACK_COMPLETE");
-        callEventBridge("AWSEvents.DescribeEventBus", "{\"Name\":\"" + busName + "\"}", 200);
+        assertEquals("external", describeBus(busName).get("Description"));
 
         deleteStack(stackName);
         awaitStackStatus(stackName, "DELETE_FAILED");
-        callEventBridge("AWSEvents.DescribeEventBus", "{\"Name\":\"" + busName + "\"}", 200);
+        assertEquals("external", describeBus(busName).get("Description"));
 
         callEventBridge("AWSEvents.DeleteEventBus", "{\"Name\":\"" + busName + "\"}", 200);
         deleteStack(stackName);
@@ -1020,7 +1047,7 @@ class CloudFormationEventBusIntegrationTest {
     }
 
     @Test
-    void eventBusDeleteFailurePropagatesAndRetrySucceeds() throws InterruptedException {
+    void eventBusDeleteFailurePropagatesAndRetrySucceeds() {
         String suffix = Long.toString(System.nanoTime(), 36);
         String busName = "blocked-delete-bus-" + suffix;
         String ruleName = "external-rule-" + suffix;

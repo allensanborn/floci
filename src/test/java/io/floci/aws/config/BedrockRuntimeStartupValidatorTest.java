@@ -1,6 +1,9 @@
 package io.floci.aws.config;
 
+import io.floci.aws.core.common.docker.ContainerDetector;
+import io.floci.aws.testing.ParallelLocks;
 import io.quarkus.runtime.StartupEvent;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -11,6 +14,7 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(ParallelLocks.TLS_CONFIG)
 class BedrockRuntimeStartupValidatorTest {
 
     @ParameterizedTest
@@ -33,6 +37,6 @@ class BedrockRuntimeStartupValidatorTest {
     private static BedrockRuntimeStartupValidator validator(int value) {
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         when(config.services().bedrockRuntime().proxy().errorBodyTimeoutMillis()).thenReturn(value);
-        return new BedrockRuntimeStartupValidator(config);
+        return new BedrockRuntimeStartupValidator(config, mock(ContainerDetector.class));
     }
 }

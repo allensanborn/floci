@@ -18,14 +18,16 @@ import java.util.Map;
  *   floci-duck transfer of a Spectrum cold load and an UNLOAD, present the role's signed session
  *   instead of the account-scoped development credentials.
  *   {@code RedshiftSpectrumS3AuthEnforcedIntegrationTest} and
- *   {@code RedshiftUnloadParquetS3AuthIntegrationTest} rely on it.</li>
+ *   {@code RedshiftUnloadParquetS3AuthIntegrationTest} rely on it. So does
+ *   {@code S3SelectDuckAuthEnforcedDockerNightlyIntegrationTest}: a query floci-duck runs for S3
+ *   Select reads the object with the caller's own key under it, and signs every request it sends.</li>
  *   <li>{@code floci.services.redshift.spectrum-lake-formation-enforcement=true} lets a Spectrum
  *   query read an external table only when Lake Formation lets the external schema's role select
  *   from it. {@code RedshiftSpectrumLakeFormationIntegrationTest} relies on it.</li>
  *   <li>{@link ExternalPostgresResource} starts a PostgreSQL server before Floci boots and makes it
  *   the DSQL backend, with {@code floci.services.dsql.mock=false}, so every cluster's database is
  *   on that one server instead of in a container of its own.
- *   {@code DsqlExternalBackendIntegrationTest} relies on it. A server that does not start fails
+ *   {@code DsqlExternalBackendDockerNightlyIntegrationTest} relies on it. A server that does not start fails
  *   only that class: the resource records why, and the application boots anyway.</li>
  * </ul>
  *
@@ -35,7 +37,8 @@ import java.util.Map;
  * check its grants, and puts AWS's defaults back once it is done. Its role may read the bucket it
  * queries, so the signed session it gets under S3 authentication reads the table as before. The
  * UNLOAD class reads no external table. The Redshift classes create no DSQL cluster, and the DSQL
- * class sends no S3 request and runs no Spectrum query. The DSQL classes on
+ * class sends no S3 request and runs no Spectrum query. The S3 Select class creates no cluster or
+ * table. The DSQL classes on
  * {@link SidecarContainersProfile} run each cluster in a container of its own, the default
  * backend, which is why the external one is here rather than there.
  *

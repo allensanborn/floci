@@ -7,12 +7,14 @@ import com.github.dockerjava.api.command.InspectVolumeResponse;
 import com.github.dockerjava.api.command.RemoveContainerCmd;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.dns.DnsClientVpcSource.ClientVpc;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
-import io.floci.aws.core.common.docker.LaunchedContainerAwsEnv;
+import io.floci.aws.core.common.docker.LaunchImage;
+import io.floci.aws.services.common.container.LaunchedContainerAwsEnv;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.SecurityGroupFirewallManager;
 import io.floci.aws.services.ec2.model.GroupIdentifier;
@@ -21,11 +23,11 @@ import io.floci.aws.services.ec2.model.NetworkInterfaceListResult;
 import io.floci.aws.services.ec2.model.Subnet;
 import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.ecs.model.ContainerDefinition;
+import io.floci.aws.services.ecs.model.ContainerDependency;
 import io.floci.aws.services.ecs.model.FirelensConfiguration;
 import io.floci.aws.services.ecs.model.LogConfiguration;
 import io.floci.aws.services.ecs.model.NetworkMode;
 import io.floci.aws.services.ecs.model.TaskDefinition;
-import io.floci.aws.services.lambda.launcher.ImageCacheService.LaunchImage;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.secretsmanager.SecretsManagerService;
 import io.floci.aws.services.ssm.SsmService;
@@ -56,6 +58,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -94,7 +97,7 @@ class EcsContainerManagerSharedTaskNetworkTest {
 
         lifecycleManager = mock(ContainerLifecycleManager.class);
         // Its confirmed removal goes through the strict removal each test stubs.
-        when(lifecycleManager.stopAndConfirmRemoved(any(), any(), anyInt(), anyBoolean())).thenCallRealMethod();
+        when(lifecycleManager.stopAndConfirmRemoved(any(), any(), anyInt(), anyBoolean(), any())).thenCallRealMethod();
         when(lifecycleManager.resolveImageForLaunch(any(), any(), any()))
                 .thenAnswer(invocation -> new LaunchImage(invocation.getArgument(0), null));
         when(lifecycleManager.createAndStartEphemeral(any(), any())).thenReturn(new ContainerInfo("docker-id", Map.of()));
@@ -126,6 +129,42 @@ class EcsContainerManagerSharedTaskNetworkTest {
                 ecrRegistryManager, mock(HostVolumePolicy.class),
                 ec2Service, firewallManager, taskRoleCredentials, mock(EcsCredentialsProxy.class),
                 linkLocalAddresses);
+    }
+
+    @Test
+    void sharedNamespacePublishesDnsBeforeWorkloadStartsAndRevokesOnCleanup() {
+        Subnet subnet = new Subnet();
+        subnet.setVpcId("vpc-dns");
+        when(ec2Service.describeSubnets(eq("us-east-1"), eq(List.of("subnet-1")), any()))
+                .thenReturn(List.of(subnet));
+        ClientVpc expected = new ClientVpc("000000000000", "us-east-1", "vpc-dns");
+        when(lifecycleManager.createAndStartEphemeral(any(), any())).thenAnswer(invocation -> {
+            assertEquals(Optional.of(expected), manager.vpcForClient("172.18.0.9"));
+            return new ContainerInfo("docker-id", Map.of());
+        });
+        EcsTaskHandle handle = manager.startTask(awsvpcTask(), taskDef(null, container("web", 80)),
+                List.of(), "us-east-1");
+        assertEquals(Optional.of(expected), manager.vpcForClient("172.18.0.9"));
+        manager.cleanupStoppedTask(handle);
+        assertTrue(manager.vpcForClient("172.18.0.9").isEmpty());
+    }
+
+    @Test
+    void sharedDnsOwnershipSurvivesWorkloadStopsAndFailedHelperRemoval() {
+        Subnet subnet = new Subnet();
+        subnet.setVpcId("vpc-dns");
+        when(ec2Service.describeSubnets(eq("us-east-1"), eq(List.of("subnet-1")), any()))
+                .thenReturn(List.of(subnet));
+        EcsTaskHandle handle = manager.startTask(awsvpcTask(), taskDef(null, container("web", 80)),
+                List.of(), "us-east-1");
+        ClientVpc expected = new ClientVpc("000000000000", "us-east-1", "vpc-dns");
+        doThrow(new IllegalStateException("helper still running"))
+                .when(firewallManager).removeSharedNamespaceStrict("abc123");
+        assertThrows(IllegalStateException.class, () -> manager.stopTaskAndCollectExitCodes(handle));
+        assertEquals(Optional.of(expected), manager.vpcForClient("172.18.0.9"));
+        doNothing().when(firewallManager).removeSharedNamespaceStrict("abc123");
+        manager.cleanupStoppedTask(handle);
+        assertTrue(manager.vpcForClient("172.18.0.9").isEmpty());
     }
 
     @Test
@@ -212,6 +251,34 @@ class EcsContainerManagerSharedTaskNetworkTest {
         verify(builder, times(2)).withEnv(env.capture());
         assertTrue(env.getAllValues().stream().anyMatch(containerEnv -> containerEnv.contains("FLUENT_HOST=127.0.0.1")),
                 env.getAllValues().toString());
+    }
+
+    @Test
+    void anAppStartedAheadOfItsRouterStillGetsTheLoopbackFluentHost() {
+        when(lifecycleManager.create(any(), any())).thenReturn("router-id");
+        when(lifecycleManager.startCreated(anyString(), any())).thenReturn(new ContainerInfo("router-id", Map.of()));
+        InspectVolumeCmd inspectVolumeCmd = mock(InspectVolumeCmd.class);
+        InspectVolumeResponse volume = mock(InspectVolumeResponse.class);
+        when(dockerClient.inspectVolumeCmd(anyString())).thenReturn(inspectVolumeCmd);
+        when(inspectVolumeCmd.exec()).thenReturn(volume);
+        when(volume.getMountpoint()).thenReturn("/var/lib/docker/volumes/floci-ecs-firelens-abc123/_data");
+        CopyArchiveToContainerCmd copyCmd = mock(CopyArchiveToContainerCmd.class, RETURNS_SELF);
+        when(dockerClient.copyArchiveToContainerCmd("router-id")).thenReturn(copyCmd);
+        ContainerDefinition router = container("log_router", 0);
+        router.setFirelensConfiguration(new FirelensConfiguration("fluentbit", Map.of()));
+        router.setDependsOn(List.of(new ContainerDependency("app", ContainerDependency.START)));
+        ContainerDefinition app = container("app", 0);
+        app.setLogConfiguration(new LogConfiguration("awsfirelens", Map.of("Name", "cloudwatch"), null));
+
+        manager.startTask(awsvpcTask(), taskDef(null, router, app), List.of(), "us-east-1");
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<String>> env = ArgumentCaptor.forClass(List.class);
+        verify(builder, times(2)).withEnv(env.capture());
+        List<String> appEnv = env.getAllValues().getFirst();
+        assertTrue(appEnv.contains("FLUENT_HOST=127.0.0.1") && appEnv.contains("FLUENT_PORT=24224"),
+                appEnv.toString());
+        assertFalse(env.getAllValues().get(1).contains("FLUENT_HOST=127.0.0.1"), env.getAllValues().toString());
     }
 
     @Test
@@ -313,7 +380,7 @@ class EcsContainerManagerSharedTaskNetworkTest {
         assertThrows(IllegalStateException.class, () -> manager.startTask(awsvpcTask(),
                 taskDef(null, container("web", 8081)), List.of(), "us-east-1"));
 
-        verify(lifecycleManager).stopAndRemoveStrict(eq("docker-id"), any(), anyInt(), anyBoolean());
+        verify(lifecycleManager).stopAndRemoveStrict(eq("docker-id"), any(), anyInt(), anyBoolean(), any());
         verify(firewallManager).removeSharedNamespaceStrict("abc123");
     }
 

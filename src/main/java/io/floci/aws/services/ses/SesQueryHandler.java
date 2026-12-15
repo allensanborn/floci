@@ -1,11 +1,9 @@
 package io.floci.aws.services.ses;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsNamespaces;
 import io.floci.aws.core.common.AwsQueryBooleans;
+import io.floci.aws.core.common.AwsQueryLists;
 import io.floci.aws.core.common.AwsQueryResponse;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.RegionResolver;
@@ -37,6 +35,9 @@ import jakarta.inject.Inject;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -47,7 +48,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
+import java.util.stream.IntStream;
 
 /**
  * Query-protocol handler for SES actions.
@@ -182,7 +183,8 @@ public class SesQueryHandler {
                 case "ListReceiptFilters" -> handleListReceiptFilters(region);
                 case "DeleteReceiptFilter" -> handleDeleteReceiptFilter(params, region);
                 default -> AwsQueryResponse.error("UnsupportedOperation",
-                        "Operation " + action + " is not supported by SES.", AwsNamespaces.SES, 400);
+                        spellOutControlCharacters("Operation " + action + " is not supported by SES."),
+                        AwsNamespaces.SES, 400);
             };
         } catch (AwsException e) {
             return AwsQueryResponse.error(e.getErrorCode(), spellOutControlCharacters(e.getMessage()),
@@ -191,23 +193,28 @@ public class SesQueryHandler {
     }
 
     /**
-     * SES writes a control character a message quotes as {@code 0x0009}, which also keeps the
-     * characters XML 1.0 forbids out of the error document.
+     * SES writes a control character a message quotes as {@code 0x0009}. The same form is used for
+     * the other characters XML 1.0 forbids (U+FFFE, U+FFFF, a surrogate without its pair), where
+     * what SES writes is not known, so that the error document always parses.
      */
     static String spellOutControlCharacters(String message) {
-        if (message == null || message.chars().noneMatch(c -> c < ' ')) {
+        if (message == null || IntStream.range(0, message.length()).noneMatch(i -> isSpelledOut(message, i))) {
             return message;
         }
         StringBuilder out = new StringBuilder(message.length() + 8);
         for (int i = 0; i < message.length(); i++) {
             char c = message.charAt(i);
-            if (c < ' ') {
+            if (isSpelledOut(message, i)) {
                 out.append(String.format(Locale.ROOT, "0x%04x", (int) c));
             } else {
                 out.append(c);
             }
         }
         return out.toString();
+    }
+
+    private static boolean isSpelledOut(String message, int index) {
+        return message.charAt(index) < ' ' || XmlBuilder.isForbiddenAt(message, index);
     }
 
     private Response handleVerifyEmailIdentity(MultivaluedMap<String, String> params, String region) {
@@ -277,10 +284,7 @@ public class SesQueryHandler {
     }
 
     private Response handleSendEmail(MultivaluedMap<String, String> params, String region) {
-        if (!accountService.isAccountSendingEnabled(region)) {
-            throw new AwsException("AccountSendingPausedException",
-                    "Account sending is disabled.", 400);
-        }
+        accountService.requireAccountSendingEnabled(region);
         String source = getParam(params, "Source");
         List<String> toAddresses = extractMembers(params, "Destination.ToAddresses");
         List<String> ccAddresses = extractMembers(params, "Destination.CcAddresses");
@@ -314,10 +318,7 @@ public class SesQueryHandler {
     }
 
     private Response handleSendRawEmail(MultivaluedMap<String, String> params, String region) {
-        if (!accountService.isAccountSendingEnabled(region)) {
-            throw new AwsException("AccountSendingPausedException",
-                    "Account sending is disabled.", 400);
-        }
+        accountService.requireAccountSendingEnabled(region);
         String source = getParam(params, "Source");
         List<String> destinations = extractMembers(params, "Destinations");
         String rawMessage = getParam(params, "RawMessage.Data");
@@ -635,10 +636,7 @@ public class SesQueryHandler {
     }
 
     private Response handleSendTemplatedEmail(MultivaluedMap<String, String> params, String region) {
-        if (!accountService.isAccountSendingEnabled(region)) {
-            throw new AwsException("AccountSendingPausedException",
-                    "Account sending is disabled.", 400);
-        }
+        accountService.requireAccountSendingEnabled(region);
         String source = getParam(params, "Source");
         List<String> toAddresses = extractMembers(params, "Destination.ToAddresses");
         List<String> ccAddresses = extractMembers(params, "Destination.CcAddresses");
@@ -648,13 +646,10 @@ public class SesQueryHandler {
         String templateArn = getParam(params, "TemplateArn");
         String templateDataRaw = getParam(params, "TemplateData");
 
-        boolean hasName = templateName != null && !templateName.isBlank();
-        boolean hasArn = templateArn != null && !templateArn.isBlank();
-        if (!hasName && !hasArn) {
-            throw new AwsException("InvalidParameterValue",
-                    "Template or TemplateArn is required.", 400);
+        if (templateName == null) {
+            throw SmithyValidationErrors.validationError(SmithyValidationErrors.notNullWithoutValue("template"));
         }
-        String resolvedName = hasName ? templateName : SesTemplateService.templateNameFromArn(templateArn);
+        String resolvedName = sendTemplateName(templateName.isEmpty(), templateName, templateArn, region);
 
         JsonNode templateData = parseTemplateData(templateDataRaw);
         String configurationSetName = getParam(params, "ConfigurationSetName");
@@ -699,7 +694,7 @@ public class SesQueryHandler {
     }
 
     private Response handleUpdateCustomVerificationEmailTemplate(MultivaluedMap<String, String> params, String region) {
-        sesService.updateCustomVerificationEmailTemplate(readCvetParams(params), region);
+        sesService.patchCustomVerificationEmailTemplate(readCvetParams(params), region);
         return Response.ok(AwsQueryResponse.envelopeEmptyResult(
                 "UpdateCustomVerificationEmailTemplate", AwsNamespaces.SES)).build();
     }
@@ -749,10 +744,7 @@ public class SesQueryHandler {
     }
 
     private Response handleSendCustomVerificationEmail(MultivaluedMap<String, String> params, String region) {
-        if (!accountService.isAccountSendingEnabled(region)) {
-            throw new AwsException("AccountSendingPausedException",
-                    "Account sending is disabled.", 400);
-        }
+        accountService.requireAccountSendingEnabled(region);
         // getParam (not requireParam) so the service is the single validation authority and returns
         // the AWS-faithful "Email address not specified." / "Invalid email address<...>." shapes.
         String messageId = sesService.sendCustomVerificationEmail(
@@ -775,10 +767,6 @@ public class SesQueryHandler {
     }
 
     private Response handleSendBulkTemplatedEmail(MultivaluedMap<String, String> params, String region) {
-        if (!accountService.isAccountSendingEnabled(region)) {
-            throw new AwsException("AccountSendingPausedException",
-                    "Account sending is disabled.", 400);
-        }
         String templateName = getParam(params, "Template");
         String templateArn = getParam(params, "TemplateArn");
         BulkDestinationIndexes destinations = bulkDestinationIndexes(params);
@@ -786,7 +774,7 @@ public class SesQueryHandler {
         // top-level members before the nested ones ('template' ahead of 'defaultTags.1.member.name'),
         // each group in the model's member order (probe-confirmed).
         List<String> violations = new ArrayList<>();
-        if (templateName == null && templateArn == null) {
+        if (templateName == null) {
             violations.add(SmithyValidationErrors.notNullWithoutValue("template"));
         }
         if (!params.containsKey("Destinations") && !hasParamWithPrefix(params, "Destinations.")) {
@@ -812,13 +800,7 @@ public class SesQueryHandler {
         List<String> replyToAddresses = extractMembers(params, "ReplyToAddresses");
         String defaultDataRaw = getParam(params, "DefaultTemplateData");
 
-        boolean hasName = templateName != null && !templateName.isBlank();
-        boolean hasArn = templateArn != null && !templateArn.isBlank();
-        if (!hasName && !hasArn) {
-            throw new AwsException("InvalidParameterValue",
-                    "Template or TemplateArn is required.", 400);
-        }
-        String resolvedName = hasName ? templateName : SesTemplateService.templateNameFromArn(templateArn);
+        String resolvedName = sendTemplateName(templateName.isBlank(), templateName, templateArn, region);
 
         int lastIndex = destinations.last();
         if (lastIndex == 0) {
@@ -1194,57 +1176,28 @@ public class SesQueryHandler {
                 "ReorderReceiptRuleSet", AwsNamespaces.SES)).build();
     }
 
-    // Probed boundary of the RuleNames index grammar: 214748369 is the largest index the parser
-    // accepts (larger is MalformedInput "Index N is illegal"), found by bisection; it is near but
-    // not at Integer.MAX_VALUE / 10, so it is pinned as a literal rather than derived.
-    private static final int MAX_RULE_NAMES_INDEX = 214748369;
-    private static final int MAX_RULE_NAMES_INDEX_SKIP = 10;
-
     /**
-     * Parses the ReorderReceiptRuleSet RuleNames flattened string list with the probed AWS
-     * grammar, which differs from the receipt-action struct list: an index gap is padded with
-     * empty members (up to a skip of {@value MAX_RULE_NAMES_INDEX_SKIP}, counted from the
-     * previous index, or from 1 for a leading gap), which then fail the ruleNames Smithy
-     * constraint downstream; a larger gap, index 0, a leading-zero spelling, a non-numeric
-     * token, and an index beyond {@value MAX_RULE_NAMES_INDEX} are each their own probed
-     * MalformedInput. A repeated index keeps its first value.
+     * The ReorderReceiptRuleSet RuleNames list, with an empty name at each index the request skipped, which then
+     * fails the ruleNames constraint. After the index checks of {@link AwsQueryLists#byPosition}, a key whose index is
+     * no number and then an index spelled with a leading zero are each their own MalformedInput. A repeated index
+     * keeps its first value.
      */
     private List<String> parseReorderRuleNames(MultivaluedMap<String, String> params) {
         String prefix = "RuleNames.member.";
-        Map<Integer, String> byIndex = new TreeMap<>();
-        for (String key : params.keySet()) {
-            if (!key.startsWith(prefix)) {
-                continue;
-            }
-            String token = key.substring(prefix.length());
-            if (token.isEmpty() || !token.chars().allMatch(c -> c >= '0' && c <= '9')) {
-                throw new AwsException("MalformedInput", "Start of list found where not expected", 400);
-            }
-            if ("0".equals(token)) {
-                throw new AwsException("MalformedInput", "0 is not a valid index", 400);
-            }
-            if (token.charAt(0) == '0') {
-                throw new AwsException("MalformedInput", "Value found where not expected", 400);
-            }
-            if (token.length() > 9 || Integer.parseInt(token) > MAX_RULE_NAMES_INDEX) {
-                throw new AwsException("MalformedInput", "Index " + token + " is illegal", 400);
-            }
-            byIndex.putIfAbsent(Integer.parseInt(token), getParam(params, key));
+        List<String> keys = params.keySet().stream().filter(key -> key.startsWith(prefix)).toList();
+        List<AwsQueryLists.IndexedMember> positions =
+                AwsQueryLists.byPosition(AwsQueryLists.members(keys, "RuleNames", null));
+        List<String> indexes = keys.stream().map(key -> key.substring(prefix.length())).toList();
+        if (indexes.stream().anyMatch(index -> index.isEmpty()
+                || !index.chars().allMatch(c -> '0' <= c && c <= '9'))) {
+            throw new AwsException("MalformedInput", "Start of list found where not expected", 400);
+        }
+        if (indexes.stream().anyMatch(index -> index.charAt(0) == '0')) {
+            throw new AwsException("MalformedInput", "Value found where not expected", 400);
         }
         List<String> names = new ArrayList<>();
-        int previous = 0;
-        for (Map.Entry<Integer, String> member : byIndex.entrySet()) {
-            int index = member.getKey();
-            int skip = index - Math.max(previous, 1);
-            if (skip > MAX_RULE_NAMES_INDEX_SKIP) {
-                throw new AwsException("MalformedInput", String.format(Locale.ROOT,
-                        "Excessively sparse input would skip %,d list elements", skip), 400);
-            }
-            while (names.size() < index - 1) {
-                names.add("");
-            }
-            names.add(member.getValue());
-            previous = index;
+        for (AwsQueryLists.IndexedMember member : positions) {
+            names.add(member == null ? "" : getParam(params, member.prefix()));
         }
         return names;
     }
@@ -1602,7 +1555,7 @@ public class SesQueryHandler {
         JsonNode node;
         try {
             node = objectMapper.readTree(raw);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new AwsException("InvalidTemplate",
                     "Invalid TemplateData JSON: " + e.getMessage(), 400);
         }
@@ -1621,7 +1574,7 @@ public class SesQueryHandler {
         try {
             JsonNode node = objectMapper.readTree(raw);
             return node.isObject() ? node : null;
-        } catch (JsonProcessingException expected) {
+        } catch (JacksonException expected) {
             // Malformed JSON is the same per-entry failure as a non-object value.
             return null;
         }
@@ -1736,6 +1689,19 @@ public class SesQueryHandler {
             }
             tags.add(new MessageTag(name, value));
         }
+    }
+
+    // The templated sends require Template whatever TemplateArn holds, word an empty one ahead of
+    // the ARN checks, and take a TemplateArn only beside the Template it names (probe-confirmed).
+    // SendBulkTemplatedEmail counts a whitespace-only Template as empty; SendTemplatedEmail does not.
+    private static String sendTemplateName(boolean empty, String templateName, String templateArn, String region) {
+        if (empty) {
+            throw new AwsException("InvalidParameterValue", "Template cannot be empty", 400);
+        }
+        if (templateArn != null && !templateArn.isBlank()) {
+            SesTemplateService.requireNameAlignsWithArn(templateName, templateArn, region);
+        }
+        return templateName;
     }
 
     private String getParam(MultivaluedMap<String, String> params, String name) {

@@ -2,20 +2,26 @@ package io.floci.aws.services.kms;
 
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.iam.ResourcePolicyProvider.ResourcePolicy;
 import io.floci.aws.services.kms.model.KmsAlias;
 import io.floci.aws.services.kms.model.KmsKey;
+import io.floci.aws.services.kms.model.KmsKeyLastUse;
+import io.floci.core.storage.InMemoryStorage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -37,10 +43,44 @@ class KmsKeyOfAccountTest {
         AccountAwareStorageBackend<KmsKey> keys = new AccountAwareStorageBackend<>(new InMemoryStorage<>(), null, OWNER);
         AccountAwareStorageBackend<KmsAlias> aliases = new AccountAwareStorageBackend<>(new InMemoryStorage<>(), null,
                 OWNER);
-        owners = new KmsService(keys, aliases, new InMemoryStorage<>(), new RegionResolver(REGION, OWNER));
-        callers = new KmsService(keys, aliases, new InMemoryStorage<>(), new RegionResolver(REGION, CALLER));
+        owners = new KmsService(keys, aliases, new InMemoryStorage<>(), new InMemoryStorage<>(),
+                new RegionResolver(REGION, OWNER));
+        callers = new KmsService(keys, aliases, new InMemoryStorage<>(), new InMemoryStorage<>(),
+                new RegionResolver(REGION, CALLER));
         key = owners.createKey("snapshot key", REGION);
         owners.createAlias("alias/snapshots", key.getKeyId(), REGION);
+    }
+
+    /**
+     * One request using keys of two accounts records its request ID on each, with one CloudTrail event ID for each key
+     * owner's account, as botocore says of ReEncrypt's two keys; each use is stored in its key's account.
+     */
+    @Test
+    void aRequestUsingKeysOfTwoAccountsRecordsOneEventInEachAccount() {
+        AccountAwareStorageBackend<KmsKey> keys = AccountAwareStorageBackend.inMemory(OWNER);
+        AccountAwareStorageBackend<KmsKeyLastUse> uses = AccountAwareStorageBackend.inMemory(OWNER);
+        KmsService kms = new KmsService(keys, AccountAwareStorageBackend.inMemory(OWNER), new InMemoryStorage<>(), uses,
+                new RegionResolver(REGION, OWNER));
+        KmsKey first = kms.createKey("first", REGION);
+        KmsKey second = kms.createKey("second", REGION);
+        KmsKey callers = new KmsKey(kms.createKey("the caller's", REGION));
+        callers.setArn(callers.getArn().replace(":" + OWNER + ":", ":" + CALLER + ":"));
+        AccountAwareStorageBackend.putInAccount(keys, CALLER, REGION + "::" + callers.getKeyId(), callers);
+
+        kms.recordUses("ReEncrypt", Arrays.asList(first.getArn(), null, second.getArn(), callers.getArn()), "request");
+
+        KmsKeyLastUse firstUse = AccountAwareStorageBackend.getInAccount(uses, OWNER, REGION + "::" + first.getKeyId())
+                .orElseThrow();
+        KmsKeyLastUse secondUse = AccountAwareStorageBackend.getInAccount(uses, OWNER,
+                REGION + "::" + second.getKeyId()).orElseThrow();
+        KmsKeyLastUse callersUse = AccountAwareStorageBackend.getInAccount(uses, CALLER,
+                REGION + "::" + callers.getKeyId()).orElseThrow();
+        for (KmsKeyLastUse use : List.of(firstUse, secondUse, callersUse)) {
+            assertEquals("ReEncrypt", use.getOperation());
+            assertEquals("request", use.getKmsRequestId());
+        }
+        assertEquals(firstUse.getCloudTrailEventId(), secondUse.getCloudTrailEventId());
+        assertNotEquals(firstUse.getCloudTrailEventId(), callersUse.getCloudTrailEventId());
     }
 
     @Test
@@ -96,18 +136,51 @@ class KmsKeyOfAccountTest {
         assertFalse(stored.grantsItsAccountThroughServices(key.getArn()));
     }
 
-    /** A key KMS would refuse a decrypt with, disabled or pending deletion, is none a forwarded request finds. */
+    /**
+     * A request naming an alias, a grant or a ciphertext reaches the key the alias points at, the grant is on or the
+     * ciphertext was encrypted under; a value naming none reaches nothing.
+     */
     @Test
-    void theStoredResourceArnsFindNoKeyKmsWouldNotUse() {
+    void theStoredResourceArnsReachTheKeyOfAnAliasAGrantOrACiphertext() {
+        KmsStoredResourceArns stored = new KmsStoredResourceArns(owners, new RegionResolver(REGION, OWNER));
+        String grantId = owners.createGrant(key.getKeyId(), "arn:aws:iam::" + OWNER + ":user/grantee",
+                List.of("Encrypt"), REGION).getGrantId();
+        String ciphertext = Base64.getEncoder().encodeToString(
+                owners.encrypt(key.getKeyId(), "plaintext".getBytes(StandardCharsets.UTF_8), REGION));
+
+        assertEquals(List.of(key.getArn()), stored.through("AliasName", "alias/snapshots", REGION));
+        assertEquals(List.of(key.getArn()), stored.through("GrantId", grantId, REGION));
+        assertEquals(List.of(key.getArn()), stored.through("CiphertextBlob", ciphertext, REGION));
+        assertEquals(List.of(), stored.through("AliasName", "alias/none", REGION));
+        assertEquals(List.of(), stored.through("CiphertextBlob", "not base64!", REGION));
+        assertEquals(List.of(), stored.through("KeyId", key.getKeyId(), REGION));
+    }
+
+    /** The tags of the key an ARN names, a tag without a value as an empty one; none for an alias. */
+    @Test
+    void theStoredResourceArnsGiveTheTagsOfAKey() {
+        KmsStoredResourceArns stored = new KmsStoredResourceArns(owners, new RegionResolver(REGION, OWNER));
+        KmsKey tagged = owners.createKey("tagged key", null, Map.of("team", "blue"), REGION);
+        assertEquals(Map.of("team", "blue"), stored.storedTags(tagged.getArn()));
+        assertEquals(Map.of(), stored.storedTags("arn:aws:kms:" + REGION + ":" + OWNER + ":alias/snapshots"));
+    }
+
+    /**
+     * A key disabled or pending deletion is still the key a request naming it acts on, but none KMS uses for a request
+     * another service forwards, which KMS refuses with it.
+     */
+    @Test
+    void theStoredResourceArnsFindAKeyInAnyStateAndUseOnlyAnEnabledOne() {
         KmsStoredResourceArns stored = new KmsStoredResourceArns(owners, new RegionResolver(REGION, OWNER));
         owners.disableKey(key.getKeyId(), REGION);
-        assertEquals(Optional.empty(), stored.find("key", List.of(key.getKeyId()), REGION));
-        owners.enableKey(key.getKeyId(), REGION);
         assertEquals(Optional.of(key.getArn()), stored.find("key", List.of(key.getKeyId()), REGION));
+        assertEquals(Optional.of(key.getArn()), stored.find("key", List.of("alias/snapshots"), REGION));
+        assertFalse(stored.usable(key.getArn()));
+        owners.enableKey(key.getKeyId(), REGION);
+        assertTrue(stored.usable(key.getArn()));
         owners.scheduleKeyDeletion(key.getKeyId(), 7, REGION);
-        assertEquals(Optional.empty(), stored.find("key", List.of(key.getKeyId()), REGION));
-        // Its lookup still finds it: only a request KMS would serve with it is refused.
-        assertEquals(Optional.of(key.getArn()), owners.findKeyArnOfAccount(key.getKeyId(), OWNER, REGION));
+        assertEquals(Optional.of(key.getArn()), stored.find("key", List.of(key.getKeyId()), REGION));
+        assertFalse(stored.usable(key.getArn()));
     }
 
     /**
@@ -119,7 +192,8 @@ class KmsKeyOfAccountTest {
         AccountAwareStorageBackend<KmsKey> keys = new AccountAwareStorageBackend<>(new InMemoryStorage<>(), null, OWNER);
         AccountAwareStorageBackend<KmsAlias> aliases = new AccountAwareStorageBackend<>(new InMemoryStorage<>(), null,
                 OWNER);
-        KmsService fresh = new KmsService(keys, aliases, new InMemoryStorage<>(), new RegionResolver(REGION, OWNER));
+        KmsService fresh = new KmsService(keys, aliases, new InMemoryStorage<>(), new InMemoryStorage<>(),
+                new RegionResolver(REGION, OWNER));
         KmsStoredResourceArns stored = new KmsStoredResourceArns(fresh, new RegionResolver(REGION, OWNER));
         String managed = stored.find("key", List.of("arn:aws:kms:" + REGION + ":" + OWNER + ":alias/aws/redshift"),
                 REGION).orElseThrow();

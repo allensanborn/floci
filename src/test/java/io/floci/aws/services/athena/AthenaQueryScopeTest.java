@@ -65,7 +65,7 @@ class AthenaQueryScopeTest {
         doAnswer(invocation -> {
             handedToDuck.complete(List.of(invocation.getArgument(1), invocation.getArgument(3)));
             return null;
-        }).when(duckClient).execute(anyString(), any(), any(), any());
+        }).when(duckClient).execute(anyString(), any(), any(), any(), any());
         AthenaService athena = new AthenaService(storageFactory, duckClient, glueService, mock(S3Service.class),
                 AthenaTestConfigs.realQueries(), vertx, ddlBuilder, regionResolver, mock(AthenaIcebergStatements.class),
                 mock(IamEnforcementFilter.class));
@@ -85,7 +85,7 @@ class AthenaQueryScopeTest {
                     handedToDuck.get(10, TimeUnit.SECONDS));
             await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(50)).untilAsserted(() ->
                     assertEquals(QueryExecutionState.SUCCEEDED, RequestScopes.callAs(account, REGION,
-                            () -> athena.getQueryExecution(id).getStatus().getState())));
+                            () -> athena.getQueryExecution(REGION, id).getStatus().getState())));
         } finally {
             RequestScopes.runAs(account, REGION, () -> glueService.deleteDatabase(database));
         }

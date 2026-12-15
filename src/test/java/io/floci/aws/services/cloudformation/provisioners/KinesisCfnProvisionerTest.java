@@ -1,15 +1,16 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.kinesis.KinesisService;
 import io.floci.aws.services.kinesis.model.KinesisStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mockito;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -18,6 +19,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalMatchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -31,7 +33,7 @@ import static org.mockito.Mockito.when;
 /** {@code AWS::Kinesis::Stream}, whose provision body doubles as its update path. */
 class KinesisCfnProvisionerTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
     private static final String REGION = "us-east-1";
 
     private KinesisService kinesis;
@@ -45,7 +47,7 @@ class KinesisCfnProvisionerTest {
         engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(i -> {
             JsonNode node = i.getArgument(0);
-            return node == null || node.isMissingNode() || node.isNull() ? null : node.asText();
+            return node == null || node.isMissingNode() || node.isNull() ? null : JsonNodes.asText(node);
         });
         when(engine.resolveNode(any())).thenAnswer(i -> i.getArgument(0));
         when(kinesis.listTagsForStream(anyString(), anyString())).thenReturn(Map.of());
@@ -66,6 +68,13 @@ class KinesisCfnProvisionerTest {
         return s;
     }
 
+    private static KinesisStream encryptedStream(String keyId) {
+        KinesisStream s = stream("arn", 24);
+        s.setEncryptionType("KMS");
+        s.setKeyId(keyId);
+        return s;
+    }
+
     private StackResource provision(String json, String priorPhysicalId) {
         StackResource r = new StackResource();
         r.setLogicalId("Stream");
@@ -79,14 +88,14 @@ class KinesisCfnProvisionerTest {
 
     @Test
     void createUsesTheExplicitNameAndExposesTheArn() {
-        when(kinesis.createStream(eq("s"), anyInt(), any(), any(), anyMap(), any(), eq(REGION)))
+        when(kinesis.createStream(eq("s"), anyInt(), any(), any(), anyMap(), any(), any(), any(), eq(REGION)))
                 .thenReturn(stream("arn:aws:kinesis:us-east-1:000000000000:stream/s", 24));
 
         StackResource r = provision("""
                 {"Name": "s", "ShardCount": "3"}
                 """, null);
 
-        verify(kinesis).createStream("s", 3, null, null, Map.of(), null, REGION);
+        verify(kinesis).createStream("s", 3, null, null, Map.of(), null, null, null, REGION);
         assertEquals("s", r.getPhysicalId(), "Ref is the stream name");
         // aws-kinesis-stream.json readOnlyProperties
         assertEquals(Map.of("Arn", "arn:aws:kinesis:us-east-1:000000000000:stream/s"), r.getAttributes());
@@ -94,30 +103,89 @@ class KinesisCfnProvisionerTest {
 
     @Test
     void shardCountDefaultsToOneWhenAbsentOrUnparseable() {
-        when(kinesis.createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), anyString()))
+        when(kinesis.createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), any(), any(), anyString()))
                 .thenReturn(stream("arn", 24));
 
         provision("""
                 {"Name": "a"}
                 """, null);
-        verify(kinesis).createStream("a", 1, null, null, Map.of(), null, REGION);
+        verify(kinesis).createStream("a", 1, null, null, Map.of(), null, null, null, REGION);
 
         provision("""
                 {"Name": "b", "ShardCount": "many"}
                 """, null);
-        verify(kinesis).createStream("b", 1, null, null, Map.of(), null, REGION);
+        verify(kinesis).createStream("b", 1, null, null, Map.of(), null, null, null, REGION);
     }
 
     @Test
     void streamModeDetailsAreForwarded() {
-        when(kinesis.createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), anyString()))
+        when(kinesis.createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), any(), any(), anyString()))
                 .thenReturn(stream("arn", 24));
 
         provision("""
                 {"Name": "s", "StreamModeDetails": {"StreamMode": "ON_DEMAND"}}
                 """, null);
 
-        verify(kinesis).createStream("s", 1, "ON_DEMAND", null, Map.of(), null, REGION);
+        verify(kinesis).createStream("s", 1, "ON_DEMAND", null, Map.of(), null, null, null, REGION);
+    }
+
+    @Test
+    void streamEncryptionIsAppliedOnCreate() {
+        when(kinesis.createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), any(), any(), anyString()))
+                .thenReturn(stream("arn", 24));
+
+        provision("""
+                {"Name": "s", "StreamEncryption": {"EncryptionType": "KMS", "KeyId": "alias/aws/kinesis"}}
+                """, null);
+
+        verify(kinesis).createStream("s", 1, null, null, Map.of(), null, "KMS", "alias/aws/kinesis", REGION);
+    }
+
+    @Test
+    void addingStreamEncryptionOnUpdateStartsIt() {
+        when(kinesis.describeStream("s", REGION)).thenReturn(stream("arn", 24));
+
+        provision("""
+                {"Name": "s", "StreamEncryption": {"EncryptionType": "KMS", "KeyId": "alias/aws/kinesis"}}
+                """, "s");
+
+        verify(kinesis).startStreamEncryption("s", "KMS", "alias/aws/kinesis", REGION);
+        verify(kinesis, never()).stopStreamEncryption(anyString(), anyString());
+    }
+
+    @Test
+    void changingTheStreamEncryptionKeyOnUpdateStartsItWithTheNewKey() {
+        when(kinesis.describeStream("s", REGION)).thenReturn(encryptedStream("alias/old"));
+
+        provision("""
+                {"Name": "s", "StreamEncryption": {"EncryptionType": "KMS", "KeyId": "alias/new"}}
+                """, "s");
+
+        verify(kinesis).startStreamEncryption("s", "KMS", "alias/new", REGION);
+    }
+
+    @Test
+    void unchangedStreamEncryptionIsLeftAlone() {
+        when(kinesis.describeStream("s", REGION)).thenReturn(encryptedStream("alias/aws/kinesis"));
+
+        provision("""
+                {"Name": "s", "StreamEncryption": {"EncryptionType": "KMS", "KeyId": "alias/aws/kinesis"}}
+                """, "s");
+
+        verify(kinesis, never()).startStreamEncryption(anyString(), anyString(), anyString(), anyString());
+        verify(kinesis, never()).stopStreamEncryption(anyString(), anyString());
+    }
+
+    /** "Removing this property from your stack template and updating your stack disables encryption." */
+    @Test
+    void removingStreamEncryptionOnUpdateStopsIt() {
+        when(kinesis.describeStream("s", REGION)).thenReturn(encryptedStream("alias/aws/kinesis"));
+
+        provision("""
+                {"Name": "s"}
+                """, "s");
+
+        verify(kinesis).stopStreamEncryption("s", REGION);
     }
 
     /**
@@ -132,7 +200,7 @@ class KinesisCfnProvisionerTest {
                 {"Name": "s"}
                 """, "s");
 
-        verify(kinesis, never()).createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), anyString());
+        verify(kinesis, never()).createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), any(), any(), anyString());
         verify(kinesis, never()).updateStreamMode("s", "PROVISIONED", REGION);
     }
 
@@ -199,19 +267,20 @@ class KinesisCfnProvisionerTest {
     void aMissingStreamFallsBackToCreate() {
         when(kinesis.describeStream("s", REGION))
                 .thenThrow(new AwsException("ResourceNotFoundException", "gone", 400));
-        when(kinesis.createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), anyString()))
+        when(kinesis.createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), any(), any(), anyString()))
                 .thenReturn(stream("arn", 24));
 
         provision("""
                 {"Name": "s"}
                 """, "s");
 
-        verify(kinesis).createStream("s", 1, null, null, Map.of(), null, REGION);
+        verify(kinesis).createStream("s", 1, null, null, Map.of(), null, null, null, REGION);
     }
 
     @Test
-    void aRenameCreatesTheNewStreamAndBestEffortDeletesTheOld() {
-        when(kinesis.createStream(eq("new"), anyInt(), any(), any(), anyMap(), any(), anyString()))
+    void aRenameCreatesTheNewStreamAndDefersDeletionToCleanupInTheStackRegion() {
+        when(kinesis.describeStream("old", REGION)).thenReturn(stream("arn-old", 24));
+        when(kinesis.createStream(eq("new"), anyInt(), any(), any(), anyMap(), any(), any(), any(), anyString()))
                 .thenReturn(stream("arn", 24));
 
         StackResource r = provision("""
@@ -219,27 +288,16 @@ class KinesisCfnProvisionerTest {
                 """, "old");
 
         assertEquals("new", r.getPhysicalId());
+        verify(kinesis, never()).deleteStream(eq("old"), any());
+
+        assertTrue(provisioner.completeUpdate(r).complete());
         verify(kinesis).deleteStream("old", REGION);
-    }
-
-    /** A failure deleting the renamed-away stream must not fail the resource. */
-    @Test
-    void aFailedCleanupOfTheRenamedStreamIsSwallowed() {
-        when(kinesis.createStream(eq("new"), anyInt(), any(), any(), anyMap(), any(), anyString()))
-                .thenReturn(stream("arn", 24));
-        Mockito.doThrow(new RuntimeException("boom"))
-                .when(kinesis).deleteStream("old", REGION);
-
-        StackResource r = provision("""
-                {"Name": "new"}
-                """, "old");
-
-        assertEquals("new", r.getPhysicalId(), "the new stream is still the resource's physical id");
+        verify(kinesis, never()).deleteStream(eq("old"), not(eq(REGION)));
     }
 
     @Test
     void anUnnamedStreamGetsAGeneratedNameKeptAcrossUpdates() {
-        when(kinesis.createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), anyString()))
+        when(kinesis.createStream(anyString(), anyInt(), any(), any(), anyMap(), any(), any(), any(), anyString()))
                 .thenReturn(stream("arn", 24));
 
         StackResource created = provision("{}", null);

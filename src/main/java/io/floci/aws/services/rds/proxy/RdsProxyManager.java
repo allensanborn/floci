@@ -1,8 +1,12 @@
 package io.floci.aws.services.rds.proxy;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.ContainerTeardowns;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.EndpointInfo;
+import io.floci.aws.lifecycle.ShutdownHook;
+import io.floci.aws.lifecycle.ShutdownOrder;
 import io.floci.aws.services.rds.container.RdsBackendGate;
+import io.floci.aws.services.rds.container.RdsContainerHandle;
 import io.floci.aws.services.rds.container.RdsContainerManager;
 import io.floci.aws.services.rds.model.DatabaseEngine;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -11,6 +15,7 @@ import org.jboss.logging.Logger;
 
 import java.io.IOException;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -20,7 +25,7 @@ import java.util.function.Predicate;
  * Registry of all active RDS auth proxies. One proxy per DB instance or cluster.
  */
 @ApplicationScoped
-public class RdsProxyManager {
+public class RdsProxyManager implements ShutdownHook {
 
     private static final Logger LOG = Logger.getLogger(RdsProxyManager.class);
 
@@ -29,6 +34,9 @@ public class RdsProxyManager {
     private final EmulatorConfig config;
     private final RdsBackendGate backendGate;
     private final RdsContainerManager containerManager;
+    // One for every proxy, so an instance's endpoint and an RDS Proxy in front of it share what a role is lent.
+    private final RdsIamRoleLogins roleLogins = new RdsIamRoleLogins();
+    private final RdsMysqlIamLogins mysqlIamLogins;
     private final ConcurrentHashMap<String, RdsAuthProxy> proxies = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, RdsAuthProxy> pendingFailedStarts = new ConcurrentHashMap<>();
     private volatile Predicate<String> forceSsl = instanceId -> false;
@@ -36,12 +44,13 @@ public class RdsProxyManager {
     @Inject
     public RdsProxyManager(RdsSigV4Validator sigV4Validator, RdsProxyTlsCertificates tlsCertificates,
                            EmulatorConfig config, RdsBackendGate backendGate,
-                           RdsContainerManager containerManager) {
+                           RdsContainerManager containerManager, RdsMysqlIamLogins mysqlIamLogins) {
         this.sigV4Validator = sigV4Validator;
         this.tlsCertificates = tlsCertificates;
         this.config = config;
         this.backendGate = backendGate;
         this.containerManager = containerManager;
+        this.mysqlIamLogins = mysqlIamLogins;
     }
 
     public synchronized void startProxy(String instanceId, String backendRuntimeId,
@@ -86,6 +95,18 @@ public class RdsProxyManager {
                 masterPassword, dbName, passwordValidator, binding, endpointKind);
     }
 
+    /**
+     * The rdsadmin login of the runtime's current PostgreSQL container, which checks the role of an IAM session
+     * and lends it a login, or null where the master user is the container's superuser.
+     */
+    private RdsAuthProxy.HandoverLoginResolver handoverLogin(String backendRuntimeId) {
+        return () -> {
+            RdsContainerHandle.PostgresSuperuser superuser = containerManager.postgresHandoverLogin(backendRuntimeId);
+            return superuser == null ? null
+                    : new PostgresProtocolHandler.BackendLogin(superuser.user(), superuser.password());
+        };
+    }
+
     private void startProxy(String instanceId, String backendRuntimeId,
                             DatabaseEngine engine, boolean iamEnabled,
                             int proxyPort, String backendHost, int backendPort,
@@ -110,7 +131,8 @@ public class RdsProxyManager {
                 tlsCertificates, passwordValidator, rdsConfig.proxyHandshakeTimeoutMillis(),
                 rdsConfig.proxyBackendConnectTimeoutMillis(), rdsConfig.proxyMaxConnections(),
                 binding, username -> binding != null, backendGate, endpointKind,
-                () -> forceSsl.test(instanceId));
+                () -> forceSsl.test(instanceId), handoverLogin(backendRuntimeId),
+                roleLogins.forBackend(backendRuntimeId), mysqlIamLogins);
         try {
             proxy.start(proxyPort);
         } catch (IOException e) {
@@ -157,6 +179,14 @@ public class RdsProxyManager {
 
     public void forceSslWhen(Predicate<String> forceSsl) {
         this.forceSsl = forceSsl;
+    }
+
+    /**
+     * Puts {@code host} on the proxies' TLS certificate, for a name clients reach a proxy by besides the one it
+     * advertises, such as a DB cluster's endpoint names, which resolve to its instances.
+     */
+    public void coverTlsHost(String host) {
+        tlsCertificates.ensureHost(host);
     }
 
     public synchronized void updateMasterPassword(String instanceId, String newPassword) {
@@ -206,6 +236,27 @@ public class RdsProxyManager {
         if (failure instanceof Error error) {
             throw error;
         }
+    }
+
+    @Override
+    public String shutdownHookName() {
+        return "RDS proxy";
+    }
+
+    @Override
+    public int shutdownOrder() {
+        return ShutdownOrder.SIDECAR_PROXIES + 20;
+    }
+
+    @Override
+    public void onShutdown() {
+        stopAll();
+    }
+
+    public void stopAllForReset() {
+        Set<String> instanceIds = new HashSet<>(proxies.keySet());
+        instanceIds.addAll(pendingFailedStarts.keySet());
+        ContainerTeardowns.stopForReset(List.copyOf(instanceIds), this::stopProxy);
     }
 
     public synchronized void stopAll() {

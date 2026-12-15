@@ -1,8 +1,8 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
@@ -11,6 +11,8 @@ import io.floci.aws.services.dynamodb.DynamoDbService;
 import io.floci.aws.services.dynamodb.backend.NativeDynamoDbBackend;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -18,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static io.floci.aws.services.cloudformation.provisioners.DynamoDbCreateCalls.onDemandCreate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -50,11 +53,12 @@ class DynamoDbCfnProvisionerTest {
     private static final String TABLE_ARN = "arn:aws:dynamodb:us-east-1:000000000000:table/" + TABLE_NAME;
     private static final String TABLE_ID = "2d4c5c3a-1b6e-4a1d-9f0a-7b1c2d3e4f50";
     private static final String STREAM_ARN = TABLE_ARN + "/stream/2026-01-01T00:00:00.000";
-    private static final String TTL_PROPS = "{\"TableName\":\"orders\",\"TimeToLiveSpecification\":"
+    private static final String TTL_PROPS = "{\"TableName\":\"orders\","
+            + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":"
             + "{\"AttributeName\":\"expiresAt\",\"Enabled\":true}}";
 
     private final DynamoDbService dynamoDb = mock(DynamoDbService.class);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private final NativeDynamoDbBackend backend = new NativeDynamoDbBackend(null, null, null, dynamoDb, null, null, mapper);
     private final DynamoDbCfnProvisioner provisioner = new DynamoDbCfnProvisioner(
             new DynamoDbFacade(backend, backend, new RegionResolver("us-east-1", "000000000000")));
@@ -63,7 +67,7 @@ class DynamoDbCfnProvisionerTest {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null ? null : node.asText();
+            return node == null ? null : JsonNodes.asText(node);
         });
         when(engine.resolveNode(any())).thenAnswer(inv -> inv.getArgument(0));
         return new ProvisionContext(engine, "us-east-1", "000000000000", "my-stack");
@@ -117,11 +121,11 @@ class DynamoDbCfnProvisionerTest {
     /** The registry schema declares only Arn and StreamArn read-only on a plain table; TableId belongs to the global table. */
     @Test
     void tablePublishesOnlyArnWithoutAStream() throws Exception {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenReturn(table(false));
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\"}"), ctx());
+        provisioner.provision(r, props("{\"TableName\":\"orders\",\"BillingMode\":\"PAY_PER_REQUEST\"}"), ctx());
 
         assertEquals(TABLE_NAME, r.getPhysicalId());
         assertEquals(Set.of("Arn"), r.getAttributes().keySet());
@@ -194,12 +198,13 @@ class DynamoDbCfnProvisionerTest {
 
     @Test
     void streamedTablePublishesStreamArn() throws Exception {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenReturn(table(false));
         when(dynamoDb.enableStream(TABLE_NAME, "NEW_AND_OLD_IMAGES", "us-east-1")).thenReturn(table(true));
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\",\"StreamSpecification\":"
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"StreamSpecification\":"
                 + "{\"StreamViewType\":\"NEW_AND_OLD_IMAGES\"}}"), ctx());
 
         assertEquals(Set.of("Arn", "StreamArn"), r.getAttributes().keySet());
@@ -315,28 +320,28 @@ class DynamoDbCfnProvisionerTest {
         String priorName = "my-stack-Orders-0123456789ab";
         TableDefinition existing = table(false);
         existing.setTableName(priorName);
-        when(dynamoDb.createTable(eq(priorName), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb, priorName, "us-east-1"))
                 .thenThrow(new AwsException("ResourceInUseException", "Table already exists", 400));
         when(dynamoDb.describeTable(priorName, "us-east-1")).thenReturn(existing);
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
         r.setPhysicalId(priorName);
 
-        provisioner.provision(r, props("{}"), updateCtx(priorName));
+        provisioner.provision(r, props("{\"BillingMode\":\"PAY_PER_REQUEST\"}"), updateCtx(priorName));
 
         assertEquals(priorName, r.getPhysicalId());
-        verify(dynamoDb).createTable(eq(priorName), anyList(), anyList(), any(), any(), anyList(), anyList(),
-                eq("us-east-1"));
+        onDemandCreate(verify(dynamoDb), priorName, "us-east-1");
         verify(dynamoDb, atLeastOnce()).describeTable(priorName, "us-east-1");
     }
 
     @Test
     void tagsAreAppliedAndStaleOnesRemoved() throws Exception {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenReturn(table(false));
         when(dynamoDb.listTagsOfResource(TABLE_ARN, "us-east-1")).thenReturn(Map.of("old", "1", "env", "dev"));
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}]}"),
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}]}"),
                 ctx());
 
         verify(dynamoDb).untagResource(TABLE_ARN, List.of("old"), "us-east-1");
@@ -351,19 +356,20 @@ class DynamoDbCfnProvisionerTest {
 
     /** The update path: the table already exists and reports {@code current}. */
     private void existingTable(TableDefinition current) {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenThrow(new AwsException("ResourceInUseException", "Table already exists", 400));
         when(dynamoDb.describeTable(TABLE_NAME, "us-east-1")).thenReturn(current);
     }
 
     @Test
     void createWithTimeToLiveEnablesItOnce() throws Exception {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenReturn(table(false));
         when(dynamoDb.describeTable(TABLE_NAME, "us-east-1")).thenReturn(table(false));
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":"
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":"
                 + "{\"AttributeName\":\"expiresAt\",\"Enabled\":true}}"), ctx());
 
         verify(dynamoDb).updateTimeToLive(TABLE_NAME, "expiresAt", true, "us-east-1");
@@ -371,7 +377,7 @@ class DynamoDbCfnProvisionerTest {
 
     @Test
     void enabledGivenAsAStringIsResolvedThroughTheEngine() throws Exception {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenReturn(table(false));
         when(dynamoDb.describeTable(TABLE_NAME, "us-east-1")).thenReturn(table(false));
         ProvisionContext ctx = ctx();
@@ -380,11 +386,12 @@ class DynamoDbCfnProvisionerTest {
             if (node != null && node.has("Ref")) {
                 return "true";
             }
-            return node == null ? null : node.asText();
+            return node == null ? null : node.asString();
         });
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":"
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":"
                 + "{\"AttributeName\":\"expiresAt\",\"Enabled\":{\"Ref\":\"TtlOn\"}}}"), ctx);
 
         verify(dynamoDb).updateTimeToLive(TABLE_NAME, "expiresAt", true, "us-east-1");
@@ -396,7 +403,8 @@ class DynamoDbCfnProvisionerTest {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
         r.setPhysicalId(TABLE_NAME);
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":"
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":"
                 + "{\"AttributeName\":\"expiresAt\",\"Enabled\":true}}"), updateCtx(TABLE_NAME));
 
         verify(dynamoDb, never()).updateTimeToLive(anyString(), any(), anyBoolean(), anyString());
@@ -408,7 +416,8 @@ class DynamoDbCfnProvisionerTest {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
         r.setPhysicalId(TABLE_NAME);
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":{\"Enabled\":false}}"),
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":{\"Enabled\":false}}"),
                 updateCtx(TABLE_NAME));
 
         verify(dynamoDb).updateTimeToLive(TABLE_NAME, "expiresAt", false, "us-east-1");
@@ -420,7 +429,8 @@ class DynamoDbCfnProvisionerTest {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
         r.setPhysicalId(TABLE_NAME);
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\"}"), updateCtx(TABLE_NAME, TTL_PROPS));
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\"}"), updateCtx(TABLE_NAME, TTL_PROPS));
 
         verify(dynamoDb).updateTimeToLive(TABLE_NAME, "expiresAt", false, "us-east-1");
     }
@@ -432,8 +442,9 @@ class DynamoDbCfnProvisionerTest {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
         r.setPhysicalId(TABLE_NAME);
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}]}"),
-                updateCtx(TABLE_NAME, "{\"TableName\":\"orders\"}"));
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}]}"),
+                updateCtx(TABLE_NAME, "{\"TableName\":\"orders\",\"BillingMode\":\"PAY_PER_REQUEST\"}"));
 
         verify(dynamoDb, never()).updateTimeToLive(anyString(), any(), anyBoolean(), anyString());
     }
@@ -441,7 +452,8 @@ class DynamoDbCfnProvisionerTest {
     @Test
     void timeToLiveWithoutEnabledFailsModelValidationBeforeTheTableIsCreated() throws Exception {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
-        JsonNode props = props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":{\"AttributeName\":\"exp\"}}");
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":{\"AttributeName\":\"exp\"}}");
         ProvisionContext ctx = ctx();
 
         AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));
@@ -455,7 +467,8 @@ class DynamoDbCfnProvisionerTest {
     @Test
     void timeToLiveWithANonBooleanEnabledFailsModelValidationBeforeTheTableIsCreated() throws Exception {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
-        JsonNode props = props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":"
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":"
                 + "{\"AttributeName\":\"exp\",\"Enabled\":\"tru\"}}");
         ProvisionContext ctx = ctx();
 
@@ -470,7 +483,8 @@ class DynamoDbCfnProvisionerTest {
     @Test
     void aBooleanTimeToLiveFailsTemplateValidationBeforeTheTableIsCreated() throws Exception {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
-        JsonNode props = props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":false}");
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":false}");
         ProvisionContext ctx = ctx();
 
         AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));
@@ -483,7 +497,8 @@ class DynamoDbCfnProvisionerTest {
     @Test
     void aListTimeToLiveFailsTemplateValidationBeforeTheTableIsCreated() throws Exception {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
-        JsonNode props = props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":[]}");
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":[]}");
         ProvisionContext ctx = ctx();
 
         AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));
@@ -498,7 +513,8 @@ class DynamoDbCfnProvisionerTest {
         existingTable(withTimeToLive(table(false), "expiresAt"));
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
         r.setPhysicalId(TABLE_NAME);
-        JsonNode props = props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":\"off\"}");
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":\"off\"}");
         ProvisionContext ctx = updateCtx(TABLE_NAME, TTL_PROPS);
 
         assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));
@@ -514,7 +530,8 @@ class DynamoDbCfnProvisionerTest {
         r.setPhysicalId(TABLE_NAME);
         // Left by an earlier successful update; it must not make the engine skip its own restore.
         r.getAttributes().put(CfnRollback.DYNAMODB_TABLE_UPDATE_SNAPSHOT_ATTR, "{}");
-        JsonNode props = props("{\"TableName\":\"orders\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}],"
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}],"
                 + "\"TimeToLiveSpecification\":{\"AttributeName\":\"deleteAfter\",\"Enabled\":true}}");
         ProvisionContext ctx = updateCtx(TABLE_NAME);
 
@@ -546,7 +563,8 @@ class DynamoDbCfnProvisionerTest {
         r.setPhysicalId(TABLE_NAME);
         r.getAttributes().put("Arn", TABLE_ARN);
         r.getAttributes().put("StreamArn", STREAM_ARN);
-        JsonNode props = props("{\"TableName\":\"orders\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}],"
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}],"
                 + "\"TimeToLiveSpecification\":{\"AttributeName\":\"expiresAt\",\"Enabled\":true}}");
         ProvisionContext ctx = updateCtx(TABLE_NAME);
 
@@ -569,7 +587,7 @@ class DynamoDbCfnProvisionerTest {
     }
 
     private void createdTableWhoseTimeToLiveCallFails() {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenReturn(table(false));
         when(dynamoDb.describeTable(TABLE_NAME, "us-east-1")).thenReturn(table(false));
         doThrow(new AwsException("LimitExceededException", "boom", 400))
@@ -684,7 +702,7 @@ class DynamoDbCfnProvisionerTest {
 
     @Test
     void successfulCreateLeavesNoOwnershipMarker() throws Exception {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenReturn(table(false));
         when(dynamoDb.describeTable(TABLE_NAME, "us-east-1")).thenReturn(table(false));
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
@@ -698,7 +716,8 @@ class DynamoDbCfnProvisionerTest {
     @Test
     void enabledTimeToLiveWithoutAnAttributeNameFailsBeforeTheTableIsCreated() throws Exception {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
-        JsonNode props = props("{\"TableName\":\"orders\",\"TimeToLiveSpecification\":{\"Enabled\":true}}");
+        JsonNode props = props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"TimeToLiveSpecification\":{\"Enabled\":true}}");
         ProvisionContext ctx = ctx();
 
         AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx));
@@ -718,7 +737,8 @@ class DynamoDbCfnProvisionerTest {
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
         r.setPhysicalId(TABLE_NAME);
         r.getAttributes().put("StreamArn", STREAM_ARN);
-        provisioner.provision(r, props("{\"TableName\":\"orders\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}],"
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}],"
                 + "\"TimeToLiveSpecification\":{\"AttributeName\":\"expiresAt\",\"Enabled\":true}}"),
                 updateCtx(TABLE_NAME));
         // The table as the update left it: retagged, streamless and expiring.
@@ -741,7 +761,8 @@ class DynamoDbCfnProvisionerTest {
         existingTable(table(false));
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
         r.setPhysicalId(TABLE_NAME);
-        provisioner.provision(r, props("{\"TableName\":\"orders\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}]}"),
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\",\"Tags\":[{\"Key\":\"env\",\"Value\":\"prod\"}]}"),
                 updateCtx(TABLE_NAME));
         when(dynamoDb.listTagsOfResource(TABLE_ARN, "us-east-1")).thenReturn(Map.of("env", "prod"));
         doThrow(new AwsException("InternalServerError", "boom", 500))
@@ -758,14 +779,15 @@ class DynamoDbCfnProvisionerTest {
      */
     @Test
     void replacingUpdateDropsAStaleSnapshotAndReportsNoRollback() throws Exception {
-        when(dynamoDb.createTable(anyString(), anyList(), anyList(), any(), any(), anyList(), anyList(), anyString()))
+        when(onDemandCreate(dynamoDb))
                 .thenReturn(table(false));
         when(dynamoDb.describeTable(TABLE_NAME, "us-east-1")).thenReturn(table(false));
         StackResource r = resource("AWS::DynamoDB::Table", "Orders");
         r.setPhysicalId("orders-v1");
         r.getAttributes().put(CfnRollback.DYNAMODB_TABLE_UPDATE_SNAPSHOT_ATTR, "{}");
 
-        provisioner.provision(r, props("{\"TableName\":\"orders\"}"), updateCtx("orders-v1"));
+        provisioner.provision(r, props("{\"TableName\":\"orders\","
+                + "\"BillingMode\":\"PAY_PER_REQUEST\"}"), updateCtx("orders-v1"));
 
         assertFalse(r.getAttributes().containsKey(CfnRollback.DYNAMODB_TABLE_UPDATE_SNAPSHOT_ATTR));
         assertFalse(provisioner.rollbackUpdate(r));

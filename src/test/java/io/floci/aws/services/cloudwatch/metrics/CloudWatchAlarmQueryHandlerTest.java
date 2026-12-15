@@ -4,8 +4,8 @@ import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsNamespaces;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.XmlParser;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.cloudwatch.metrics.model.Alarm;
+import io.floci.core.storage.InMemoryStorage;
 import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
 import org.junit.jupiter.api.Test;
@@ -28,7 +28,7 @@ class CloudWatchAlarmQueryHandlerTest {
         String region = "us-east-1";
         CloudWatchMetricsService service = new CloudWatchMetricsService(new InMemoryStorage<>(),
                 new InMemoryStorage<>(), new RegionResolver(region, "123456789012"));
-        CloudWatchMetricsQueryHandler handler = new CloudWatchMetricsQueryHandler(service, null, null);
+        CloudWatchMetricsQueryHandler handler = new CloudWatchMetricsQueryHandler(service, null, null, null, null);
         MultivaluedMap<String, String> request = new MultivaluedHashMap<>();
         request.putSingle("AlarmName", "shared");
         request.putSingle("AlarmRule", "FALSE");
@@ -68,7 +68,7 @@ class CloudWatchAlarmQueryHandlerTest {
         String region = "us-east-1";
         CloudWatchMetricsService service = new CloudWatchMetricsService(new InMemoryStorage<>(),
                 new InMemoryStorage<>(), new RegionResolver(region, "123456789012"));
-        CloudWatchMetricsQueryHandler handler = new CloudWatchMetricsQueryHandler(service, null, null);
+        CloudWatchMetricsQueryHandler handler = new CloudWatchMetricsQueryHandler(service, null, null, null, null);
         MultivaluedMap<String, String> put = new MultivaluedHashMap<>();
         put.putSingle("AlarmName", "query-history");
         handler.handle("PutMetricAlarm", put, region);
@@ -115,6 +115,71 @@ class CloudWatchAlarmQueryHandlerTest {
         assertEquals("InvalidParameterValue", error.getErrorCode());
         assertEquals("Start date Mon Oct 26 16:23:10 UTC 2026 must be before end date Mon Oct 26 16:22:10 UTC 2026",
                 error.getMessage());
+    }
+
+    @Test
+    void putAndDescribeMetricAlarmPreservesExtendedStatistic() {
+        String region = "us-east-1";
+        CloudWatchMetricsService service = new CloudWatchMetricsService(new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new RegionResolver(region, "123456789012"));
+        CloudWatchMetricsQueryHandler handler = new CloudWatchMetricsQueryHandler(service, null, null, null, null);
+        MultivaluedMap<String, String> put = new MultivaluedHashMap<>();
+        put.putSingle("AlarmName", "p99-query");
+        put.putSingle("Namespace", "AWS/ApplicationELB");
+        put.putSingle("MetricName", "TargetResponseTime");
+        put.putSingle("ExtendedStatistic", "p99");
+        put.putSingle("Period", "300");
+        put.putSingle("EvaluationPeriods", "1");
+        put.putSingle("Threshold", "1");
+        put.putSingle("ComparisonOperator", "GreaterThanThreshold");
+        assertEquals(200, handler.handle("PutMetricAlarm", put, region).getStatus());
+
+        MultivaluedMap<String, String> describe = new MultivaluedHashMap<>();
+        describe.putSingle("AlarmNames.member.1", "p99-query");
+        String xml = (String) handler.handle("DescribeAlarms", describe, region).getEntity();
+        assertTrue(xml.contains("<ExtendedStatistic>p99</ExtendedStatistic>"), xml);
+        assertFalse(xml.contains("<Statistic>"), xml);
+
+        MultivaluedMap<String, String> update = new MultivaluedHashMap<>();
+        update.putSingle("AlarmName", "p99-query");
+        update.putSingle("Namespace", "AWS/ApplicationELB");
+        update.putSingle("MetricName", "TargetResponseTime");
+        update.putSingle("Statistic", "Average");
+        update.putSingle("Period", "300");
+        update.putSingle("EvaluationPeriods", "1");
+        update.putSingle("Threshold", "1");
+        update.putSingle("ComparisonOperator", "GreaterThanThreshold");
+        assertEquals(200, handler.handle("PutMetricAlarm", update, region).getStatus());
+
+        String updatedXml = (String) handler.handle("DescribeAlarms", describe, region).getEntity();
+        assertTrue(updatedXml.contains("<Statistic>Average</Statistic>"), updatedXml);
+        assertFalse(updatedXml.contains("<ExtendedStatistic>"), updatedXml);
+    }
+
+    @Test
+    void putMetricAlarmRejectsStatisticAndExtendedStatisticTogether() {
+        String region = "us-east-1";
+        CloudWatchMetricsService service = new CloudWatchMetricsService(new InMemoryStorage<>(),
+                new InMemoryStorage<>(), new RegionResolver(region, "123456789012"));
+        CloudWatchMetricsQueryHandler handler = new CloudWatchMetricsQueryHandler(service, null, null, null, null);
+        MultivaluedMap<String, String> put = new MultivaluedHashMap<>();
+        put.putSingle("AlarmName", "both-stats-query");
+        put.putSingle("Namespace", "AWS/ApplicationELB");
+        put.putSingle("MetricName", "TargetResponseTime");
+        put.putSingle("Statistic", "Average");
+        put.putSingle("ExtendedStatistic", "p99");
+        put.putSingle("Period", "300");
+        put.putSingle("EvaluationPeriods", "1");
+        put.putSingle("Threshold", "1");
+        put.putSingle("ComparisonOperator", "GreaterThanThreshold");
+
+        AwsException error = assertThrows(AwsException.class,
+                () -> handler.handle("PutMetricAlarm", put, region));
+        assertEquals("ValidationError", error.getErrorCode());
+        assertEquals("PutMetricAlarm request can not be made with both Statistic and ExtendedStatistic parameters. "
+                + "Only one of them should be present", error.getMessage());
+        assertEquals(400, error.getHttpStatus());
+        assertTrue(service.describeAlarms(List.of("both-stats-query"), null, region).isEmpty());
     }
 
     private static NodeList elements(Document document, String name) {

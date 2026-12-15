@@ -14,28 +14,40 @@ import com.github.dockerjava.api.command.InspectExecResponse;
 import com.github.dockerjava.api.command.ListContainersCmd;
 import com.github.dockerjava.api.command.PingCmd;
 import com.github.dockerjava.api.command.RemoveContainerCmd;
+import com.github.dockerjava.api.command.RestartContainerCmd;
 import com.github.dockerjava.api.command.StartContainerCmd;
 import com.github.dockerjava.api.command.StopContainerCmd;
+import com.github.dockerjava.api.command.WaitContainerCmd;
 import com.github.dockerjava.api.exception.DockerException;
+import com.github.dockerjava.api.exception.NotFoundException;
+import com.github.dockerjava.api.model.AccessMode;
+import com.github.dockerjava.api.model.Bind;
 import com.github.dockerjava.api.model.Container;
 import com.github.dockerjava.api.model.ContainerConfig;
 import com.github.dockerjava.api.model.ContainerNetwork;
+import com.github.dockerjava.api.model.DeviceRequest;
 import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.Info;
 import com.github.dockerjava.api.model.NetworkSettings;
 import com.github.dockerjava.api.model.StreamType;
+import com.github.dockerjava.api.model.WaitResponse;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.dns.EmbeddedDnsServer;
 import io.floci.aws.core.common.docker.ContainerBuilder;
 import io.floci.aws.core.common.docker.ContainerDetector;
+import io.floci.aws.core.common.docker.ContainerExec;
 import io.floci.aws.core.common.docker.ContainerExecStubs;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
+import io.floci.aws.core.common.docker.ContainerLiveness;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerReachableEndpoint;
 import io.floci.aws.core.common.docker.ContainerSpec;
+import io.floci.aws.core.common.docker.ContainerStorageHelper;
 import io.floci.aws.core.common.docker.DockerHostResolver;
+import io.floci.aws.core.common.docker.ImagePullPolicy;
+import io.floci.aws.core.common.docker.LaunchImage;
 import io.floci.aws.core.common.docker.PortAllocator;
 import io.floci.aws.core.common.docker.UserDataPipeline;
 import io.floci.aws.services.ec2.model.Instance;
@@ -44,10 +56,15 @@ import io.floci.aws.services.ec2.model.InstanceState;
 import io.floci.aws.services.ec2.net.VpcNetworkManager;
 import io.floci.aws.services.ec2.portforward.Ec2PortForwardManager;
 import io.floci.aws.services.ec2instanceconnect.InstanceConnectKeys;
+import io.floci.aws.testing.GpuFixtures;
 import io.floci.aws.testing.HelperShellFixture;
+import io.floci.aws.testing.ParallelLocks;
+import io.floci.aws.testing.ThreadStates;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
@@ -64,12 +81,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -82,13 +101,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.zip.GZIPOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Answers.RETURNS_DEEP_STUBS;
 import static org.mockito.Answers.RETURNS_SELF;
@@ -96,6 +116,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.atLeastOnce;
@@ -104,8 +125,8 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
@@ -113,7 +134,24 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class Ec2ContainerManagerTest {
+
+    @Test
+    void failedInspectPreservesUnknownContainerLiveness() {
+        LaunchHarness harness = launchHarness();
+        when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID))
+                .thenReturn(ContainerLiveness.UNKNOWN, ContainerLiveness.RUNNING, ContainerLiveness.NOT_RUNNING);
+        try {
+            assertEquals(ContainerLiveness.UNKNOWN, harness.manager.probeContainer(TEST_CONTAINER_ID));
+            assertEquals(ContainerLiveness.RUNNING, harness.manager.probeContainer(TEST_CONTAINER_ID));
+            assertEquals(ContainerLiveness.NOT_RUNNING, harness.manager.probeContainer(TEST_CONTAINER_ID));
+            assertEquals(ContainerLiveness.NOT_RUNNING, harness.manager.probeContainer(null));
+            assertEquals(ContainerLiveness.NOT_RUNNING, harness.manager.probeContainer(" "));
+        } finally {
+            harness.manager.stop();
+        }
+    }
 
     @Test
     void terminationRetainsFirewallIdentityAfterInterfacesAreReleased() throws Exception {
@@ -398,7 +436,7 @@ class Ec2ContainerManagerTest {
                 docker, mock(PortAllocator.class), mock(EmulatorConfig.class, RETURNS_DEEP_STUBS),
                 mock(Ec2MetadataServer.class), mock(Ec2PortForwardManager.class), mock(RegionResolver.class),
                 mock(ContainerNetworkReachability.class), mock(VpcNetworkManager.class),
-                mock(ContainerReachableEndpoint.class), executor, Duration.ofSeconds(5));
+                mock(ContainerReachableEndpoint.class), namespaceHelper(), executor, Duration.ofSeconds(5));
         Instance instance = new Instance();
         instance.setInstanceId("i-stop-restart");
         instance.setDockerContainerId(TEST_CONTAINER_ID);
@@ -466,7 +504,90 @@ class Ec2ContainerManagerTest {
                         + "from an address nothing knows about");
         // The restarted container's namespace is new: the link-local IMDS endpoint is set up again.
         awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd,
-                Ec2ContainerManager.metadataProxyInstallCommand())), Duration.ofSeconds(2));
+                Ec2ContainerManager.metadataRelayInstallCommand())), Duration.ofSeconds(2));
+    }
+
+    /** A minimal guest has no init to start sshd again after its container restarts, as the AMI's would on EC2. */
+    @Test
+    void startStartsSshdAgainInAMinimalGuest() throws Exception {
+        List<String[]> execs = startStoppedInstance("i-ssh-minimal", null).execs();
+
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                Ec2ContainerManager.sshdInstallProbeCommand())), Duration.ofSeconds(3));
+    }
+
+    /** In a host-recovery burst every setup slot can be busy; a restarted guest waits its turn rather than going without sshd. */
+    @Test
+    void startWaitsForASetupSlotWhenEveryOneIsBusy() throws Exception {
+        StartedInstance started = startStoppedInstance("i-ssh-busy", null, 16);
+        List<String[]> execs = started.execs();
+
+        awaitUntil(() -> started.manager().guestSetupSlots().hasQueuedThreads(), Duration.ofSeconds(3));
+        assertFalse(execs.stream().anyMatch(cmd -> Arrays.equals(cmd, Ec2ContainerManager.sshdInstallProbeCommand())),
+                "the setup ran without a slot");
+        started.manager().guestSetupSlots().release(16);
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                Ec2ContainerManager.sshdInstallProbeCommand())), Duration.ofSeconds(3));
+        awaitUntil(() -> started.manager().freeGuestSetupSlots() == 16, Duration.ofSeconds(3));
+    }
+
+    /** A systemd guest starts sshd from the image's own unit; a second one would race it for port 22. */
+    @Test
+    void startLeavesSshdToTheInitOfASystemdGuest() throws Exception {
+        StartedInstance started = startStoppedInstance("i-ssh-systemd",
+                Ec2ContainerManager.SYSTEMD_INIT_COMMAND.toArray(String[]::new));
+        List<String[]> execs = started.execs();
+
+        // The IMDS setup runs first on the same thread; the slot is released only once the sshd decision is made.
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                Ec2ContainerManager.metadataRelayInstallCommand())), Duration.ofSeconds(3));
+        awaitUntil(() -> started.manager().freeGuestSetupSlots() == 16, Duration.ofSeconds(3));
+        assertFalse(execs.stream().anyMatch(cmd -> Arrays.equals(cmd, Ec2ContainerManager.sshdInstallProbeCommand())),
+                "sshd was started outside the systemd guest's own unit");
+    }
+
+    /** A systemd container created before the shared-mount wrapper runs /sbin/init directly; its unit owns sshd too. */
+    @Test
+    void aSystemdCommandIsRecognisedInItsCurrentAndItsEarlierForm() {
+        assertTrue(Ec2ContainerManager.isSystemdInitCommand(Ec2ContainerManager.SYSTEMD_INIT_COMMAND));
+        assertTrue(Ec2ContainerManager.isSystemdInitCommand(List.of("/sbin/init",
+                "systemd.mask=getty@.service", "systemd.mask=console-getty.service")));
+        assertFalse(Ec2ContainerManager.isSystemdInitCommand(List.of("tail", "-f", "/dev/null")));
+        assertFalse(Ec2ContainerManager.isSystemdInitCommand(List.of()));
+    }
+
+    private record StartedInstance(Ec2ContainerManager manager, List<String[]> execs) {
+    }
+
+    private static StartedInstance startStoppedInstance(String instanceId, String[] containerCmd) throws Exception {
+        return startStoppedInstance(instanceId, containerCmd, 0);
+    }
+
+    private static StartedInstance startStoppedInstance(String instanceId, String[] containerCmd, int slotsHeld)
+            throws Exception {
+        ContainerLifecycleManager lifecycleManager = mock(ContainerLifecycleManager.class);
+        when(lifecycleManager.isContainerRunning(TEST_CONTAINER_ID)).thenReturn(true);
+        DockerClient dockerClient = mock(DockerClient.class);
+        List<String[]> execs = recordExecs(dockerClient);
+        when(dockerClient.startContainerCmd(TEST_CONTAINER_ID))
+                .thenReturn(mock(StartContainerCmd.class, RETURNS_SELF));
+        InspectContainerResponse response = vpcAttachedInspectResponse("10.0.1.10", "172.17.0.9");
+        ContainerConfig containerConfig = mock(ContainerConfig.class);
+        when(containerConfig.getCmd()).thenReturn(containerCmd);
+        when(response.getConfig()).thenReturn(containerConfig);
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        when(dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        when(inspect.exec()).thenReturn(response);
+        Ec2ContainerManager manager = managerWith(lifecycleManager, dockerClient, mock(Ec2MetadataServer.class));
+
+        Instance instance = new Instance();
+        instance.setInstanceId(instanceId);
+        instance.setDockerContainerId(TEST_CONTAINER_ID);
+        instance.setContainerBridgeIp("10.0.1.10");
+        manager.guestSetupSlots().acquire(slotsHeld);
+        manager.start(instance);
+        awaitUntil(() -> "running".equals(instance.getState().getName()), Duration.ofSeconds(5));
+        return new StartedInstance(manager, execs);
     }
 
     @Test
@@ -564,7 +685,7 @@ class Ec2ContainerManagerTest {
                     docker, mock(PortAllocator.class), mock(EmulatorConfig.class, RETURNS_DEEP_STUBS),
                     mock(Ec2MetadataServer.class), mock(Ec2PortForwardManager.class), mock(RegionResolver.class),
                     mock(ContainerNetworkReachability.class), mock(VpcNetworkManager.class),
-                    mock(ContainerReachableEndpoint.class), executor, Duration.ofSeconds(5));
+                    mock(ContainerReachableEndpoint.class), namespaceHelper(), executor, Duration.ofSeconds(5));
             Instance instance = new Instance();
             instance.setInstanceId("i-full-launch-queue");
             instance.setDockerContainerId(TEST_CONTAINER_ID);
@@ -588,7 +709,7 @@ class Ec2ContainerManagerTest {
             assertTrue(queuedWorkRan.await(3, TimeUnit.SECONDS),
                     "the launch worker running the start never came back to drain its queue");
             awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd,
-                    Ec2ContainerManager.metadataProxyInstallCommand())), Duration.ofSeconds(3));
+                    Ec2ContainerManager.metadataRelayInstallCommand())), Duration.ofSeconds(3));
         } finally {
             executor.shutdownNow();
         }
@@ -600,6 +721,7 @@ class Ec2ContainerManagerTest {
         DockerClient dockerClient = mock(DockerClient.class);
         List<String> events = new CopyOnWriteArrayList<>();
         List<String[]> execs = recordExecs(dockerClient, "helper-1", () -> events.add("helper setup"));
+        List<String[]> workloadExecs = recordExecs(dockerClient, TEST_CONTAINER_ID);
         Instance instance = startProtectedInstance(mock(Ec2MetadataServer.class), Map.of(
                 "floci.security-group-helper", "true",
                 "io.floci.service", "ec2",
@@ -611,7 +733,12 @@ class Ec2ContainerManagerTest {
                 Ec2ContainerManager.metadataProxyInstallCommand())), Duration.ofSeconds(5));
         assertEquals(List.of("helper setup", "workload start"), events,
                 "the retained TCP/80 listener must be migrated before the workload can bind port 80");
-        verify(dockerClient, never()).execCreateCmd(TEST_CONTAINER_ID);
+        // sshd runs in the workload, as at launch; the IMDS endpoint stays in the helper.
+        awaitUntil(() -> workloadExecs.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                Ec2ContainerManager.sshdInstallProbeCommand())), Duration.ofSeconds(5));
+        assertFalse(workloadExecs.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                Ec2ContainerManager.metadataProxyInstallCommand())
+                || Arrays.equals(cmd, Ec2ContainerManager.metadataRelayInstallCommand())));
     }
 
     @Test
@@ -712,10 +839,92 @@ class Ec2ContainerManagerTest {
 
     @Test
     void startRunsTheImdsProxyAgainOnceItsDependenciesInstall() throws Exception {
+        DockerHostResolver hostResolver = mock(DockerHostResolver.class);
+        when(hostResolver.resolve()).thenReturn("floci-imds-host");
+        when(hostResolver.attachedAddressOn(any())).thenReturn(Optional.empty());
+
+        List<String[]> execs = startWithImdsDependenciesInstalled(hostResolver, mock(VpcNetworkManager.class),
+                instanceToRestart(null), true);
+
+        String[] proxyStart = Ec2ContainerManager.metadataRelayStartCommand("floci-imds-host", 9169, true);
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd, proxyStart)), Duration.ofSeconds(5));
+    }
+
+    /**
+     * An instance in a VPC whose network Floci is on reaches IMDS at Floci's address there, not at the docker host
+     * override: the override (here a name the guest resolves to its host's loopback) is how other hosts reach Floci,
+     * and a request through it would come from the Docker host, which IMDS can't answer for.
+     */
+    @Test
+    void startPointsTheImdsProxyAtFlocisAddressOnTheInstancesVpcNetwork() throws Exception {
+        DockerHostResolver hostResolver = mock(DockerHostResolver.class);
+        when(hostResolver.resolve()).thenReturn("floci.example.lan");
+        when(hostResolver.attachedAddressOn("floci-vpc-4566-us-west-2-vpc-1")).thenReturn(Optional.of("10.0.0.2"));
+        VpcNetworkManager vpcNetworkManager = mock(VpcNetworkManager.class);
+        when(vpcNetworkManager.networkNameFor("000000000000", "us-west-2", "vpc-1"))
+                .thenReturn(Optional.of("floci-vpc-4566-us-west-2-vpc-1"));
+
+        List<String[]> execs = startWithImdsDependenciesInstalled(hostResolver, vpcNetworkManager,
+                instanceToRestart("vpc-1"), true);
+
+        String[] proxyStart = Ec2ContainerManager.metadataRelayStartCommand("10.0.0.2", 9169, true);
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd, proxyStart)), Duration.ofSeconds(5));
+    }
+
+    /** An instance whose launch left it on the bridge, outside its VPC's network, keeps dialling the docker host. */
+    @Test
+    void startKeepsTheImdsProxyOfAnInstanceOutsideItsVpcNetworkOnTheDockerHost() throws Exception {
+        DockerHostResolver hostResolver = mock(DockerHostResolver.class);
+        when(hostResolver.resolve()).thenReturn("floci-imds-host");
+        when(hostResolver.attachedAddressOn("floci-vpc-4566-us-west-2-vpc-1")).thenReturn(Optional.of("10.0.0.2"));
+        VpcNetworkManager vpcNetworkManager = mock(VpcNetworkManager.class);
+        when(vpcNetworkManager.networkNameFor("000000000000", "us-west-2", "vpc-1"))
+                .thenReturn(Optional.of("floci-vpc-4566-us-west-2-vpc-1"));
+
+        List<String[]> execs = startWithImdsDependenciesInstalled(hostResolver, vpcNetworkManager,
+                instanceToRestart("vpc-1"), false);
+
+        String[] proxyStart = Ec2ContainerManager.metadataRelayStartCommand("floci-imds-host", 9169, true);
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd, proxyStart)), Duration.ofSeconds(5));
+    }
+
+    private static Instance instanceToRestart(String vpcId) {
+        Instance instance = new Instance();
+        instance.setInstanceId("i-imds-proxy-restart");
+        instance.setDockerContainerId(TEST_CONTAINER_ID);
+        instance.setContainerBridgeIp("10.0.1.10");
+        instance.setOwnerId("000000000000");
+        instance.setRegion("us-west-2");
+        instance.setVpcId(vpcId);
+        return instance;
+    }
+
+    /**
+     * Starts {@code instance} again with every exec succeeding, so its IMDS proxy is set up, its container on its VPC
+     * network or, without {@code onVpcNetwork}, on the bridge only; returns the execs.
+     */
+    private static List<String[]> startWithImdsDependenciesInstalled(DockerHostResolver hostResolver,
+            VpcNetworkManager vpcNetworkManager, Instance instance, boolean onVpcNetwork) throws Exception {
+        return startWithImdsDependenciesInstalled(hostResolver, vpcNetworkManager, instance, onVpcNetwork,
+                namespaceHelper(), () -> { });
+    }
+
+    /** As above, with {@code firewall} as the manager's network helper (none when null), and {@code onExec} per exec. */
+    private static List<String[]> startWithImdsDependenciesInstalled(DockerHostResolver hostResolver,
+            VpcNetworkManager vpcNetworkManager, Instance instance, boolean onVpcNetwork,
+            SecurityGroupFirewallManager firewall, Runnable onExec) throws Exception {
+        return startWithImdsDependenciesInstalled(hostResolver, vpcNetworkManager, instance, onVpcNetwork, firewall,
+                onExec, false);
+    }
+
+    /** As above, for a container Docker created {@code privileged} or not. */
+    private static List<String[]> startWithImdsDependenciesInstalled(DockerHostResolver hostResolver,
+            VpcNetworkManager vpcNetworkManager, Instance instance, boolean onVpcNetwork,
+            SecurityGroupFirewallManager firewall, Runnable onExec, boolean privileged) throws Exception {
         ContainerLifecycleManager lifecycleManager = mock(ContainerLifecycleManager.class);
         when(lifecycleManager.isContainerRunning(TEST_CONTAINER_ID)).thenReturn(true);
         DockerClient dockerClient = mock(DockerClient.class);
-        List<String[]> execs = recordExecs(dockerClient);
+        List<String[]> execs = recordExecs(dockerClient, onExec);
         // Unlike recordExecs alone, every exec here completes with exit 0, so the install
         // succeeds and the setup goes on to start the proxy.
         ExecCreateCmd execCreate = dockerClient.execCreateCmd(TEST_CONTAINER_ID);
@@ -738,28 +947,28 @@ class Ec2ContainerManagerTest {
                 .thenReturn(mock(StartContainerCmd.class, RETURNS_SELF));
         InspectContainerCmd inspect = mock(InspectContainerCmd.class);
         when(dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
-        InspectContainerResponse response = vpcAttachedInspectResponse("10.0.1.10", "172.17.0.9");
+        InspectContainerResponse response = onVpcNetwork ? vpcAttachedInspectResponse("10.0.1.10", "172.17.0.9")
+                : inspectResponse("172.17.0.9");
+        when(response.getHostConfig()).thenReturn(HostConfig.newHostConfig().withPrivileged(privileged));
         when(inspect.exec()).thenReturn(response);
-        DockerHostResolver hostResolver = mock(DockerHostResolver.class);
-        when(hostResolver.resolve()).thenReturn("floci-imds-host");
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         when(config.services().ec2().imdsPort()).thenReturn(9169);
-        Ec2ContainerManager manager = new Ec2ContainerManager(
-                mock(ContainerBuilder.class), lifecycleManager, mock(ContainerLogStreamer.class),
-                mock(ContainerDetector.class), hostResolver, dockerClient, mock(PortAllocator.class), config,
-                mock(Ec2MetadataServer.class), mock(Ec2PortForwardManager.class), mock(RegionResolver.class),
-                mock(ContainerNetworkReachability.class), mock(VpcNetworkManager.class),
-                mock(ContainerReachableEndpoint.class));
-
-        Instance instance = new Instance();
-        instance.setInstanceId("i-imds-proxy-restart");
-        instance.setDockerContainerId(TEST_CONTAINER_ID);
-        instance.setContainerBridgeIp("10.0.1.10");
+        Ec2ContainerManager manager = firewall == null
+                ? new Ec2ContainerManager(
+                        mock(ContainerBuilder.class), lifecycleManager, mock(ContainerLogStreamer.class),
+                        mock(ContainerDetector.class), hostResolver, dockerClient, mock(PortAllocator.class), config,
+                        mock(Ec2MetadataServer.class), mock(Ec2PortForwardManager.class), mock(RegionResolver.class),
+                        mock(ContainerNetworkReachability.class), vpcNetworkManager,
+                        mock(ContainerReachableEndpoint.class))
+                : new Ec2ContainerManager(
+                        mock(ContainerBuilder.class), lifecycleManager, mock(ContainerLogStreamer.class),
+                        mock(ContainerDetector.class), hostResolver, dockerClient, mock(PortAllocator.class), config,
+                        mock(Ec2MetadataServer.class), mock(Ec2PortForwardManager.class), mock(RegionResolver.class),
+                        mock(ContainerNetworkReachability.class), vpcNetworkManager,
+                        mock(ContainerReachableEndpoint.class), firewall);
 
         manager.start(instance);
-
-        String[] proxyStart = Ec2ContainerManager.metadataProxyStartCommand("floci-imds-host", 9169);
-        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd, proxyStart)), Duration.ofSeconds(5));
+        return execs;
     }
 
     /** Records every command exec'd in the test container; each exec then fails, which start tolerates. */
@@ -825,6 +1034,91 @@ class Ec2ContainerManagerTest {
 
         // As on AWS, a released address is not replaced while a second interface is attached.
         assertEquals(expected, instance.getPublicIpAddress());
+    }
+
+    /**
+     * A Docker or host restart stops a protected instance's firewall helper with its workload: the helper is started
+     * again, through the firewall manager that applies its default-deny table, so the workload has a namespace again.
+     */
+    @Test
+    void aStoppedFirewallHelperOfAProtectedInstanceIsStartedAgain() {
+        HelperRestart restart = helperRestart(false, PROTECTED_HELPER_LABELS);
+
+        restart.manager().restartStoppedFirewallHelper(restart.instance());
+
+        verify(restart.firewall()).restartNamespace("helper-1");
+    }
+
+    /** A running helper, an unprotected instance or enforcement off leaves the helper alone. */
+    @Test
+    void aRunningHelperOrAnUnprotectedInstanceIsLeftAlone() {
+        HelperRestart running = helperRestart(true, PROTECTED_HELPER_LABELS);
+        running.manager().restartStoppedFirewallHelper(running.instance());
+        verify(running.firewall(), never()).restartNamespace(anyString());
+
+        HelperRestart disabled = helperRestart(false, PROTECTED_HELPER_LABELS);
+        when(disabled.firewall().enabled()).thenReturn(false);
+        disabled.manager().restartStoppedFirewallHelper(disabled.instance());
+        verify(disabled.firewall(), never()).restartNamespace(anyString());
+    }
+
+    /** A helper Floci didn't make for this instance is refused, as a start refuses it, rather than started. */
+    @Test
+    void aHelperMadeForAnotherInstanceIsRefusedRatherThanStarted() {
+        HelperRestart restart = helperRestart(false, Map.of(
+                "floci.security-group-helper", "true",
+                "io.floci.service", "ec2",
+                "io.floci.resource-id", "i-other",
+                "floci_owner_port", "4566"));
+
+        IllegalStateException refused = assertThrows(IllegalStateException.class,
+                () -> restart.manager().restartStoppedFirewallHelper(restart.instance()));
+
+        assertEquals("EC2 workload network namespace is not Floci protected", refused.getMessage());
+        verify(restart.firewall(), never()).restartNamespace(anyString());
+    }
+
+    private static final Map<String, String> PROTECTED_HELPER_LABELS = Map.of(
+            "floci.security-group-helper", "true",
+            "io.floci.service", "ec2",
+            "io.floci.resource-id", "i-protected",
+            "floci_owner_port", "4566");
+
+    private record HelperRestart(Ec2ContainerManager manager, SecurityGroupFirewallManager firewall,
+                                 Instance instance) {
+    }
+
+    /** Protected instance {@code i-protected} in {@code helper-1}'s namespace, its helper running or not. */
+    private static HelperRestart helperRestart(boolean helperRunning, Map<String, String> helperLabels) {
+        DockerClient dockerClient = mock(DockerClient.class);
+        InspectContainerResponse workload = mock(InspectContainerResponse.class, RETURNS_DEEP_STUBS);
+        when(workload.getHostConfig().getNetworkMode()).thenReturn("container:helper-1");
+        InspectContainerCmd inspectWorkload = mock(InspectContainerCmd.class);
+        when(inspectWorkload.exec()).thenReturn(workload);
+        when(dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspectWorkload);
+        InspectContainerResponse helper = mock(InspectContainerResponse.class, RETURNS_DEEP_STUBS);
+        when(helper.getConfig().getLabels()).thenReturn(helperLabels);
+        when(helper.getState().getRunning()).thenReturn(helperRunning);
+        InspectContainerCmd inspectHelper = mock(InspectContainerCmd.class);
+        when(inspectHelper.exec()).thenReturn(helper);
+        when(dockerClient.inspectContainerCmd("helper-1")).thenReturn(inspectHelper);
+
+        EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        when(config.port()).thenReturn(4566);
+        when(config.docker().resourceNamespace()).thenReturn(Optional.empty());
+        SecurityGroupFirewallManager firewall = mock(SecurityGroupFirewallManager.class);
+        when(firewall.enabled()).thenReturn(true);
+        Ec2ContainerManager manager = new Ec2ContainerManager(
+                mock(ContainerBuilder.class), mock(ContainerLifecycleManager.class),
+                mock(ContainerLogStreamer.class), mock(ContainerDetector.class),
+                mock(DockerHostResolver.class), dockerClient, mock(PortAllocator.class), config,
+                mock(Ec2MetadataServer.class), mock(Ec2PortForwardManager.class), mock(RegionResolver.class),
+                mock(ContainerNetworkReachability.class), mock(VpcNetworkManager.class),
+                mock(ContainerReachableEndpoint.class), firewall);
+        Instance instance = new Instance();
+        instance.setInstanceId("i-protected");
+        instance.setDockerContainerId(TEST_CONTAINER_ID);
+        return new HelperRestart(manager, firewall, instance);
     }
 
     @Test
@@ -979,7 +1273,19 @@ class Ec2ContainerManagerTest {
                 mock(RegionResolver.class),
                 mock(ContainerNetworkReachability.class),
                 mock(VpcNetworkManager.class),
-                mock(ContainerReachableEndpoint.class));
+                mock(ContainerReachableEndpoint.class),
+                namespaceHelper());
+    }
+
+    /**
+     * A network helper that sets the link-local IMDS address up in any namespace, as Floci's own does, with security
+     * groups not enforced: what an unprivileged instance needs before its guest relay can start.
+     */
+    private static SecurityGroupFirewallManager namespaceHelper() {
+        SecurityGroupFirewallManager helper = mock(SecurityGroupFirewallManager.class);
+        when(helper.runInNamespace(anyString(), anyString(), anyInt()))
+                .thenReturn(new ContainerExec.Result(0, "", "", false));
+        return helper;
     }
 
     /** A container on both its VPC network and the default bridge, which is what launch leaves. */
@@ -995,7 +1301,8 @@ class Ec2ContainerManagerTest {
 
     @Test
     void userDataExecutionCommandRunsScriptDirectlySoShebangIsHonored() {
-        assertArrayEquals(new String[]{"/var/lib/user-data.sh"}, Ec2ContainerManager.userDataExecutionCommand());
+        assertArrayEquals(UserDataPipeline.executionCommand(UserDataPipeline.CLOUD_INIT_OUTPUT_LOG_PATH),
+                Ec2ContainerManager.userDataExecutionCommand());
     }
 
     @Test
@@ -1121,31 +1428,49 @@ class Ec2ContainerManagerTest {
 
     @Test
     void ec2UserDataPathsShareAggregateConcurrentDecompressionBudget() throws Exception {
-        // API decoding and guest execution share the same budget. The hook must see every
-        // decompression, and no more than four may run at once across both entry points.
+        // Count the submitted work across both entry points without observing unrelated callers.
+        // API decoding and guest execution share a budget of at most four active decompressions.
         int concurrentLaunches = 12;
+        CountDownLatch firstFourDecompressions = new CountDownLatch(4);
+        CountDownLatch fifthDecompression = new CountDownLatch(1);
+        CountDownLatch releaseDecompressions = new CountDownLatch(1);
         AtomicInteger totalDecompressions = new AtomicInteger(0);
         AtomicInteger active = new AtomicInteger(0);
         AtomicInteger peakActive = new AtomicInteger(0);
+        Set<Thread> observedThreads = ConcurrentHashMap.newKeySet();
+        ExecutorService pool = Executors.newFixedThreadPool(concurrentLaunches, task -> {
+            Thread thread = Thread.ofPlatform().unstarted(task);
+            observedThreads.add(thread);
+            return thread;
+        });
         UserDataPipeline.userDataDecompressionTestHook = () -> {
+            if (!observedThreads.contains(Thread.currentThread())) {
+                return;
+            }
             totalDecompressions.incrementAndGet();
             int now = active.incrementAndGet();
             peakActive.accumulateAndGet(now, Math::max);
             try {
-                Thread.sleep(75);
+                firstFourDecompressions.countDown();
+                if (now > 4) {
+                    fifthDecompression.countDown();
+                }
+                releaseDecompressions.await();
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
+                throw new AssertionError("interrupted while waiting for concurrent decompressions", ie);
             } finally {
                 active.decrementAndGet();
             }
         };
 
         List<List<String>> results = new CopyOnWriteArrayList<>();
-        ExecutorService pool = Executors.newFixedThreadPool(concurrentLaunches);
         try {
             // ~9 MB of a repeated character: near the 10 MB per-payload cap, well within it.
             String nearCapPayload = "A".repeat(9 * 1024 * 1024);
             String gzipped = gzipBase64(nearCapPayload);
+            // Another caller may decompress user data while this test's observer is installed.
+            assertEquals(nearCapPayload, Ec2UserDataDecoder.decode(gzipped));
 
             List<Future<List<String>>> futures = new ArrayList<>();
             for (int i = 0; i < concurrentLaunches; i++) {
@@ -1155,12 +1480,28 @@ class Ec2ContainerManagerTest {
                     futures.add(pool.submit(() -> List.of(Ec2UserDataDecoder.decode(gzipped))));
                 }
             }
+            try {
+                assertTrue(firstFourDecompressions.await(10, TimeUnit.SECONDS),
+                        "four decompressions did not enter the shared budget concurrently");
+                for (Thread thread : observedThreads) {
+                    ThreadStates.awaitBlockedOrDone(thread);
+                }
+                assertEquals(1, fifthDecompression.getCount(),
+                        "a fifth decompression entered while four held the shared budget");
+            } finally {
+                releaseDecompressions.countDown();
+            }
             for (Future<List<String>> future : futures) {
                 results.add(future.get(30, TimeUnit.SECONDS));
             }
         } finally {
-            pool.shutdownNow();
-            UserDataPipeline.userDataDecompressionTestHook = null;
+            releaseDecompressions.countDown();
+            try {
+                pool.shutdownNow();
+                assertTrue(pool.awaitTermination(30, TimeUnit.SECONDS));
+            } finally {
+                UserDataPipeline.userDataDecompressionTestHook = null;
+            }
         }
 
         assertEquals(concurrentLaunches, results.size());
@@ -1631,6 +1972,30 @@ class Ec2ContainerManagerTest {
                 .releasePrivateIp(null, "us-west-2", "subnet-lease", "10.0.1.10");
     }
 
+    /**
+     * The instance's IMDS proxy dials Floci's address on the VPC network the launch joined it to, not the docker host
+     * override: nodeadm reads its NodeConfig through it on first boot.
+     */
+    @Test
+    void launchPointsTheImdsProxyAtFlocisAddressOnTheVpcNetworkItJoined() throws Exception {
+        LaunchHarness harness = launchHarness();
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        InspectContainerResponse response = vpcAttachedInspectResponse("10.0.1.10", "172.17.0.9");
+        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        when(inspect.exec()).thenReturn(response);
+        when(harness.vpcNetworkManager.attach(any(), eq("us-west-2"), eq("vpc-lease"), eq("subnet-lease"),
+                eq(TEST_CONTAINER_ID), eq("10.0.1.10"))).thenReturn(Optional.of("floci-vpc-4566-us-west-2-vpc-1"));
+        when(harness.dockerHostResolver.attachedAddressOn("floci-vpc-4566-us-west-2-vpc-1"))
+                .thenReturn(Optional.of("10.0.1.2"));
+
+        harness.manager.launch(leasedInstance("i-imds-vpc"), "ubuntu:24.04", null, "us-west-2");
+
+        String[] proxyStart = Ec2ContainerManager.metadataRelayStartCommand("10.0.1.2", 9169, true);
+        awaitUntil(() -> harness.executedCommands.stream().anyMatch(cmd -> Arrays.equals(cmd, proxyStart)),
+                Duration.ofSeconds(5));
+    }
+
     private static Instance leasedInstance(String instanceId) {
         Instance instance = instance(instanceId);
         instance.setRegion("us-west-2");
@@ -1666,6 +2031,250 @@ class Ec2ContainerManagerTest {
         // The script's output holds its connection for as long as it runs, so it uses the streaming pool.
         verify(harness.streamingDockerClient).execStartCmd("userdata-exec");
         verify(harness.dockerClient, never()).execStartCmd("userdata-exec");
+    }
+
+    @Test
+    void launchRunsItsStartedHookBeforeTheInstanceIsRunningAndBeforeUserData() throws Exception {
+        LaunchHarness harness = launchHarness();
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        InspectContainerResponse response = inspectResponse("192.168.215.42");
+        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        when(inspect.exec()).thenReturn(response);
+        Instance instance = instance("i-startedhook");
+        instance.setUserData("""
+                #!/bin/bash
+                test -b /dev/sdf
+                """);
+        List<String> events = new CopyOnWriteArrayList<>();
+
+        harness.manager.launch(instance, ResolvedAmiImage.minimal("ubuntu:24.04"), null, "us-west-2",
+                Ec2PortForwardManager.DesiredPorts.NONE, List.of(), Map.of(), () -> events.add(
+                        "hook while " + instance.getState().getName() + ", user data started: "
+                                + mockingDetails(harness.streamingDockerClient).getInvocations().stream()
+                                .anyMatch(call -> call.getMethod().getName().equals("execStartCmd"))));
+
+        verify(harness.streamingDockerClient, timeout(2000)).execStartCmd("userdata-exec");
+        assertEquals(List.of("hook while pending, user data started: false"), events);
+    }
+
+    @Test
+    void aGuestThatShutsDownWhileRunningIsReported() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        List<Instance> shutDown = new CopyOnWriteArrayList<>();
+        harness.manager.setGuestShutdownHandler(shutDown::add);
+        Instance instance = launchRunningInstance(harness, "i-guesthalt", exitWatches);
+
+        when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+        exitWatches.getLast().onNext(exitStatus(130));
+
+        assertEquals(List.of(instance), shutDown);
+    }
+
+    @Test
+    void aGuestShutdownIsReportedWhenDockerAnswersOnlyOnASecondCheck() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        List<Instance> shutDown = new CopyOnWriteArrayList<>();
+        harness.manager.setGuestShutdownHandler(shutDown::add);
+        Instance instance = launchRunningInstance(harness, "i-flakyprobe", exitWatches);
+
+        when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID))
+                .thenReturn(ContainerLiveness.UNKNOWN, ContainerLiveness.NOT_RUNNING);
+        exitWatches.getLast().onNext(exitStatus(130));
+
+        assertEquals(List.of(instance), shutDown);
+    }
+
+    @Test
+    void aGuestThatShutsDownAfterAStartIsReported() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        List<Instance> shutDown = new CopyOnWriteArrayList<>();
+        harness.manager.setGuestShutdownHandler(shutDown::add);
+        when(harness.dockerClient.stopContainerCmd(TEST_CONTAINER_ID)).thenReturn(mock(StopContainerCmd.class, RETURNS_SELF));
+        when(harness.dockerClient.startContainerCmd(TEST_CONTAINER_ID)).thenReturn(mock(StartContainerCmd.class));
+        Instance instance = launchRunningInstance(harness, "i-restarted", exitWatches);
+        harness.manager.stop(instance);
+        awaitUntil(() -> "stopped".equals(instance.getState().getName()), Duration.ofSeconds(5));
+
+        harness.manager.start(instance);
+        awaitUntil(() -> exitWatches.size() == 2, Duration.ofSeconds(5));
+        when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+        exitWatches.getLast().onNext(exitStatus(130));
+
+        assertEquals(List.of(instance), shutDown);
+    }
+
+    @Test
+    void aRebootIsNotReportedAsAGuestShutdown() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        List<Instance> shutDown = new CopyOnWriteArrayList<>();
+        harness.manager.setGuestShutdownHandler(shutDown::add);
+        RestartContainerCmd restart = mock(RestartContainerCmd.class, RETURNS_SELF);
+        when(harness.dockerClient.restartContainerCmd(TEST_CONTAINER_ID)).thenReturn(restart);
+        when(restart.exec()).thenAnswer(invocation -> {
+            when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+            exitWatches.getFirst().onNext(exitStatus(0));
+            when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.RUNNING);
+            return null;
+        });
+
+        Instance instance = launchRunningInstance(harness, "i-reboot", exitWatches);
+
+        harness.manager.reboot(instance);
+        awaitUntil(() -> exitWatches.size() == 2, Duration.ofSeconds(5));
+        when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+        exitWatches.getLast().onNext(exitStatus(130));
+
+        assertEquals(1, shutDown.size(), "only the exit after the reboot is the guest's");
+    }
+
+    /** A reboot restarts the container, which ends the sshd the launch started; it is started again. */
+    @Test
+    void aRebootStartsSshdAgainInAMinimalGuest() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        when(harness.dockerClient.restartContainerCmd(TEST_CONTAINER_ID))
+                .thenReturn(mock(RestartContainerCmd.class, RETURNS_SELF));
+        Instance instance = launchRunningInstance(harness, "i-reboot-sshd", exitWatches);
+        awaitUntil(() -> sshdStarts(harness.executedCommands()) == 1, Duration.ofSeconds(5));
+
+        harness.manager.reboot(instance);
+
+        awaitUntil(() -> sshdStarts(harness.executedCommands()) == 2, Duration.ofSeconds(5));
+    }
+
+    /** A reboot gives the container a new namespace without its link-local IMDS address; the endpoint comes back. */
+    @Test
+    void aRebootSetsTheImdsEndpointUpAgain() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        when(harness.dockerClient.restartContainerCmd(TEST_CONTAINER_ID))
+                .thenReturn(mock(RestartContainerCmd.class, RETURNS_SELF));
+        Instance instance = launchRunningInstance(harness, "i-reboot-imds", exitWatches);
+        awaitUntil(() -> imdsSetups(harness.executedCommands()) == 1, Duration.ofSeconds(5));
+
+        harness.manager.reboot(instance);
+
+        awaitUntil(() -> imdsSetups(harness.executedCommands()) == 2, Duration.ofSeconds(5));
+        verify(harness.metadataServer, timeout(2000).times(2))
+                .registerContainer("192.168.215.42", "i-reboot-imds", instance);
+    }
+
+    private static long imdsSetups(List<String[]> commands) {
+        return commands.stream()
+                .filter(cmd -> Arrays.equals(cmd, Ec2ContainerManager.metadataRelayInstallCommand())).count();
+    }
+
+    private static long sshdStarts(List<String[]> commands) {
+        return commands.stream().filter(cmd -> Arrays.equals(cmd, new String[]{"/usr/sbin/sshd"})).count();
+    }
+
+    /** The namespace that held the instance's routes goes before the container restarts, and a new one comes up. */
+    @Test
+    void aRebootTellsTheNamespaceListenerBeforeTheRestartAndAfterIt() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        List<String> events = new CopyOnWriteArrayList<>();
+        harness.manager.setNamespaceListener(new Ec2ContainerManager.NamespaceListener() {
+            @Override
+            public void namespaceReady(Instance instance, boolean mayHoldRoutes) {
+                events.add("ready");
+            }
+
+            @Override
+            public void namespaceGone(Instance instance) {
+                events.add("gone");
+            }
+
+            @Override
+            public void namespaceRestarting(Instance instance) {
+                events.add("restarting");
+            }
+        });
+        RestartContainerCmd restart = mock(RestartContainerCmd.class, RETURNS_SELF);
+        when(harness.dockerClient.restartContainerCmd(TEST_CONTAINER_ID)).thenReturn(restart);
+        when(restart.exec()).thenAnswer(invocation -> {
+            events.add("restart");
+            return null;
+        });
+        Instance instance = launchRunningInstance(harness, "i-reboot-namespace", exitWatches);
+        awaitUntil(() -> events.contains("ready"), Duration.ofSeconds(5));
+        events.clear();
+
+        harness.manager.reboot(instance);
+        awaitUntil(() -> events.contains("ready"), Duration.ofSeconds(5));
+
+        assertEquals(List.of("restarting", "restart", "ready"), events);
+    }
+
+    @Test
+    void aRebootRequestedWhileAnotherRunsIsNotReportedAsAGuestShutdown() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        List<Instance> shutDown = new CopyOnWriteArrayList<>();
+        harness.manager.setGuestShutdownHandler(shutDown::add);
+        RestartContainerCmd restart = mock(RestartContainerCmd.class, RETURNS_SELF);
+        when(harness.dockerClient.restartContainerCmd(TEST_CONTAINER_ID)).thenReturn(restart);
+        CountDownLatch firstRestartMayFinish = new CountDownLatch(1);
+        AtomicInteger restarts = new AtomicInteger();
+        when(restart.exec()).thenAnswer(invocation -> {
+            if (restarts.incrementAndGet() == 1) {
+                firstRestartMayFinish.await();
+                return null;
+            }
+            // The second restart's exit reaches the watch the first reboot re-armed.
+            awaitUntil(() -> exitWatches.size() >= 2, Duration.ofSeconds(5));
+            when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+            exitWatches.getLast().onNext(exitStatus(0));
+            when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.RUNNING);
+            return null;
+        });
+
+        Instance instance = launchRunningInstance(harness, "i-tworeboots", exitWatches);
+
+        harness.manager.reboot(instance);
+        awaitUntil(() -> restarts.get() == 1, Duration.ofSeconds(5));
+        harness.manager.reboot(instance);
+        firstRestartMayFinish.countDown();
+        awaitUntil(() -> exitWatches.size() == 3, Duration.ofSeconds(10));
+
+        assertEquals(List.of(), shutDown);
+    }
+
+    @Test
+    void anExitAfterAStopThroughFlociIsNotReportedAsAGuestShutdown() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        List<Instance> shutDown = new CopyOnWriteArrayList<>();
+        harness.manager.setGuestShutdownHandler(shutDown::add);
+        when(harness.dockerClient.stopContainerCmd(TEST_CONTAINER_ID)).thenReturn(mock(StopContainerCmd.class, RETURNS_SELF));
+        Instance instance = launchRunningInstance(harness, "i-apistop", exitWatches);
+
+        harness.manager.stop(instance);
+        when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+        exitWatches.getLast().onNext(exitStatus(0));
+
+        assertEquals(List.of(), shutDown);
+    }
+
+    @Test
+    void anExitWhileFlociShutsDownIsNotReportedAsAGuestShutdown() throws Exception {
+        LaunchHarness harness = launchHarness();
+        List<ResultCallback<WaitResponse>> exitWatches = stubExitWatches(harness);
+        List<Instance> shutDown = new CopyOnWriteArrayList<>();
+        harness.manager.setGuestShutdownHandler(shutDown::add);
+        when(harness.dockerClient.stopContainerCmd(TEST_CONTAINER_ID)).thenReturn(mock(StopContainerCmd.class, RETURNS_SELF));
+        Instance instance = launchRunningInstance(harness, "i-flocistop", exitWatches);
+
+        harness.manager.stopForShutdown(instance);
+        when(harness.lifecycleManager.probeContainer(TEST_CONTAINER_ID)).thenReturn(ContainerLiveness.NOT_RUNNING);
+        exitWatches.getLast().onNext(exitStatus(0));
+
+        assertEquals(List.of(), shutDown);
     }
 
     @Test
@@ -1861,6 +2470,33 @@ class Ec2ContainerManagerTest {
                 "AWS_SESSION_TOKEN=test-session-token"));
     }
 
+    /**
+     * An instance's container is created from the image its AMI's tag names locally at launch, read again for each
+     * launch rather than remembered, so a worker image rebuilt under the same tag is what the next instance runs.
+     */
+    @Test
+    void launchCreatesTheContainerFromTheImageItsTagNamesAtLaunch() throws Exception {
+        Ec2ContainerManager.containerBridgeIpAttempts = 1;
+        Ec2ContainerManager.containerBridgeIpPollMillis = 1;
+        LaunchHarness harness = launchHarness();
+        String rebuilt = "sha256:" + "b".repeat(64);
+        when(harness.containerBuilder.resolveImage("floci/ami-al2023:worker"))
+                .thenReturn("registry.example/floci/ami-al2023:worker");
+        when(harness.lifecycleManager.resolveImageForLaunch("registry.example/floci/ami-al2023:worker",
+                ImagePullPolicy.PREFER_CACHED, null)).thenReturn(new LaunchImage(rebuilt, null));
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        InspectContainerResponse withIp = inspectResponse("172.18.0.12");
+        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        when(inspect.exec()).thenReturn(withIp);
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+        Instance instance = instance("i-rebuilt");
+
+        harness.manager.launch(instance, ResolvedAmiImage.minimal("floci/ami-al2023:worker"), null, "us-east-1");
+
+        awaitUntil(() -> "running".equals(instance.getState().getName()), Duration.ofSeconds(2));
+        verify(harness.containerBuilder).newContainer(rebuilt);
+    }
+
     @Test
     void launchSystemdGuestUsesInitInsteadOfTail() throws Exception {
         Ec2ContainerManager.containerBridgeIpAttempts = 1;
@@ -1878,6 +2514,7 @@ class Ec2ContainerManagerTest {
         when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
         when(inspect.exec()).thenReturn(withIp);
         harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+        when(harness.config.services().ec2().allowPrivilegedInstances()).thenReturn(true);
         Instance instance = instance("i-systemd");
         instance.setUserData("#!/bin/sh\necho ready\n");
 
@@ -1888,16 +2525,264 @@ class Ec2ContainerManagerTest {
                 "us-west-2");
 
         awaitUntil(() -> "running".equals(instance.getState().getName()), Duration.ofSeconds(2));
-        verify(harness.builder).withCmd(List.of("/sbin/init"));
+        verify(harness.builder).withCmd(Ec2ContainerManager.SYSTEMD_INIT_COMMAND);
         verify(harness.builder).withCgroupnsMode("private");
         verify(harness.builder, never()).withBind("/sys/fs/cgroup", "/sys/fs/cgroup");
         verify(harness.builder).withReadOnlyBind("/lib/modules/6.8.0-test", "/lib/modules/6.8.0-test");
         verify(harness.builder, never()).withReadOnlyBind(eq("/lib/modules"), anyString());
         // User data runs after the sshd step, so once it has started that step is settled.
-        awaitUntil(() -> commandIndex(harness.executedCommands, "/var/lib/user-data.sh") >= 0, Duration.ofSeconds(2));
+        awaitUntil(() -> commandIndex(harness.executedCommands, Ec2ContainerManagerTest::isUserDataCommand) >= 0,
+                Duration.ofSeconds(2));
         assertEquals(-1, commandIndex(harness.executedCommands, "/usr/sbin/sshd"),
                 "a systemd guest's init starts sshd; Floci must not start a second one");
         verify(harness.lifecycleManager).create(any(ContainerSpec.class), eq("linux/arm64"));
+    }
+
+    @Test
+    void systemdGuestMasksHostConsolesAndKeepsPseudoTerminals() throws Exception {
+        ContainerSpec spec = launchSpecForImage(new ResolvedAmiImage(
+                "floci/ami-ubuntu:24.04", ResolvedAmiImage.SYSTEMD_RUNTIME, false, null));
+
+        Set<String> consolePaths = new HashSet<>();
+        consolePaths.add("/dev/console");
+        for (int tty = 0; tty < 64; tty++) {
+            consolePaths.add("/dev/tty" + tty);
+        }
+        Set<String> maskedPaths = new HashSet<>();
+        for (Bind bind : spec.binds()) {
+            String path = bind.getVolume().getPath();
+            if (path.startsWith("/dev/")) {
+                assertEquals("/dev/null", bind.getPath(), path);
+                assertEquals(AccessMode.ro, bind.getAccessMode(), path);
+                maskedPaths.add(path);
+            }
+        }
+        assertEquals(consolePaths, maskedPaths);
+        assertTrue(spec.env().contains("container=docker"));
+        // The guest's mounts are made shared first, as systemd makes them on an instance; init then takes PID 1.
+        assertEquals(List.of("sh", "-c", "mount --make-rshared / || echo 'floci: WARN: mount --make-rshared / failed; "
+                + "mount propagation from the guest may not work' >&2; exec /sbin/init \"$@\"", "init",
+                "systemd.mask=getty@.service", "systemd.mask=autovt@.service",
+                "systemd.mask=console-getty.service", "systemd.mask=container-getty@.service",
+                "systemd.mask=serial-getty@.service", "systemd.mask=getty-static.service"), spec.cmd());
+    }
+
+    @Test
+    void nonSystemdGuestKeepsTheTailCommandWithoutConsoleMasks() throws Exception {
+        ContainerSpec spec = launchSpecForImage(ResolvedAmiImage.minimal("ubuntu:24.04"));
+
+        assertEquals(List.of("tail", "-f", "/dev/null"), spec.cmd());
+        assertTrue(spec.binds().isEmpty());
+        assertFalse(spec.env().contains("container=docker"));
+    }
+
+    private ContainerSpec launchSpecForImage(ResolvedAmiImage image) throws Exception {
+        Ec2ContainerManager.containerBridgeIpAttempts = 1;
+        Ec2ContainerManager.containerBridgeIpPollMillis = 1;
+        LaunchHarness harness = launchHarness();
+        EmulatorConfig.DockerConfig docker = mock(EmulatorConfig.DockerConfig.class);
+        when(harness.config.docker()).thenReturn(docker);
+        when(docker.logMaxSize()).thenReturn("10m");
+        when(docker.logMaxFile()).thenReturn("3");
+        ContainerBuilder actualBuilder = new ContainerBuilder(harness.config, mock(DockerHostResolver.class),
+                mock(EmbeddedDnsServer.class));
+        ContainerBuilder.Builder builder = actualBuilder.newContainer(image.dockerImage());
+        when(harness.containerBuilder.newContainer(image.dockerImage())).thenReturn(builder);
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        InspectContainerResponse response = inspectResponse("172.18.0.11");
+        when(inspect.exec()).thenReturn(response);
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+        // A systemd guest launches only with the opt-in; the other images here don't need it.
+        when(harness.config.services().ec2().allowPrivilegedInstances()).thenReturn(true);
+        Instance instance = instance("i-console-settings");
+
+        try {
+            harness.manager.launch(instance, image, null, "us-west-2");
+
+            awaitUntil(() -> "running".equals(instance.getState().getName()), Duration.ofSeconds(2));
+            ArgumentCaptor<ContainerSpec> spec = ArgumentCaptor.forClass(ContainerSpec.class);
+            verify(harness.lifecycleManager).create(spec.capture());
+            return spec.getValue();
+        } finally {
+            harness.manager.stop();
+        }
+    }
+
+    // Catches: an instance container that is privileged without the operator's opt-in.
+    @Test
+    void instanceContainersAreUnprivilegedByDefault() throws Exception {
+        LaunchHarness harness = launchHarness();
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        InspectContainerResponse response = inspectResponse("172.18.0.11");
+        when(inspect.exec()).thenReturn(response);
+        Instance instance = instance("i-unprivileged");
+        try {
+            harness.manager.launch(instance, ResolvedAmiImage.minimal("ubuntu:24.04"), null, "us-west-2");
+
+            awaitUntil(() -> "running".equals(instance.getState().getName()), Duration.ofSeconds(2));
+            verify(harness.builder).withPrivileged(false);
+            verify(harness.builder, never()).withPrivileged(true);
+            awaitUntil(() -> harness.executedCommands.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                    Ec2ContainerManager.metadataRelayInstallCommand())), Duration.ofSeconds(2));
+            assertFalse(harness.executedCommands.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                    Ec2ContainerManager.metadataProxyInstallCommand())), "an unprivileged guest got the full proxy");
+        } finally {
+            harness.manager.stop();
+        }
+    }
+
+    // Catches: an opt-in that is ignored, which would break the images and guest scripts that need privilege.
+    @Test
+    void instanceContainersArePrivilegedWhenTheOperatorAllowsIt() throws Exception {
+        LaunchHarness harness = launchHarness();
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+        when(harness.config.services().ec2().allowPrivilegedInstances()).thenReturn(true);
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        InspectContainerResponse response = inspectResponse("172.18.0.11");
+        when(inspect.exec()).thenReturn(response);
+        Instance instance = instance("i-privileged");
+        try {
+            harness.manager.launch(instance, ResolvedAmiImage.minimal("ubuntu:24.04"), null, "us-west-2");
+
+            awaitUntil(() -> "running".equals(instance.getState().getName()), Duration.ofSeconds(2));
+            verify(harness.builder).withPrivileged(true);
+            // A privileged guest sets its IMDS endpoint up itself, as it did before the opt-in existed.
+            awaitUntil(() -> harness.executedCommands.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                    Ec2ContainerManager.metadataProxyInstallCommand())), Duration.ofSeconds(2));
+            assertFalse(harness.executedCommands.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                    Ec2ContainerManager.metadataRelayInstallCommand())), "a privileged guest got only the relay");
+        } finally {
+            harness.manager.stop();
+        }
+    }
+
+    // Catches: a systemd guest reaching the container manager without the opt-in, where it would be given the
+    // host, through privilege or, under security-group enforcement, the host's cgroup tree.
+    @Test
+    void aSystemdGuestIsNotCreatedWithoutTheOptIn() throws Exception {
+        LaunchHarness harness = launchHarness();
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+        Instance instance = instance("i-systemd-refused");
+        try {
+            harness.manager.launch(instance,
+                    new ResolvedAmiImage("floci/ami-ubuntu:24.04", ResolvedAmiImage.SYSTEMD_RUNTIME, true, null),
+                    null, "us-west-2");
+
+            awaitUntil(() -> "terminated".equals(instance.getState().getName()), Duration.ofSeconds(2));
+            verify(harness.lifecycleManager, never()).create(any(ContainerSpec.class));
+            verify(harness.builder, never()).withCgroupnsMode(anyString());
+        } finally {
+            harness.manager.stop();
+        }
+    }
+
+    // Catches: the IMDS address or redirect left to the guest, which has no CAP_NET_ADMIN to add them, or the relay
+    // started before the address it binds exists.
+    @Test
+    void theImdsAddressComesFromANetworkHelperBeforeTheGuestRelayStarts() throws Exception {
+        DockerHostResolver hostResolver = mock(DockerHostResolver.class);
+        when(hostResolver.resolve()).thenReturn("floci-imds-host");
+        when(hostResolver.attachedAddressOn(any())).thenReturn(Optional.empty());
+        SecurityGroupFirewallManager firewall = mock(SecurityGroupFirewallManager.class);
+        List<String> steps = new CopyOnWriteArrayList<>();
+        when(firewall.runInNamespace(TEST_CONTAINER_ID, Ec2MetadataProxy.metadataAddressScript(), 60))
+                .thenAnswer(invocation -> {
+                    steps.add("address");
+                    return new ContainerExec.Result(0, "", "", false);
+                });
+
+        List<String[]> execs = startWithImdsDependenciesInstalled(hostResolver, mock(VpcNetworkManager.class),
+                instanceToRestart(null), false, firewall, () -> steps.add("guest"));
+
+        String[] relayStart = Ec2ContainerManager.metadataRelayStartCommand("floci-imds-host", 9169, true);
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd, relayStart)), Duration.ofSeconds(5));
+        assertEquals("address", steps.getFirst(), "the guest ran a step before the helper added the address");
+        assertFalse(execs.stream().anyMatch(cmd -> Arrays.equals(cmd, Ec2ContainerManager.metadataProxyInstallCommand())
+                        || Arrays.equals(cmd, Ec2ContainerManager.metadataProxyStartCommand("floci-imds-host", 9169))),
+                "the guest was asked to set the address up itself");
+    }
+
+    // Catches: a relay started in a guest whose namespace never got the address, which it cannot bind.
+    @Test
+    void theGuestRelayIsNotStartedWhenTheHelperCannotAddTheAddress() throws Exception {
+        DockerHostResolver hostResolver = mock(DockerHostResolver.class);
+        when(hostResolver.resolve()).thenReturn("floci-imds-host");
+        when(hostResolver.attachedAddressOn(any())).thenReturn(Optional.empty());
+        SecurityGroupFirewallManager firewall = mock(SecurityGroupFirewallManager.class);
+        CountDownLatch helperRan = new CountDownLatch(1);
+        when(firewall.runInNamespace(TEST_CONTAINER_ID, Ec2MetadataProxy.metadataAddressScript(), 60))
+                .thenAnswer(invocation -> {
+                    helperRan.countDown();
+                    return new ContainerExec.Result(1, "", "nft: Operation not permitted", false);
+                });
+
+        List<String[]> execs = startWithImdsDependenciesInstalled(hostResolver, mock(VpcNetworkManager.class),
+                instanceToRestart(null), false, firewall, () -> { });
+
+        assertTrue(helperRan.await(5, TimeUnit.SECONDS), "the network helper never ran");
+        // sshd setup follows the IMDS step on the same thread, so once it shows up the IMDS step is over.
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd, Ec2ContainerManager.sshdInstallProbeCommand())),
+                Duration.ofSeconds(5));
+        assertFalse(execs.stream().anyMatch(cmd -> Arrays.equals(cmd, Ec2ContainerManager.metadataRelayInstallCommand())));
+    }
+
+    // Catches: a namespace whose redirect could not be added left without IMDS, where a relay on port 80 itself still
+    // serves it, as the pre-redirect relay did.
+    @Test
+    void theGuestRelayListensOnPort80WhenTheHelperCouldNotAddTheRedirect() throws Exception {
+        DockerHostResolver hostResolver = mock(DockerHostResolver.class);
+        when(hostResolver.resolve()).thenReturn("floci-imds-host");
+        when(hostResolver.attachedAddressOn(any())).thenReturn(Optional.empty());
+        SecurityGroupFirewallManager firewall = mock(SecurityGroupFirewallManager.class);
+        when(firewall.runInNamespace(TEST_CONTAINER_ID, Ec2MetadataProxy.metadataAddressScript(), 60))
+                .thenReturn(new ContainerExec.Result(Ec2MetadataProxy.ADDRESS_WITHOUT_REDIRECT, "", "", false));
+
+        List<String[]> execs = startWithImdsDependenciesInstalled(hostResolver, mock(VpcNetworkManager.class),
+                instanceToRestart(null), false, firewall, () -> { });
+
+        String[] port80 = Ec2ContainerManager.metadataRelayStartCommand("floci-imds-host", 9169, false);
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd, port80)), Duration.ofSeconds(5));
+        assertFalse(execs.stream().anyMatch(cmd -> Arrays.equals(cmd,
+                Ec2ContainerManager.metadataRelayStartCommand("floci-imds-host", 9169, true))));
+    }
+
+    // Catches: an operator's privileged instance made to depend on the network helper image, which it never needed,
+    // and losing the in-guest fallbacks it had.
+    @Test
+    void aPrivilegedContainerSetsItsImdsEndpointUpItselfAsBefore() throws Exception {
+        DockerHostResolver hostResolver = mock(DockerHostResolver.class);
+        when(hostResolver.resolve()).thenReturn("floci-imds-host");
+        when(hostResolver.attachedAddressOn(any())).thenReturn(Optional.empty());
+        SecurityGroupFirewallManager firewall = mock(SecurityGroupFirewallManager.class);
+
+        List<String[]> execs = startWithImdsDependenciesInstalled(hostResolver, mock(VpcNetworkManager.class),
+                instanceToRestart(null), false, firewall, () -> { }, true);
+
+        String[] proxyStart = Ec2ContainerManager.metadataProxyStartCommand("floci-imds-host", 9169);
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd, proxyStart)), Duration.ofSeconds(5));
+        verify(firewall, never()).runInNamespace(anyString(), anyString(), anyInt());
+        assertFalse(execs.stream().anyMatch(cmd -> Arrays.equals(cmd, Ec2ContainerManager.metadataRelayInstallCommand())));
+    }
+
+    // Catches: a guest relay started where no network helper could add the address it binds.
+    @Test
+    void noGuestRelayStartsWithoutANetworkHelper() throws Exception {
+        DockerHostResolver hostResolver = mock(DockerHostResolver.class);
+        when(hostResolver.resolve()).thenReturn("floci-imds-host");
+        when(hostResolver.attachedAddressOn(any())).thenReturn(Optional.empty());
+
+        List<String[]> execs = startWithImdsDependenciesInstalled(hostResolver, mock(VpcNetworkManager.class),
+                instanceToRestart(null), false, null, () -> { });
+
+        // sshd setup follows the IMDS step on the same thread, so once it shows up the IMDS step is over.
+        awaitUntil(() -> execs.stream().anyMatch(cmd -> Arrays.equals(cmd, Ec2ContainerManager.sshdInstallProbeCommand())),
+                Duration.ofSeconds(5));
+        assertFalse(execs.stream().anyMatch(cmd -> Arrays.equals(cmd, Ec2ContainerManager.metadataRelayInstallCommand())
+                || Arrays.equals(cmd, Ec2ContainerManager.metadataProxyInstallCommand())));
     }
 
     @Test
@@ -2207,27 +3092,33 @@ class Ec2ContainerManagerTest {
     void launchCancelledAfterItsAddressWasPublishedKeepsNoAddress() throws Exception {
         Ec2ContainerManager.containerBridgeIpAttempts = 2;
         Ec2ContainerManager.containerBridgeIpPollMillis = 1;
-        LaunchHarness harness = launchHarness();
-        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
-        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
-        InspectContainerResponse withIp = inspectResponse("172.18.0.10");
-        when(inspect.exec()).thenReturn(withIp);
-        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
-        Instance instance = instance("i-cancelled-with-address");
-        instance.setAssociatePublicIp(true);
-        // The launch is cancelled while the worker is between registering the container and
-        // publishing its address, so markRunning refuses and failLaunch runs.
-        doAnswer(invocation -> {
-            instance.setState(InstanceState.terminated());
-            return null;
-        }).when(harness.metadataServer).registerContainer(any(), any(), any());
-        harness.manager.launch(instance, "ubuntu:24.04", null, "us-west-2");
+        ExecutorService launchExecutor = Executors.newSingleThreadExecutor();
+        try {
+            LaunchHarness harness = launchHarness(launchExecutor, Duration.ofMinutes(30));
+            InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+            when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+            InspectContainerResponse withIp = inspectResponse("172.18.0.10");
+            when(inspect.exec()).thenReturn(withIp);
+            harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+            Instance instance = instance("i-cancelled-with-address");
+            instance.setAssociatePublicIp(true);
+            // Cancellation precedes address publication; the worker must finish its cleanup.
+            doAnswer(invocation -> {
+                instance.setState(InstanceState.terminated());
+                return null;
+            }).when(harness.metadataServer).registerContainer(any(), any(), any());
+            harness.manager.launch(instance, "ubuntu:24.04", null, "us-west-2");
 
-        awaitUntil(() -> instance.getPublicIpAddress() == null && "terminated".equals(instance.getState().getName())
-                && instance.getDockerContainerId() == null, Duration.ofSeconds(2));
-        assertEquals("terminated", instance.getState().getName());
-        assertNull(instance.getPublicIpAddress());
-        assertNull(instance.getPublicDnsName());
+            launchExecutor.shutdown();
+            assertTrue(launchExecutor.awaitTermination(5, TimeUnit.SECONDS), "launch worker should finish");
+            assertEquals("terminated", instance.getState().getName());
+            assertNull(instance.getDockerContainerId());
+            assertNull(instance.getPublicIpAddress());
+            assertNull(instance.getPublicDnsName());
+            verify(harness.lifecycleManager).removeIfExists(TEST_CONTAINER_ID);
+        } finally {
+            launchExecutor.shutdownNow();
+        }
     }
 
     @Test
@@ -2272,8 +3163,10 @@ class Ec2ContainerManagerTest {
         assertTrue(userDataStarted.await(2, TimeUnit.SECONDS), "user data should start");
         verify(copy).withRemotePath("/var/lib");
         verify(copy, never()).withRemotePath("/tmp");
-        assertTrue(harness.executedCommands.stream()
-                .anyMatch(command -> Arrays.equals(command, new String[]{"/var/lib/user-data.sh"})));
+        assertTrue(harness.executedCommands.stream().anyMatch(command ->
+                        Arrays.equals(command,
+                                UserDataPipeline.executionCommand(UserDataPipeline.CLOUD_INIT_OUTPUT_LOG_PATH))),
+                "launch must pass the guest logging wrapper to the user-data exec");
     }
 
     @Test
@@ -2374,10 +3267,11 @@ class Ec2ContainerManagerTest {
 
         awaitUntil(() -> commandIndex(harness.executedCommands, "/usr/sbin/sshd") >= 0, Duration.ofSeconds(2));
 
-        int mkdirIndex = commandIndex(harness.executedCommands, "mkdir", "-p", "/run/sshd");
+        int mkdirIndex = commandIndex(harness.executedCommands,
+                "sh", "-c", "mkdir -p /run/sshd && chmod 0755 /run/sshd");
         int sshdIndex = commandIndex(harness.executedCommands, "/usr/sbin/sshd");
         assertTrue(mkdirIndex >= 0,
-                "sshd startup should create the /run/sshd privilege-separation directory");
+                "sshd startup should create the /run/sshd privilege-separation directory with mode 0755");
         assertTrue(mkdirIndex < sshdIndex,
                 "/run/sshd must be created before sshd starts, otherwise sshd exits with "
                         + "\"Missing privilege separation directory\"");
@@ -2441,7 +3335,8 @@ class Ec2ContainerManagerTest {
         harness.manager.launch(instance, "ubuntu:24.04", null, "us-west-2");
 
         // UserData is the next step after sshd, so its exec marks sshd startup as finished.
-        awaitUntil(() -> commandIndex(harness.executedCommands, "/var/lib/user-data.sh") >= 0, Duration.ofSeconds(2));
+        awaitUntil(() -> commandIndex(harness.executedCommands, Ec2ContainerManagerTest::isUserDataCommand) >= 0,
+                Duration.ofSeconds(2));
         assertEquals(-1, commandIndex(harness.executedCommands, "/usr/local/sbin/sshd"));
     }
 
@@ -2572,6 +3467,44 @@ class Ec2ContainerManagerTest {
         return execCreate;
     }
 
+    private static List<ResultCallback<WaitResponse>> stubExitWatches(LaunchHarness harness) {
+        List<ResultCallback<WaitResponse>> watches = new CopyOnWriteArrayList<>();
+        WaitContainerCmd wait = mock(WaitContainerCmd.class, RETURNS_SELF);
+        when(harness.streamingDockerClient.waitContainerCmd(TEST_CONTAINER_ID)).thenReturn(wait);
+        when(wait.exec(any())).thenAnswer(invocation -> {
+            ResultCallback<WaitResponse> callback = invocation.getArgument(0);
+            watches.add(callback);
+            return callback;
+        });
+        return watches;
+    }
+
+    private static Instance launchRunningInstance(LaunchHarness harness, String instanceId,
+                                                  List<ResultCallback<WaitResponse>> exitWatches) throws Exception {
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        InspectContainerResponse response = inspectResponse("192.168.215.42");
+        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        when(inspect.exec()).thenReturn(response);
+        Instance instance = instance(instanceId);
+        harness.manager.launch(instance, ResolvedAmiImage.minimal("ubuntu:24.04"), null, "us-west-2");
+        awaitUntil(() -> !exitWatches.isEmpty(), Duration.ofSeconds(5));
+        assertEquals("running", instance.getState().getName());
+        return instance;
+    }
+
+    private static WaitResponse exitStatus(int statusCode) {
+        WaitResponse response = mock(WaitResponse.class);
+        when(response.getStatusCode()).thenReturn(statusCode);
+        return response;
+    }
+
+    /** A launch's image resolves to the reference itself, unless a test resolves it to an id of its own. */
+    private static void resolvesImagesToThemselves(ContainerLifecycleManager lifecycleManager) {
+        when(lifecycleManager.resolveImageForLaunch(anyString(), any(), any()))
+                .thenAnswer(invocation -> new LaunchImage(invocation.getArgument(0), null));
+    }
+
     private static LaunchHarness launchHarness() {
         return launchHarness(null, Duration.ofMinutes(30));
     }
@@ -2580,10 +3513,12 @@ class Ec2ContainerManagerTest {
         ContainerBuilder containerBuilder = mock(ContainerBuilder.class);
         ContainerBuilder.Builder builder = mock(ContainerBuilder.Builder.class, withSettings().defaultAnswer(RETURNS_SELF));
         when(containerBuilder.newContainer(anyString())).thenReturn(builder);
+        when(containerBuilder.resolveImage(anyString())).thenAnswer(invocation -> invocation.getArgument(0));
         when(builder.build()).thenReturn(new ContainerSpec("ubuntu:24.04"));
 
         ContainerLifecycleManager lifecycleManager = mock(ContainerLifecycleManager.class);
         when(lifecycleManager.create(any(ContainerSpec.class))).thenReturn(TEST_CONTAINER_ID);
+        resolvesImagesToThemselves(lifecycleManager);
         when(lifecycleManager.isContainerRunning(TEST_CONTAINER_ID)).thenReturn(true);
 
         DockerHostResolver dockerHostResolver = mock(DockerHostResolver.class);
@@ -2629,7 +3564,8 @@ class Ec2ContainerManagerTest {
                         regionResolver,
                         mock(ContainerNetworkReachability.class),
                         vpcNetworkManager,
-                        reachableEndpoint)
+                        reachableEndpoint,
+                        namespaceHelper())
                 : new Ec2ContainerManager(
                         containerBuilder,
                         lifecycleManager,
@@ -2645,11 +3581,12 @@ class Ec2ContainerManagerTest {
                         mock(ContainerNetworkReachability.class),
                         vpcNetworkManager,
                         reachableEndpoint,
+                        namespaceHelper(),
                         executor,
                         userDataTimeout);
         return new LaunchHarness(manager, lifecycleManager, dockerClient, streamingDockerClient, metadataServer,
-                logStreamer, builder, portAllocator, portForwardManager, config, vpcNetworkManager,
-                new CopyOnWriteArrayList<>());
+                logStreamer, containerBuilder, builder, portAllocator, portForwardManager, config, vpcNetworkManager,
+                dockerHostResolver, new CopyOnWriteArrayList<>());
     }
 
     // ── startup reconciliation of EC2 containers orphaned by a previous run ──────
@@ -2688,9 +3625,9 @@ class Ec2ContainerManagerTest {
         int removed = harness.manager.reconcileOrphanedContainers(
                 (region, instanceId) -> "i-live".equals(instanceId));
 
-        verify(harness.lifecycleManager, never()).removeIfExists("c-sibling");
-        verify(harness.lifecycleManager, never()).removeIfExists("c-live");
-        verify(harness.lifecycleManager).removeIfExists("c-orphan");
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict("c-sibling");
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict("c-live");
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-orphan");
         assertEquals(1, removed);
     }
 
@@ -2704,7 +3641,7 @@ class Ec2ContainerManagerTest {
         // stop/start across a restart.
         int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> true);
 
-        verify(harness.lifecycleManager, never()).removeIfExists(anyString());
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict(anyString());
         assertEquals(0, removed);
     }
 
@@ -2720,7 +3657,7 @@ class Ec2ContainerManagerTest {
 
         int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
 
-        verify(harness.lifecycleManager, never()).removeIfExists(anyString());
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict(anyString());
         assertEquals(0, removed);
     }
 
@@ -2737,8 +3674,8 @@ class Ec2ContainerManagerTest {
         int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
 
         assertEquals(1, removed);
-        verify(harness.lifecycleManager).removeIfExists("c-ours");
-        verify(harness.lifecycleManager, never()).removeIfExists("c-sibling");
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-ours");
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict("c-sibling");
     }
 
     @Test
@@ -2752,9 +3689,9 @@ class Ec2ContainerManagerTest {
         int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
 
         assertEquals(2, removed);
-        verify(harness.lifecycleManager).removeIfExists("c-legacy");
-        verify(harness.lifecycleManager).removeIfExists("c-both");
-        verify(harness.lifecycleManager, never()).removeIfExists("c-legacy-sibling");
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-legacy");
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-both");
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict("c-legacy-sibling");
     }
 
     @Test
@@ -2767,7 +3704,84 @@ class Ec2ContainerManagerTest {
         int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
 
         assertEquals(0, removed);
-        verify(harness.lifecycleManager, never()).removeIfExists(anyString());
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict(anyString());
+    }
+
+    @Test
+    void reconcileOrphanedContainersLeavesTheRoutersToVpcRouters() {
+        // Routers carry the EC2 service label and this Floci's owner, but no Region and no
+        // instance id: a transit gateway's router, removed here at startup, was never set up
+        // again, and the gateway's routes stayed down until it next changed.
+        LaunchHarness harness = reconcileHarness(true, 4680);
+        when(harness.vpcNetworkManager.enabled()).thenReturn(true);
+        stubContainerListing(harness.dockerClient,
+                router("c-tgw-router", TransitGatewayRouters.COMPONENT, TransitGatewayRouters.GATEWAY_LABEL,
+                        "tgw-0123456789abcdef0"),
+                router("c-pcx-router", VpcPeeringRouters.COMPONENT, VpcPeeringRouters.CONNECTION_LABEL,
+                        "pcx-0123456789abcdef0"),
+                labelled("c-orphan", "4680", "us-east-1", "i-orphan"));
+
+        int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
+
+        assertEquals(1, removed);
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-orphan");
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict("c-tgw-router");
+        verify(harness.lifecycleManager, never()).removeIfExistsStrict("c-pcx-router");
+    }
+
+    @Test
+    void reconcileOrphanedContainersSweepsTheRoutersWhileVpcNetworkingIsOff() {
+        // With Docker-backed VPC networking off, VpcRouters.retainOnly lists no containers, so a
+        // router a previous run left is removed here as before.
+        LaunchHarness harness = reconcileHarness(true, 4680);
+        when(harness.vpcNetworkManager.enabled()).thenReturn(false);
+        stubContainerListing(harness.dockerClient,
+                router("c-tgw-router", TransitGatewayRouters.COMPONENT, TransitGatewayRouters.GATEWAY_LABEL,
+                        "tgw-0123456789abcdef0"),
+                router("c-pcx-router", VpcPeeringRouters.COMPONENT, VpcPeeringRouters.CONNECTION_LABEL,
+                        "pcx-0123456789abcdef0"));
+
+        int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
+
+        assertEquals(2, removed);
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-tgw-router");
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-pcx-router");
+    }
+
+    @Test
+    void reconcileOrphanedContainersSweepsAnInstanceWhoseImageNamesARouterComponent() {
+        // Docker copies an image's labels onto its containers: a component label alone does not
+        // make an orphaned instance a router.
+        LaunchHarness harness = reconcileHarness(true, 4680);
+        when(harness.vpcNetworkManager.enabled()).thenReturn(true);
+        Map<String, String> labels = new HashMap<>(Map.of(
+                Ec2ContainerManager.LABEL_OWNER, "4680",
+                Ec2ContainerManager.LABEL_SERVICE, Ec2ContainerManager.SERVICE_VALUE,
+                Ec2ContainerManager.LABEL_REGION, "us-east-1",
+                Ec2ContainerManager.LABEL_RESOURCE_ID, "i-inherited",
+                ContainerStorageHelper.COMPONENT_LABEL, TransitGatewayRouters.COMPONENT));
+        Container inherited = mock(Container.class);
+        when(inherited.getId()).thenReturn("c-inherited");
+        when(inherited.getLabels()).thenReturn(labels);
+        stubContainerListing(harness.dockerClient, inherited);
+
+        int removed = harness.manager.reconcileOrphanedContainers((region, instanceId) -> false);
+
+        assertEquals(1, removed);
+        verify(harness.lifecycleManager).removeIfExistsStrict("c-inherited");
+    }
+
+    /** A container labelled as {@code VpcRouters} labels a router: owner, service, component, resource, no Region. */
+    private static Container router(String containerId, String component, String resourceLabel, String resourceId) {
+        Container container = mock(Container.class);
+        when(container.getId()).thenReturn(containerId);
+        when(container.getLabels()).thenReturn(Map.of(
+                Ec2ContainerManager.LABEL_OWNER, "4680",
+                Ec2ContainerManager.LABEL_SERVICE, Ec2ContainerManager.SERVICE_VALUE,
+                ContainerStorageHelper.COMPONENT_LABEL, component,
+                resourceLabel, resourceId,
+                Ec2ContainerManager.LABEL_RESOURCE_ID, resourceId));
+        return container;
     }
 
     private static Container withOwners(String containerId, Map<String, String> owners, String instanceId) {
@@ -2839,8 +3853,7 @@ class Ec2ContainerManagerTest {
         });
         when(execCreate.exec()).thenAnswer(invocation -> {
             String[] command = currentCommand.get();
-            return command != null && command.length == 1 && "/var/lib/user-data.sh".equals(command[0])
-                    ? userDataExec : metadataExec;
+            return command != null && isUserDataCommand(command) ? userDataExec : metadataExec;
         });
 
         Answer<ExecStartCmd> start = invocation -> {
@@ -2878,12 +3891,28 @@ class Ec2ContainerManagerTest {
      * Index of the first exec matching {@code expected} exactly, or -1 when it was never run.
      */
     private static int commandIndex(List<String[]> executedCommands, String... expected) {
+        return commandIndex(executedCommands, command -> Arrays.equals(command, expected));
+    }
+
+    private static int commandIndex(List<String[]> executedCommands, Predicate<String[]> predicate) {
         for (int i = 0; i < executedCommands.size(); i++) {
-            if (Arrays.equals(executedCommands.get(i), expected)) {
+            if (predicate.test(executedCommands.get(i))) {
                 return i;
             }
         }
         return -1;
+    }
+
+    private static boolean isUserDataCommand(String[] command) {
+        if (command == null) {
+            return false;
+        }
+        for (String argument : command) {
+            if (argument != null && argument.contains(UserDataPipeline.USER_DATA_SCRIPT_PATH)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Instance instance(String instanceId) {
@@ -2946,6 +3975,40 @@ class Ec2ContainerManagerTest {
     }
 
     @Test
+    void gpuInstanceFailsInsteadOfRunningAsMetadataOnlyWhenNoDockerDaemonIsReachable() throws Exception {
+        LaunchHarness harness = launchHarness();
+        enableGpus(harness);
+        stubDockerPing(harness.dockerClient(), false);
+
+        Instance instance = instance("i-gpu-nodocker");
+        instance.setInstanceType("g5.xlarge");
+
+        harness.manager().launch(instance, "ubuntu:24.04", null, "us-west-2");
+
+        // Running without a container would be a GPU request answered without the GPU.
+        assertEquals("terminated", instance.getState().getName());
+        verify(harness.lifecycleManager(), never()).create(any(ContainerSpec.class));
+    }
+
+    @Test
+    void gpuInstanceFailsWhenDockerDisappearsMidLaunch() throws Exception {
+        LaunchHarness harness = launchHarness();
+        enableGpus(harness);
+        PingCmd ping = mock(PingCmd.class);
+        when(harness.dockerClient().pingCmd()).thenReturn(ping);
+        doNothing().doThrow(new RuntimeException("No such file or directory")).when(ping).exec();
+        when(harness.lifecycleManager().create(any(ContainerSpec.class)))
+                .thenThrow(new RuntimeException("No such file or directory"));
+
+        Instance instance = instance("i-gpu-dockergone");
+        instance.setInstanceType("g5.xlarge");
+
+        harness.manager().launch(instance, "ubuntu:24.04", null, "us-west-2");
+
+        awaitUntil(() -> "terminated".equals(instance.getState().getName()), Duration.ofSeconds(2));
+    }
+
+    @Test
     void theTeardownHookRunsOnceTheContainerIsGone() throws Exception {
         // The hook exists so callers can do work that is only valid after the container has
         // released its Docker resources, so it must actually fire on the ordinary path.
@@ -2978,6 +4041,190 @@ class Ec2ContainerManagerTest {
 
         awaitUntil(() -> "terminated".equals(instance.getState().getName()), Duration.ofSeconds(2));
         assertFalse(ran.get(), "the hook must not run when the container is still present");
+        verify(harness.metadataServer()).revokeInstanceCredentials(instance);
+    }
+
+    @Test
+    void terminateFreesTheGpuDevicesOfAnInstanceOnceItsContainerIsRemoved() throws Exception {
+        LaunchHarness harness = launchHarness();
+        stubDockerPing(harness.dockerClient(), false);
+        Instance instance = instance("i-gpu-freed");
+        harness.manager().launch(instance, "ubuntu:24.04", null, "us-west-2");
+        instance.setDockerContainerId("c-gpu-freed");
+        instance.setGpuDevices(new ArrayList<>(List.of("nvidia.com/gpu=GPU-a")));
+        doReturn(mock(RemoveContainerCmd.class, RETURNS_SELF))
+                .when(harness.dockerClient()).removeContainerCmd(anyString());
+
+        harness.manager().terminate(instance);
+
+        awaitUntil(() -> instance.getGpuDevices() == null, Duration.ofSeconds(2));
+        assertEquals("terminated", instance.getState().getName());
+    }
+
+    /**
+     * No container id on the record does not show there is no container: one created just before
+     * a crash is not recorded yet. Only the daemon saying so frees the devices.
+     */
+    @Test
+    void terminateOfAnInstanceWithNoContainerRecordedFreesItsGpuDevicesOnlyOnceTheDaemonSaysThereIsNone()
+            throws Exception {
+        LaunchHarness harness = launchHarness();
+        stubDockerPing(harness.dockerClient(), false);
+        Instance instance = instance("i-gpu-unrecorded");
+        harness.manager().launch(instance, "ubuntu:24.04", null, "us-west-2");
+        instance.setGpuDevices(new ArrayList<>(List.of("nvidia.com/gpu=GPU-a")));
+        when(harness.dockerClient().removeContainerCmd(anyString()))
+                .thenThrow(new RuntimeException("daemon unreachable"));
+
+        harness.manager().terminate(instance);
+        awaitUntil(() -> "terminated".equals(instance.getState().getName()), Duration.ofSeconds(2));
+        assertFalse(harness.manager().releaseGpuDevicesOfLeftover(instance));
+        assertEquals(List.of("nvidia.com/gpu=GPU-a"), instance.getGpuDevices());
+
+        doThrow(new NotFoundException("no such container")).when(harness.dockerClient()).removeContainerCmd(anyString());
+        assertTrue(harness.manager().releaseGpuDevicesOfLeftover(instance));
+        assertNull(instance.getGpuDevices());
+    }
+
+    /**
+     * In count mode no devices are recorded, so a GPU container that could not be removed would
+     * leave nothing behind to say its GPUs are taken once Floci is switched to naming devices.
+     */
+    @Test
+    void aGpuInstanceWithNoDevicesRecordedIsMarkedAsHoldingSomeWhenItsContainerCannotBeRemoved() throws Exception {
+        LaunchHarness harness = launchHarness();
+        enableGpus(harness);
+        stubDockerPing(harness.dockerClient(), false);
+        Instance stuck = instance("i-gpu-count-stuck");
+        stuck.setInstanceType("g5.xlarge");
+        stuck.setDockerContainerId("c-gpu-count-stuck");
+        when(harness.dockerClient().removeContainerCmd(anyString()))
+                .thenThrow(new RuntimeException("daemon refused"));
+
+        harness.manager().terminate(stuck);
+        awaitUntil(() -> "terminated".equals(stuck.getState().getName()) && stuck.isGpuDevicesUnidentified(),
+                Duration.ofSeconds(2));
+        assertFalse(harness.manager().releaseGpuDevicesOfLeftover(stuck));
+
+        // Removed without trouble: nothing is left held, and a CPU instance is never marked.
+        doReturn(mock(RemoveContainerCmd.class, RETURNS_SELF))
+                .when(harness.dockerClient()).removeContainerCmd(anyString());
+        Instance removed = instance("i-gpu-count-removed");
+        removed.setInstanceType("g5.xlarge");
+        removed.setDockerContainerId("c-gpu-count-removed");
+        Instance cpu = instance("i-cpu-removed");
+        cpu.setDockerContainerId("c-cpu-removed");
+        CountDownLatch done = new CountDownLatch(2);
+        harness.manager().terminate(removed, done::countDown);
+        harness.manager().terminate(cpu, done::countDown);
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        assertFalse(removed.isGpuDevicesUnidentified());
+        assertFalse(cpu.isGpuDevicesUnidentified());
+    }
+
+    @Test
+    void aFailedGpuLaunchKeepsItsDevicesUntilItsContainerCouldBeRemoved() throws Exception {
+        LaunchHarness harness = launchHarness();
+        enableGpus(harness, EmulatorConfig.GpuRequestMode.CDI, List.of("nvidia.com/gpu=GPU-a"));
+        stubDockerPing(harness.dockerClient(), true);
+        when(harness.lifecycleManager().create(any(ContainerSpec.class)))
+                .thenThrow(new RuntimeException("could not create"));
+        when(harness.dockerClient().removeContainerCmd(anyString()))
+                .thenThrow(new RuntimeException("daemon refused"));
+        Instance stuck = instance("i-gpu-failed");
+        stuck.setInstanceType("g5.xlarge");
+        stuck.setGpuDevices(new ArrayList<>(List.of("nvidia.com/gpu=GPU-a")));
+
+        harness.manager().launch(stuck, "ubuntu:24.04", null, "us-west-2");
+
+        // The failed launch itself asked for the removal, and was refused.
+        verify(harness.dockerClient(), timeout(2000).atLeastOnce()).removeContainerCmd(anyString());
+        awaitUntil(() -> "terminated".equals(stuck.getState().getName()), Duration.ofSeconds(2));
+        assertEquals(List.of("nvidia.com/gpu=GPU-a"), stuck.getGpuDevices());
+
+        // With the removal working, a failed launch leaves nothing held, with no one asking again.
+        doReturn(mock(RemoveContainerCmd.class, RETURNS_SELF))
+                .when(harness.dockerClient()).removeContainerCmd(anyString());
+        Instance freed = instance("i-gpu-failed-freed");
+        freed.setInstanceType("g5.xlarge");
+        freed.setGpuDevices(new ArrayList<>(List.of("nvidia.com/gpu=GPU-a")));
+        harness.manager().launch(freed, "ubuntu:24.04", null, "us-west-2");
+        awaitUntil(() -> "terminated".equals(freed.getState().getName()) && freed.getGpuDevices() == null,
+                Duration.ofSeconds(2));
+    }
+
+    @Test
+    void anInstanceKeepsItsGpuDevicesUntilItsContainerCouldBeRemoved() throws Exception {
+        // The container can still use the card, so another instance must not be given it.
+        LaunchHarness harness = launchHarness();
+        stubDockerPing(harness.dockerClient(), false);
+        Instance instance = instance("i-gpu-stuck");
+        harness.manager().launch(instance, "ubuntu:24.04", null, "us-west-2");
+        instance.setDockerContainerId("c-gpu-stuck");
+        instance.setGpuDevices(new ArrayList<>(List.of("nvidia.com/gpu=GPU-a")));
+        when(harness.dockerClient().removeContainerCmd(anyString()))
+                .thenThrow(new RuntimeException("daemon refused"));
+
+        harness.manager().terminate(instance);
+        awaitUntil(() -> "terminated".equals(instance.getState().getName()), Duration.ofSeconds(2));
+
+        assertEquals(List.of("nvidia.com/gpu=GPU-a"), instance.getGpuDevices());
+        assertFalse(harness.manager().releaseGpuDevicesOfLeftover(instance));
+        assertEquals(List.of("nvidia.com/gpu=GPU-a"), instance.getGpuDevices());
+
+        doReturn(mock(RemoveContainerCmd.class, RETURNS_SELF))
+                .when(harness.dockerClient()).removeContainerCmd(anyString());
+        assertTrue(harness.manager().releaseGpuDevicesOfLeftover(instance));
+        assertNull(instance.getGpuDevices());
+    }
+
+    @Test
+    void anInstanceWhoseDevicesCouldNotBeIdentifiedIsFreedOnlyWhenItsContainerIsRemoved() throws Exception {
+        LaunchHarness harness = launchHarness();
+        Instance instance = instance("i-gpu-bycount");
+        instance.setState(InstanceState.terminated());
+        instance.setGpuDevicesUnidentified(true);
+        when(harness.dockerClient().removeContainerCmd(anyString()))
+                .thenThrow(new RuntimeException("daemon refused"));
+
+        assertFalse(harness.manager().releaseGpuDevicesOfLeftover(instance));
+        assertTrue(instance.isGpuDevicesUnidentified());
+
+        doReturn(mock(RemoveContainerCmd.class, RETURNS_SELF))
+                .when(harness.dockerClient()).removeContainerCmd(anyString());
+        assertTrue(harness.manager().releaseGpuDevicesOfLeftover(instance));
+        assertFalse(instance.isGpuDevicesUnidentified());
+    }
+
+    @Test
+    void theDevicesAContainerWasCreatedWithAreReadFromTheDaemon() throws Exception {
+        LaunchHarness harness = launchHarness();
+        Instance instance = instance("i-gpu-read");
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        InspectContainerResponse response = mock(InspectContainerResponse.class);
+        HostConfig hostConfig = mock(HostConfig.class);
+        when(harness.dockerClient().inspectContainerCmd(anyString())).thenReturn(inspect);
+        when(inspect.exec()).thenReturn(response);
+        when(response.getHostConfig()).thenReturn(hostConfig);
+
+        when(hostConfig.getDeviceRequests()).thenReturn(List.of(new DeviceRequest().withDriver("cdi")
+                .withDeviceIds(List.of("nvidia.com/gpu=GPU-a", "nvidia.com/gpu=GPU-b"))));
+        assertEquals(Optional.of(List.of("nvidia.com/gpu=GPU-a", "nvidia.com/gpu=GPU-b")),
+                harness.manager().gpuDevicesOfContainer(instance));
+
+        // Given by count: the daemon chose the devices, and the request does not say which.
+        when(hostConfig.getDeviceRequests()).thenReturn(List.of(new DeviceRequest().withCount(1)));
+        assertEquals(Optional.empty(), harness.manager().gpuDevicesOfContainer(instance));
+
+        when(hostConfig.getDeviceRequests()).thenReturn(null);
+        assertEquals(Optional.of(List.of()), harness.manager().gpuDevicesOfContainer(instance));
+
+        when(inspect.exec()).thenThrow(new NotFoundException("no such container"));
+        assertEquals(Optional.of(List.of()), harness.manager().gpuDevicesOfContainer(instance));
+
+        // Unreachable is not the same as absent: the container may be there with its devices.
+        doThrow(new RuntimeException("daemon unreachable")).when(inspect).exec();
+        assertEquals(Optional.empty(), harness.manager().gpuDevicesOfContainer(instance));
     }
 
     @Test
@@ -3095,6 +4342,68 @@ class Ec2ContainerManagerTest {
     }
 
     @Test
+    void launchGpuInstanceTypeRequestsItsGpusOnTheContainer() throws Exception {
+        Ec2ContainerManager.containerBridgeIpAttempts = 1;
+        Ec2ContainerManager.containerBridgeIpPollMillis = 1;
+        LaunchHarness harness = launchHarness();
+        enableGpus(harness);
+
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        InspectContainerResponse inspectResponse = inspectResponse("172.18.0.12");
+        when(inspect.exec()).thenReturn(inspectResponse);
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+
+        Instance instance = instance("i-gpu");
+        instance.setInstanceType("g5.12xlarge");
+
+        harness.manager.launch(instance, "ubuntu:24.04", null, "us-west-2");
+        awaitUntil(() -> "running".equals(instance.getState().getName()), Duration.ofSeconds(2));
+
+        // The request is part of the container, so StartInstances and RebootInstances, which start
+        // the same container again, keep it.
+        verify(harness.builder).withGpuCount(4);
+    }
+
+    @Test
+    void launchGpuInstanceRequestsTheDevicesRunInstancesGaveIt() throws Exception {
+        Ec2ContainerManager.containerBridgeIpAttempts = 1;
+        Ec2ContainerManager.containerBridgeIpPollMillis = 1;
+        LaunchHarness harness = launchHarness();
+        enableGpus(harness, EmulatorConfig.GpuRequestMode.CDI, List.of("nvidia.com/gpu=0", "nvidia.com/gpu=1"));
+
+        InspectContainerCmd inspect = mock(InspectContainerCmd.class);
+        when(harness.dockerClient.inspectContainerCmd(TEST_CONTAINER_ID)).thenReturn(inspect);
+        InspectContainerResponse inspectResponse = inspectResponse("172.18.0.12");
+        when(inspect.exec()).thenReturn(inspectResponse);
+        harness.stubSuccessfulExecs(new CountDownLatch(0), new CountDownLatch(0));
+
+        Instance instance = instance("i-gpu-reserved");
+        instance.setInstanceType("g4dn.xlarge");
+        instance.setGpuDevices(List.of("nvidia.com/gpu=1"));
+
+        harness.manager.launch(instance, "ubuntu:24.04", null, "us-west-2");
+        awaitUntil(() -> "running".equals(instance.getState().getName()), Duration.ofSeconds(2));
+
+        // Not the first allowed device, which another instance may hold.
+        verify(harness.builder).withCdiDevices(List.of("nvidia.com/gpu=1"));
+    }
+
+    @Test
+    void gpuInstanceGivenNoDevicesAtLaunchFailsRatherThanChoosingSome() throws Exception {
+        LaunchHarness harness = launchHarness();
+        enableGpus(harness, EmulatorConfig.GpuRequestMode.CDI, List.of("nvidia.com/gpu=0"));
+
+        Instance instance = instance("i-gpu-unreserved");
+        instance.setInstanceType("g4dn.xlarge");
+
+        harness.manager.launch(instance, "ubuntu:24.04", null, "us-west-2");
+
+        awaitUntil(() -> "terminated".equals(instance.getState().getName()), Duration.ofSeconds(2));
+        verify(harness.lifecycleManager(), never()).create(any(ContainerSpec.class));
+    }
+
+    @Test
     void launchProducesContainerSpecWithCatalogMemoryAndCpuLimits() throws Exception {
         Ec2ContainerManager.containerBridgeIpAttempts = 1;
         Ec2ContainerManager.containerBridgeIpPollMillis = 1;
@@ -3134,6 +4443,7 @@ class Ec2ContainerManagerTest {
         ArgumentCaptor<ContainerSpec> specCaptor = ArgumentCaptor.forClass(ContainerSpec.class);
         when(lifecycleManager.create(specCaptor.capture())).thenReturn(TEST_CONTAINER_ID);
         when(lifecycleManager.isContainerRunning(TEST_CONTAINER_ID)).thenReturn(true);
+        resolvesImagesToThemselves(lifecycleManager);
 
         DockerClient dockerClient = mock(DockerClient.class);
         stubDockerPing(dockerClient, true);
@@ -3178,6 +4488,15 @@ class Ec2ContainerManagerTest {
     }
 
     /** Stubs the daemon reachability probe every launch makes before touching Docker. */
+    private static void enableGpus(LaunchHarness harness) {
+        enableGpus(harness, EmulatorConfig.GpuRequestMode.COUNT, null);
+    }
+
+    private static void enableGpus(LaunchHarness harness, EmulatorConfig.GpuRequestMode mode, List<String> devices) {
+        EmulatorConfig.GpuConfig gpu = GpuFixtures.gpu(mode, devices);
+        when(harness.config().services().ec2().gpu()).thenReturn(gpu);
+    }
+
     private static void stubDockerPing(DockerClient dockerClient, boolean reachable) {
         PingCmd ping = mock(PingCmd.class);
         when(dockerClient.pingCmd()).thenReturn(ping);
@@ -3192,11 +4511,13 @@ class Ec2ContainerManagerTest {
                                  DockerClient streamingDockerClient,
                                  Ec2MetadataServer metadataServer,
                                  ContainerLogStreamer logStreamer,
+                                 ContainerBuilder containerBuilder,
                                  ContainerBuilder.Builder builder,
                                  PortAllocator portAllocator,
                                  Ec2PortForwardManager portForwardManager,
                                  EmulatorConfig config,
                                  VpcNetworkManager vpcNetworkManager,
+                                 DockerHostResolver dockerHostResolver,
                                  List<String[]> executedCommands) {
         void stubSuccessfulExecs(CountDownLatch userDataStarted, CountDownLatch finishUserData) throws Exception {
             AtomicReference<String[]> currentCommand = new AtomicReference<>();
@@ -3218,7 +4539,7 @@ class Ec2ContainerManagerTest {
             });
             when(execCreate.exec()).thenAnswer(invocation -> {
                 String[] command = currentCommand.get();
-                if (command != null && command.length == 1 && "/var/lib/user-data.sh".equals(command[0])) {
+                if (command != null && isUserDataCommand(command)) {
                     return userDataExec;
                 }
                 return metadataExec;

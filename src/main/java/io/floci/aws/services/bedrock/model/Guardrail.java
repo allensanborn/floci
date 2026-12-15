@@ -1,7 +1,7 @@
 package io.floci.aws.services.bedrock.model;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Instant;
 import java.util.Map;
@@ -19,7 +19,7 @@ public class Guardrail {
     private String kmsKeyArn;
     private Instant createdAt;
     private Instant updatedAt;
-    private Map<String, String> tags;
+    private volatile Map<String, String> tags;
     private String accountId;
     private String resourcePolicy;
 

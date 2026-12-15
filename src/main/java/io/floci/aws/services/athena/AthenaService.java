@@ -1,6 +1,5 @@
 package io.floci.aws.services.athena;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -11,7 +10,6 @@ import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.athena.model.CreateWorkGroupConfigurationRequest;
 import io.floci.aws.services.athena.model.CreateWorkGroupRequest;
@@ -38,15 +36,14 @@ import io.floci.aws.services.glue.model.Database;
 import io.floci.aws.services.glue.model.Table;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3.model.S3Object;
+import io.floci.core.storage.StorageBackend;
 import io.smallrye.common.vertx.VertxContext;
 import io.vertx.core.Vertx;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
-import java.io.BufferedReader;
-import java.io.ByteArrayInputStream;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -75,6 +72,7 @@ public class AthenaService {
      */
     private static final Pattern DUCKDB_TIMESTAMP = Pattern.compile(
             "(\\d{4,}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2})(?:\\.(\\d+))?");
+    private static final String DUCKDB_UTC_OFFSET = "+00";
     public static final String DEFAULT_CATALOG = "AwsDataCatalog";
     private static final String DEFAULT_OUTPUT_BUCKET = "floci-athena-results";
     private static final String DEFAULT_WORKGROUP = "primary";
@@ -107,11 +105,26 @@ public class AthenaService {
     private static final Pattern RESULT_STATEMENT_PATTERN = Pattern.compile(
             "^(?:SELECT|WITH|SHOW|DESCRIBE|DESC|EXPLAIN|VALUES)\\b",
             Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    /**
+     * The writes to an Iceberg table the engine runs, by their first word, with the type floci-duck admits each as.
+     * The C API names no type for {@code MERGE INTO}, so floci-duck calls it {@code MERGE_INTO}. A {@code CREATE} is
+     * admitted only as a {@code CREATE TABLE AS} (see {@link #engineStatementTypes}).
+     */
+    private static final Map<String, String> ENGINE_STATEMENT_TYPES = Map.of(
+            "INSERT", "INSERT",
+            "UPDATE", "UPDATE",
+            "DELETE", "DELETE",
+            "MERGE", "MERGE_INTO");
+    private static final Pattern FIRST_WORD = Pattern.compile("^([A-Za-z]+)\\b");
 
     private final StorageBackend<String, QueryExecution> queryStore;
     private final StorageBackend<String, WorkGroup> workGroupStore;
     private final StorageBackend<String, DataCatalog> dataCatalogStore;
     private final StorageBackend<String, List<String>> resultColumnTypeStore;
+    // The Region each query execution was started in, by its id: the execution's own record is the API's shape, which
+    // carries none. Athena answers the execution in that Region alone, and IAM checks a request naming it on its
+    // workgroup there.
+    private final StorageBackend<String, String> queryRegionStore;
     private final FlociDuckClient duckClient;
     private final GlueService glueService;
     private final S3Service s3Service;
@@ -142,6 +155,8 @@ public class AthenaService {
                 new TypeReference<>() {});
         this.resultColumnTypeStore = storageFactory.create("athena", "query-result-column-types.json",
                 new TypeReference<>() {});
+        this.queryRegionStore = storageFactory.create("athena", "query-regions.json",
+                new TypeReference<>() {});
         this.duckClient = duckClient;
         this.glueService = glueService;
         this.s3Service = s3Service;
@@ -171,6 +186,9 @@ public class AthenaService {
                                       QueryExecutionContext context,
                                       ResultConfiguration resultConfiguration,
                                       List<String> executionParameters) {
+        // Athena looks the work group up before it reads the statement: a query with two statements in a work
+        // group that does not exist is refused for the work group.
+        WorkGroup queryWorkGroup = enabledWorkGroup(workGroup);
         // Athena takes one statement per query and rejects any other before an execution exists, with the
         // AthenaErrorCode its InvalidRequestException carries for malformed SQL. The engine would otherwise run
         // every statement of one that returns no rows, so a query that failed could still have written a table.
@@ -211,7 +229,7 @@ public class AthenaService {
         // directory prefix — the same key is written and returned to the client.
         // Statements that do not return rows must not be wrapped in a result COPY.
         String outputLocation = producesResultRows(query)
-                ? resolveOutputLocation(resultConfiguration, id)
+                ? resolveOutputLocation(queryWorkGroup, resultConfiguration, id)
                 : null;
         ResultConfiguration resolvedResult = outputLocation != null
                 ? new ResultConfiguration(outputLocation)
@@ -222,6 +240,11 @@ public class AthenaService {
             execution.setStatementType("DDL");
         }
         execution.getStatus().setState(QueryExecutionState.RUNNING);
+        // Recorded before the execution, so no lookup finds the execution without its Region.
+        String startedIn = regionResolver.getRegion();
+        if (startedIn != null) {
+            queryRegionStore.put(id, startedIn);
+        }
         queryStore.put(id, execution);
 
         if (hiveDdlStatement) {
@@ -322,7 +345,8 @@ public class AthenaService {
                         }
                         // floci-duck runs a query that returns rows as COPY (<query>) TO ... on one line, so a line
                         // comment ending the query would comment out the ) TO ... after it; a line break ends it.
-                        duckClient.execute(duckQuery + "\n", setupDdl, outputLocation, accountId);
+                        duckClient.execute(duckQuery + "\n", setupDdl, outputLocation, accountId,
+                                outputLocation != null ? List.of() : engineStatementTypes(duckQuery));
                         if (outputLocation != null) {
                             resultColumnTypeStore.put(id, describeColumnTypes(duckQuery, setupDdl, accountId));
                         }
@@ -361,10 +385,31 @@ public class AthenaService {
         }
     }
 
-    public QueryExecution getQueryExecution(String id) {
+    /** The stored query execution of the id; empty for one Athena holds none of. */
+    public Optional<QueryExecution> findQueryExecution(String id) {
+        return id == null ? Optional.empty() : queryStore.get(id);
+    }
+
+    /** The Region the query execution of the id was started in; empty for one whose Region Athena did not record. */
+    public Optional<String> findQueryExecutionRegion(String id) {
+        return id == null ? Optional.empty() : queryRegionStore.get(id);
+    }
+
+    /**
+     * The query execution of the id, as Athena answers a request sent to the Region: one started there, or one stored
+     * before Athena recorded each execution's Region, which it answers in every Region as it did then. AWS keeps query
+     * executions per account and Region, so one started in another Region is not found.
+     */
+    public QueryExecution getQueryExecution(String region, String id) {
         return queryStore.get(id)
+                .filter(execution -> answeredIn(id, region))
                 .orElseThrow(() -> new AwsException("InvalidRequestException",
-                        "Query execution not found: " + id, 400));
+                        "QueryExecution " + id + " was not found", 400));
+    }
+
+    /** Whether Athena answers the query execution of the id in the Region: started there, or in one it did not record. */
+    private boolean answeredIn(String id, String region) {
+        return queryRegionStore.get(id).map(startedIn -> startedIn.equals(region)).orElse(true);
     }
 
     public List<QueryExecution> listQueryExecutions() {
@@ -384,6 +429,7 @@ public class AthenaService {
         getWorkGroup(group, region);
         List<QueryExecution> executions = listQueryExecutions().stream()
                 .filter(execution -> group.equals(Objects.requireNonNullElse(execution.getWorkGroup(), DEFAULT_WORKGROUP)))
+                .filter(execution -> answeredIn(execution.getQueryExecutionId(), region))
                 .toList();
         int limit = maxResults == null || maxResults == 0 ? 50 : maxResults;
         return Pagination.paginate(executions, QueryExecution::getQueryExecutionId, limit, nextToken,
@@ -391,8 +437,8 @@ public class AthenaService {
                 token -> new AwsException("InvalidRequestException", "Invalid NextToken.", 400));
     }
 
-    public void stopQueryExecution(String id) {
-        QueryExecution execution = getQueryExecution(id);
+    public void stopQueryExecution(String region, String id) {
+        QueryExecution execution = getQueryExecution(region, id);
         synchronized (execution) {
             if (isTerminal(execution.getStatus().getState())) {
                 return;
@@ -567,7 +613,7 @@ public class AthenaService {
 
     public List<Map<String, Object>> listWorkGroups(String region) {
         List<Map<String, Object>> workGroups = new ArrayList<>();
-        workGroups.add(toWorkGroupDetail(primaryWorkGroup(region)));
+        workGroups.add(toWorkGroupSummary(primaryWorkGroup(region)));
         workGroups.addAll(workGroupStore.scan(k -> k.startsWith(region + ":")).stream()
                 .filter(workGroup -> !DEFAULT_WORKGROUP.equals(workGroup.getName()))
                 .sorted(Comparator.comparing(WorkGroup::getName))
@@ -712,11 +758,12 @@ public class AthenaService {
         return tableMetadata(catalog, database, glueService.getTable(database, tableName));
     }
 
-    public ResultSet getQueryResults(String id) {
-        QueryExecution execution = getQueryExecution(id);
+    public ResultSet getQueryResults(String region, String id) {
+        QueryExecution execution = getQueryExecution(region, id);
 
-        if (execution.getStatus().getState() != QueryExecutionState.SUCCEEDED) {
-            throw new AwsException("InvalidRequestException", "Query has not succeeded yet", 400);
+        QueryExecutionState state = execution.getStatus().getState();
+        if (state != QueryExecutionState.SUCCEEDED) {
+            throw new AwsException("InvalidRequestException", unreadResults(state), 400);
         }
 
         // DDL rows (SHOW PARTITIONS) come from the Glue catalog, not the query engine, so mock mode keeps them.
@@ -728,6 +775,19 @@ public class AthenaService {
 
         List<String> columnTypes = resultColumnTypeStore.get(id).orElse(List.of());
         return readResultsFromS3(execution.getResultConfiguration().getOutputLocation(), id, columnTypes);
+    }
+
+    /**
+     * Why Athena refuses the results of a query in the state, which is not {@code SUCCEEDED}, as AWS words it: one still
+     * queued or running has not finished, a failed one did not finish successfully, and a cancelled one has none.
+     */
+    private static String unreadResults(QueryExecutionState state) {
+        return switch (state) {
+            case QUEUED, RUNNING -> "Query has not yet finished. Current state: " + state.name();
+            case FAILED -> "Query did not finish successfully. Final query state: " + state.name();
+            case CANCELLED -> "Could not find results";
+            case SUCCEEDED -> throw new IllegalStateException("a succeeded query's results are read, not refused");
+        };
     }
 
     // ── private helpers ───────────────────────────────────────────────────────
@@ -792,11 +852,42 @@ public class AthenaService {
         return RESULT_STATEMENT_PATTERN.matcher(statementText(query)).find();
     }
 
+    /**
+     * The type floci-duck has to admit {@code statement} as, when it returns no rows and so runs on its own rather than
+     * inside a result {@code COPY}: none for a statement of another kind, which floci-duck then admits only as a
+     * {@code SELECT} and otherwise refuses, failing the query.
+     */
+    static List<String> engineStatementTypes(String statement) {
+        String text = statementText(statement);
+        Matcher word = FIRST_WORD.matcher(text);
+        if (!word.find()) {
+            return List.of();
+        }
+        String first = word.group(1).toUpperCase(Locale.ROOT);
+        if (first.equals("CREATE")) {
+            // Only a CREATE TABLE AS reaches the engine as Athena SQL; any other CREATE (a schema, a macro, a
+            // secret) is DuckDB's own and stays refused.
+            return AthenaHiveDdl.isCreateTableAs(text) ? List.of("CREATE") : List.of();
+        }
+        String type = ENGINE_STATEMENT_TYPES.get(first);
+        return type == null ? List.of() : List.of(type);
+    }
+
+    private static int lineEnd(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n' || text.charAt(i) == '\r') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private static String statementText(String query) {
         String statement = query == null ? "" : query.stripLeading();
         while (true) {
             if (statement.startsWith("--")) {
-                int lineEnd = statement.indexOf('\n');
+                // A line comment ends at a carriage return as at a line feed, in Trino as in DuckDB.
+                int lineEnd = lineEnd(statement);
                 statement = lineEnd >= 0 ? statement.substring(lineEnd + 1).stripLeading() : "";
                 continue;
             }
@@ -904,11 +995,50 @@ public class AthenaService {
                                      String location, Map<String, String> properties) {
     }
 
-    private String resolveOutputLocation(ResultConfiguration rc, String queryId) {
-        String base = (rc != null && rc.getOutputLocation() != null && !rc.getOutputLocation().isBlank())
-                ? rc.getOutputLocation()
+    /**
+     * The work group a query runs in, {@code primary} when the request names none. Athena refuses a query in a
+     * work group that does not exist or is disabled, and does not name the one it could not find.
+     */
+    private WorkGroup enabledWorkGroup(String name) {
+        String region = regionResolver.getRegion();
+        WorkGroup workGroup = name == null || name.isBlank() || DEFAULT_WORKGROUP.equals(name)
+                ? primaryWorkGroup(region)
+                : workGroupStore.get(workGroupKey(region, name))
+                        .orElseThrow(() -> new AwsException("InvalidRequestException", "WorkGroup is not found.",
+                                400, Map.of("AthenaErrorCode", "INVALID_INPUT")));
+        if ("DISABLED".equals(workGroup.getState())) {
+            throw new AwsException("InvalidRequestException", "WorkGroup " + workGroup.getName() + " is disabled.",
+                    400, Map.of("AthenaErrorCode", "INVALID_INPUT"));
+        }
+        return workGroup;
+    }
+
+    /**
+     * Where a query's result is written: the query's own location, else its work group's, and the work group's
+     * first when it enforces its configuration.
+     *
+     * <p>Athena refuses a query that has a location in neither; Floci writes it to a bucket of its own, so a
+     * query needs no setup.
+     *
+     * <p>Synchronized with {@link #updateWorkGroup}, which changes the location and the enforce flag in place:
+     * a read between the two would pair one configuration's location with the other's flag.
+     */
+    private synchronized String resolveOutputLocation(WorkGroup workGroup, ResultConfiguration rc, String queryId) {
+        String queryLocation = outputLocation(rc);
+        WorkGroupConfiguration configuration = workGroup.getConfiguration();
+        String workGroupLocation = configuration == null ? null : outputLocation(configuration.getResultConfiguration());
+        boolean enforced = configuration != null
+                && Boolean.TRUE.equals(configuration.getEnforceWorkGroupConfiguration());
+        String base = enforced && workGroupLocation != null ? workGroupLocation
+                : queryLocation != null ? queryLocation
+                : workGroupLocation != null ? workGroupLocation
                 : "s3://" + DEFAULT_OUTPUT_BUCKET + "/results/";
         return base.endsWith("/") ? base + queryId + ".csv" : base + "/" + queryId + ".csv";
+    }
+
+    private static String outputLocation(ResultConfiguration rc) {
+        return rc == null || rc.getOutputLocation() == null || rc.getOutputLocation().isBlank()
+                ? null : rc.getOutputLocation();
     }
 
     private WorkGroupConfiguration normalizeWorkGroupConfiguration(CreateWorkGroupConfigurationRequest configuration) {
@@ -1091,6 +1221,15 @@ public class AthenaService {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("Name", workGroup.getName());
         result.put("State", workGroup.getState());
+        // AWS lists a work group that has no description with an empty one.
+        result.put("Description", workGroup.getDescription() == null ? "" : workGroup.getDescription());
+        if (workGroup.getCreationTime() != null) {
+            result.put("CreationTime", workGroup.getCreationTime().getEpochSecond());
+        }
+        WorkGroupConfiguration configuration = workGroup.getConfiguration();
+        result.put("EngineVersion", configuration == null || configuration.getEngineVersion() == null
+                ? defaultEngineVersion()
+                : configuration.getEngineVersion());
         return result;
     }
 
@@ -1442,37 +1581,28 @@ public class AthenaService {
     }
 
     private ResultSet parseCsv(byte[] data, List<String> columnTypes) {
-        List<ResultSet.Row> rows = new ArrayList<>();
-        List<ResultSet.ColumnInfo> columns = new ArrayList<>();
-
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(new ByteArrayInputStream(data), StandardCharsets.UTF_8))) {
-
-            String headerLine = reader.readLine();
-            if (headerLine == null) {
-                return emptyResultSet();
-            }
-
-            String[] headers = CsvParser.parseLine(headerLine).toArray(String[]::new);
-            List<String> athenaTypes = new ArrayList<>();
-            for (int i = 0; i < headers.length; i++) {
-                ResultSet.ColumnInfo column = columnInfo(headers[i],
-                        i < columnTypes.size() ? columnTypes.get(i) : "VARCHAR");
-                columns.add(column);
-                athenaTypes.add(column.getType());
-            }
-
-            // Header row is included in GetQueryResults per AWS spec
-            rows.add(toRow(headers, List.of()));
-
-            String line;
-            while ((line = reader.readLine()) != null) {
-                rows.add(toRow(CsvParser.parseLine(line).toArray(String[]::new), athenaTypes));
-            }
-        } catch (Exception e) {
-            LOG.debugv("CSV parse error: {0}", e.getMessage());
+        List<List<String>> records = CsvParser.parseRecordsWithNulls(new String(data, StandardCharsets.UTF_8));
+        if (records.isEmpty()) {
+            return emptyResultSet();
         }
 
+        List<ResultSet.Row> rows = new ArrayList<>();
+        List<ResultSet.ColumnInfo> columns = new ArrayList<>();
+        String[] headers = records.getFirst().toArray(String[]::new);
+        List<String> athenaTypes = new ArrayList<>();
+        for (int i = 0; i < headers.length; i++) {
+            ResultSet.ColumnInfo column = columnInfo(headers[i],
+                    i < columnTypes.size() ? columnTypes.get(i) : "VARCHAR");
+            columns.add(column);
+            athenaTypes.add(column.getType());
+        }
+
+        // Header row is included in GetQueryResults per AWS spec
+        rows.add(toRow(headers, List.of()));
+
+        for (List<String> values : records.subList(1, records.size())) {
+            rows.add(toRow(values.toArray(String[]::new), athenaTypes));
+        }
         return new ResultSet(rows, new ResultSet.ResultSetMetadata(columns));
     }
 
@@ -1521,7 +1651,11 @@ public class AthenaService {
         List<ResultSet.Datum> data = new ArrayList<>();
         for (int i = 0; i < values.length; i++) {
             String type = i < athenaTypes.size() ? athenaTypes.get(i) : "varchar";
-            data.add(new ResultSet.Datum("timestamp".equals(type) ? athenaTimestamp(values[i]) : values[i]));
+            data.add(new ResultSet.Datum(switch (type) {
+                case "timestamp" -> athenaTimestamp(values[i]);
+                case "timestamp with time zone" -> athenaTimestampWithTimeZone(values[i]);
+                default -> values[i];
+            }));
         }
         return new ResultSet.Row(data);
     }
@@ -1554,6 +1688,24 @@ public class AthenaService {
         return fraction.length() >= 3
                 ? value
                 : timestamp.group(1) + "." + fraction + "000".substring(fraction.length());
+    }
+
+    /**
+     * A {@code timestamp with time zone} value as Athena renders it: the time as {@link #athenaTimestamp}
+     * pads it, then the zone, {@code 2026-03-14 09:30:00.000 UTC}.
+     *
+     * <p>DuckDB writes the session's offset, {@code 2026-03-14 09:30:00+00}. A query's session is pinned to
+     * UTC, Athena's own zone ({@link TrinoSqlCompatibility#FUNCTION_MACROS}), so that is the only offset
+     * rendered; a value with another one keeps DuckDB's form. Trino renders a value in the zone it was written with, which
+     * DuckDB's type does not keep, so a value Athena shows as {@code 17:22:50.000 +09:00} is shown here
+     * as the same instant in UTC.
+     */
+    static String athenaTimestampWithTimeZone(String value) {
+        if (value == null || !value.endsWith(DUCKDB_UTC_OFFSET)) {
+            return value;
+        }
+        String time = value.substring(0, value.length() - DUCKDB_UTC_OFFSET.length());
+        return DUCKDB_TIMESTAMP.matcher(time).matches() ? athenaTimestamp(time) + " UTC" : value;
     }
 
     private String extractBucket(String s3Path) {

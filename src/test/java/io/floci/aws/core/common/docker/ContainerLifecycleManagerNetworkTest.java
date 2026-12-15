@@ -1,6 +1,5 @@
 package io.floci.aws.core.common.docker;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.ConnectToNetworkCmd;
 import com.github.dockerjava.api.command.CreateContainerCmd;
@@ -24,12 +23,14 @@ import com.github.dockerjava.api.model.Network;
 import com.github.dockerjava.api.model.NetworkSettings;
 import com.github.dockerjava.api.model.Ports;
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.EndpointInfo;
-import io.floci.aws.services.lambda.launcher.ImageCacheService;
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -60,6 +61,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
+@ResourceLock(ParallelLocks.PORTS)
 class ContainerLifecycleManagerNetworkTest {
 
     private static final String LINK_LOCAL_IP = "169.254.170.31";
@@ -115,8 +117,18 @@ class ContainerLifecycleManagerNetworkTest {
         order.verify(connectCmd).exec();
         ArgumentCaptor<ContainerNetwork> endpoint = ArgumentCaptor.forClass(ContainerNetwork.class);
         verify(connectCmd).withContainerNetwork(endpoint.capture());
-        String serialized = new ObjectMapper().writeValueAsString(endpoint.getValue());
+        String serialized = JacksonConfig.jsonMapper().writeValueAsString(endpoint.getValue());
         assertTrue(serialized.contains("\"LinkLocalIPs\":[\"" + LINK_LOCAL_IP + "\"]"), serialized);
+    }
+
+    @Test
+    void createKeepsTheAliasOfTheContainersDnsNameOnTheEndpointItReconnects() {
+        manager().create(specWithLinkLocalIpAndDnsName("ip-10-1-0-1.ec2.internal"));
+
+        // Docker drops the alias the container was created with as it leaves the network.
+        ArgumentCaptor<ContainerNetwork> endpoint = ArgumentCaptor.forClass(ContainerNetwork.class);
+        verify(connectCmd).withContainerNetwork(endpoint.capture());
+        assertEquals(List.of("ip-10-1-0-1.ec2.internal"), endpoint.getValue().getAliases());
     }
 
     @Test
@@ -303,6 +315,40 @@ class ContainerLifecycleManagerNetworkTest {
         verify(connectCmd, never()).exec();
     }
 
+    /**
+     * Docker refuses an exposed port together with container:<id> network mode, "conflicting
+     * options: port exposing and the container type network mode", which is how a sidecar built
+     * with a dynamic port failed to start inside another container's namespace. No namespace
+     * mode gives the container an endpoint of its own, so none of them takes an exposed port.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"host", "none", "container:sibling"})
+    void createDeclaresNoExposedPortInANamespaceNetworkMode(String networkMode) {
+        manager().create(spec(networkMode, Map.of(8180, 0), List.of(8180)));
+
+        verify(createCmd, never()).withExposedPorts(any(ExposedPort[].class));
+        assertNull(createdHostConfig().getPortBindings());
+    }
+
+    @Test
+    void createAndStartStillAnswersTheEndpointOfAPortItDidNotExposeInANamespace() {
+        when(containerDetector.isRunningInContainer()).thenReturn(true);
+        when(dockerClient.startContainerCmd("container-id")).thenReturn(mock(StartContainerCmd.class));
+        when(inspectOf("container-id").getHostConfig())
+                .thenReturn(HostConfig.newHostConfig().withNetworkMode("container:sibling-id"));
+        InspectContainerResponse owner = inspectOf("sibling-id");
+        NetworkSettings ownerNetworks = mock(NetworkSettings.class);
+        when(owner.getHostConfig()).thenReturn(HostConfig.newHostConfig().withNetworkMode("bridge"));
+        when(owner.getNetworkSettings()).thenReturn(ownerNetworks);
+        when(ownerNetworks.getNetworks())
+                .thenReturn(Map.of("bridge", new ContainerNetwork().withIpv4Address("172.17.0.7")));
+
+        ContainerInfo info = manager().createAndStart(spec("container:sibling", Map.of(8180, 0), List.of(8180)));
+
+        verify(createCmd, never()).withExposedPorts(any(ExposedPort[].class));
+        assertEquals(new EndpointInfo("172.17.0.7", 8180), info.getEndpoint(8180));
+    }
+
     @Test
     void createPublishesNoDynamicPortOnHostNetwork() {
         manager().create(spec("host", Map.of(9200, 0), List.of()));
@@ -322,6 +368,21 @@ class ContainerLifecycleManagerNetworkTest {
         ContainerInfo info = manager().createAndStart(spec(null, Map.of(5432, 0), List.of(5432)));
 
         assertEquals(new EndpointInfo("localhost", 55037), info.getEndpoint(5432));
+    }
+
+    // Catches: a native Floci dialing localhost for a port bound on one LAN address, where nothing answers.
+    @Test
+    void createAndStartDialsAPortPublishedOnOneAddressAtThatAddress() {
+        when(dockerClient.startContainerCmd("container-id")).thenReturn(mock(StartContainerCmd.class));
+        Ports published = new Ports();
+        published.bind(ExposedPort.tcp(5432), Ports.Binding.bindIpAndPort("192.168.1.20", 55037));
+        NetworkSettings networks = mock(NetworkSettings.class);
+        when(networks.getPorts()).thenReturn(published);
+        when(inspectOf("container-id").getNetworkSettings()).thenReturn(networks);
+
+        ContainerInfo info = manager().createAndStart(spec(null, Map.of(5432, 0), List.of(5432)));
+
+        assertEquals(new EndpointInfo("192.168.1.20", 55037), info.getEndpoint(5432));
     }
 
     @Test
@@ -623,6 +684,15 @@ class ContainerLifecycleManagerNetworkTest {
                 List.of(), "test-network", List.of(), List.of(), List.of(), List.of(), Map.of(), null,
                 false, null, List.of(), null, null, List.of(), List.of(), null, null, false,
                 List.of(LINK_LOCAL_IP), Map.of(), false);
+    }
+
+    // A container on test-network at a link-local address, named dnsName there.
+    private static ContainerSpec specWithLinkLocalIpAndDnsName(String dnsName) {
+        return new ContainerSpec(
+                "busybox:stable", null, List.of(), null, null, null, Map.of(), List.of(),
+                List.of(), "test-network", List.of(), List.of(), List.of(), List.of(), Map.of(), null,
+                false, null, List.of(), null, null, List.of(), List.of(), null, null, false,
+                List.of(LINK_LOCAL_IP), Map.of(), false, LinuxOptions.NONE, false, dnsName, List.of());
     }
 
     // A container on test-network that joins network too.

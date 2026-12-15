@@ -1,9 +1,13 @@
 package io.floci.aws.core.common;
 
 import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriBuilder;
+import jakarta.ws.rs.core.UriInfo;
 
+import java.net.URI;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -88,6 +92,16 @@ public final class SignedServiceRoute {
     }
 
     /**
+     * {@link #signingService(ContainerRequestContext)} for a resource method, from its headers and URI: how a
+     * controller serving one path for two signing names tells their requests apart.
+     */
+    public static Optional<String> signingService(HttpHeaders headers, UriInfo uriInfo) {
+        return SigV4CredentialScope.serviceName(headers.getHeaderString(HttpHeaders.AUTHORIZATION))
+                .or(() -> SigV4CredentialScope.serviceNameFromCredential(
+                        uriInfo.getQueryParameters().getFirst("X-Amz-Credential")));
+    }
+
+    /**
      * The internal prefix a request was routed under, as {@link #apply} recorded it: empty for a
      * request no route moved onto one or sent to one.
      */
@@ -111,8 +125,9 @@ public final class SignedServiceRoute {
         if (!publicPaths.test(normalizedPath) || !signedForService(ctx)) {
             return;
         }
-        ctx.setRequestUri(ctx.getUriInfo().getRequestUriBuilder()
-                .replacePath(internalPrefix + normalizedPath)
+        URI requestUri = ctx.getUriInfo().getRequestUri();
+        RequestUriRewrite.apply(ctx, UriBuilder.fromUri(requestUri)
+                .replacePath(internalPrefix + requestUri.getRawPath())
                 .build());
         ctx.setProperty(INTERNAL_PREFIX_PROPERTY, internalPrefix);
     }

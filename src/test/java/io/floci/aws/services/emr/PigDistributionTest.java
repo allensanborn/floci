@@ -1,6 +1,7 @@
 package io.floci.aws.services.emr;
 
 import com.sun.net.httpserver.HttpServer;
+import io.floci.aws.testing.ParallelLocks;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
@@ -8,6 +9,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -36,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class PigDistributionTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
@@ -158,8 +162,8 @@ class PigDistributionTest {
     }
 
     @Test
-    void theImagesNameHoldsTheDistributionsChecksum() {
-        assertEquals("pig " + "a".repeat(64),
+    void theImagesNameHoldsTheDistributionsChecksumAndThePigEnvFlociWrites() {
+        assertEquals("pig " + "a".repeat(64) + " {conf/pig-env.sh=" + PigDistribution.ENVIRONMENT + "}",
                 new PigDistribution(List.of("https://downloads.example/pig.tar.gz"), "A".repeat(64), TIMEOUT, TIMEOUT,
                         downloads).identity());
     }

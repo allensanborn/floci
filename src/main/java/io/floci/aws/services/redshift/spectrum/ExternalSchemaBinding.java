@@ -7,17 +7,15 @@ public record ExternalSchemaBinding(String accountId, String clusterKey, String 
                                    String schemaName, String glueDatabase, String iamRoleArn)
         implements SchemaBinding {
     public ExternalSchemaBinding {
-        require(accountId, "accountId");
-        require(clusterKey, "clusterKey");
-        require(databaseName, "databaseName");
-        require(schemaName, "schemaName");
-        require(glueDatabase, "glueDatabase");
-        require(iamRoleArn, "iamRoleArn");
+        SchemaBinding.require(accountId, "accountId");
+        SchemaBinding.require(clusterKey, "clusterKey");
+        SchemaBinding.require(databaseName, "databaseName");
+        SchemaBinding.require(schemaName, "schemaName");
+        SchemaBinding.require(glueDatabase, "glueDatabase");
+        SchemaBinding.require(iamRoleArn, "iamRoleArn");
     }
 
-    private static void require(String value, String field) {
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException(field + " is required");
-        }
+    public ExternalSchemaBinding withDatabaseName(String newDatabaseName) {
+        return new ExternalSchemaBinding(accountId, clusterKey, newDatabaseName, schemaName, glueDatabase, iamRoleArn);
     }
 }

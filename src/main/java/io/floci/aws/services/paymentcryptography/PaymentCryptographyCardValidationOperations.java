@@ -1,11 +1,12 @@
 package io.floci.aws.services.paymentcryptography;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.paymentcryptography.crypto.CvvCrypto;
 import io.floci.aws.services.paymentcryptography.model.PaymentCryptographyKey;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import tools.jackson.databind.JsonNode;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -66,13 +67,13 @@ public class PaymentCryptographyCardValidationOperations {
         String keyIdentifier = text(request, "KeyIdentifier");
         String pan = text(request, "PrimaryAccountNumber");
         Integer validationDataLength = request.hasNonNull("ValidationDataLength")
-                ? request.path("ValidationDataLength").asInt()
+                ? JsonNodes.asInt(request.path("ValidationDataLength"), 0)
                 : null;
         int length = validationDataLength == null ? DEFAULT_VALIDATION_DATA_LENGTH
                 : validationDataLength;
         CardAttrs attrs = resolveCardAttrs(request.get("GenerationAttributes"));
 
-        PaymentCryptographyKey key = requiredKey(keyIdentifier, region);
+        PaymentCryptographyKey key = PaymentCryptographyKeyRules.requiredKey(service, keyIdentifier, region);
         requireKeyForVariant(key, attrs.variant, "Generate");
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -95,7 +96,7 @@ public class PaymentCryptographyCardValidationOperations {
         int length = validationData.length();
         CardAttrs attrs = resolveCardAttrs(request.get("VerificationAttributes"));
 
-        PaymentCryptographyKey key = requiredKey(keyIdentifier, region);
+        PaymentCryptographyKey key = PaymentCryptographyKeyRules.requiredKey(service, keyIdentifier, region);
         requireKeyForVariant(key, attrs.variant, "Verify");
 
         String computed = computeValue(pan, attrs, key, length);
@@ -222,15 +223,6 @@ public class PaymentCryptographyCardValidationOperations {
                         + "(only CardVerificationValue1/CardVerificationValue2"
                         + "/DynamicCardVerificationValue/DynamicCardVerificationCode)");
         }
-    }
-
-    private PaymentCryptographyKey requiredKey(String identifier, String region) {
-        PaymentCryptographyKey key = service.findKey(region, identifier);
-        if (key == null) {
-            throw new AwsException("ResourceNotFoundException", "Key not found: " + identifier, 404);
-        }
-        PaymentCryptographyKeyRules.requireEnabled(key);
-        return key;
     }
 
     /**

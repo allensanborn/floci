@@ -28,6 +28,15 @@
     "ResourceId",
     "HttpMethod"
   ],
+  "AWS::ApiGateway::Model": [
+    "ContentType",
+    "Name",
+    "RestApiId"
+  ],
+  "AWS::ApiGateway::RequestValidator": [
+    "Name",
+    "RestApiId"
+  ],
   "AWS::ApiGateway::Resource": [
     "PathPart",
     "ParentId",
@@ -177,7 +186,8 @@
     "EncryptionKeyArn"
   ],
   "AWS::BedrockAgentCore::Runtime": [
-    "AgentRuntimeName"
+    "AgentRuntimeName",
+    "CpuConfigurations"
   ],
   "AWS::BedrockAgentCore::RuntimeEndpoint": [
     "AgentRuntimeId",
@@ -189,7 +199,9 @@
     "KeyAlgorithm",
     "DomainName",
     "CertificateAuthorityArn",
-    "CertificateExport"
+    "CertificateExport",
+    "RootHierarchyType",
+    "CertificateUsage"
   ],
   "AWS::CloudFormation::CustomResource": [
     "ServiceToken"
@@ -198,8 +210,16 @@
     "PermissionModel",
     "StackSetName"
   ],
+  "AWS::CloudFormation::WaitCondition": [],
+  "AWS::CloudFormation::WaitConditionHandle": [],
   "AWS::CloudFront::CachePolicy": [],
+  "AWS::CloudFront::ConnectionGroup": [
+    "Name"
+  ],
   "AWS::CloudFront::Distribution": [],
+  "AWS::CloudFront::DistributionTenant": [
+    "Name"
+  ],
   "AWS::CloudFront::Function": [
     "Name"
   ],
@@ -220,8 +240,27 @@
   "AWS::CloudWatch::Dashboard": [
     "DashboardName"
   ],
+  "AWS::CloudWatch::OTelEnrichment": [],
+  "AWS::CloudWatch::ResourceMetricsConfiguration": [
+    "ResourceArn"
+  ],
   "AWS::CodeBuild::Project": [
     "Name"
+  ],
+  "AWS::CodeDeploy::Application": [
+    "ApplicationName",
+    "ComputePlatform"
+  ],
+  "AWS::CodeDeploy::DeploymentConfig": [
+    "DeploymentConfigName",
+    "MinimumHealthyHosts",
+    "ComputePlatform",
+    "ZonalConfig",
+    "TrafficRoutingConfig"
+  ],
+  "AWS::CodeDeploy::DeploymentGroup": [
+    "DeploymentGroupName",
+    "ApplicationName"
   ],
   "AWS::CodePipeline::CustomActionType": [
     "Category",
@@ -278,7 +317,9 @@
   "AWS::Config::ConfigRule": [
     "ConfigRuleName"
   ],
-  "AWS::DSQL::Cluster": [],
+  "AWS::DSQL::Cluster": [
+    "Source"
+  ],
   "AWS::DynamoDB::GlobalTable": [
     "TableName"
   ],
@@ -291,6 +332,9 @@
     "TransferAddress",
     "IpamPoolId",
     "Address"
+  ],
+  "AWS::EC2::EgressOnlyInternetGateway": [
+    "VpcId"
   ],
   "AWS::EC2::FlowLog": [
     "DeliverCrossAccountRole",
@@ -308,6 +352,7 @@
   ],
   "AWS::EC2::Instance": [
     "AvailabilityZone",
+    "AvailabilityZoneId",
     "CpuOptions",
     "ElasticGpuSpecifications",
     "ElasticInferenceAccelerators",
@@ -522,6 +567,87 @@
     "AmiType",
     "Subnets"
   ],
+  "AWS::EMR::Cluster": [
+    "Steps",
+    "EbsRootVolumeSize",
+    "SecurityConfiguration",
+    "ScaleDownBehavior",
+    "ReleaseLabel",
+    "KerberosAttributes",
+    "ServiceRole",
+    "LogEncryptionKmsKeyId",
+    "Name",
+    "JobFlowRole",
+    "LogUri",
+    "AdditionalInfo",
+    "Applications",
+    "AutoScalingRole",
+    "BootstrapActions",
+    "Configurations",
+    "CustomAmiId",
+    "OSReleaseLabel",
+    "EbsRootVolumeIops",
+    "EbsRootVolumeThroughput",
+    "PlacementGroupConfigs",
+    "MonitoringConfiguration",
+    "SessionEnabled"
+  ],
+  "AWS::EMR::InstanceFleetConfig": [
+    "Name",
+    "LaunchSpecifications",
+    "ClusterId",
+    "InstanceFleetType"
+  ],
+  "AWS::EMR::InstanceGroupConfig": [
+    "InstanceRole",
+    "JobFlowId",
+    "Name",
+    "InstanceType",
+    "CustomAmiId",
+    "Configurations",
+    "EbsConfiguration",
+    "Market",
+    "BidPrice"
+  ],
+  "AWS::EMR::SecurityConfiguration": [
+    "Name",
+    "SecurityConfiguration"
+  ],
+  "AWS::EMR::Step": [
+    "JobFlowId",
+    "HadoopJarStep",
+    "Name",
+    "ActionOnFailure",
+    "LogUri",
+    "EncryptionKeyArn"
+  ],
+  "AWS::EMR::Studio": [
+    "AuthMode",
+    "EngineSecurityGroupId",
+    "ServiceRole",
+    "UserRole",
+    "VpcId",
+    "WorkspaceSecurityGroupId",
+    "TrustedIdentityPropagationEnabled",
+    "IdcUserAssignment",
+    "IdcInstanceArn",
+    "EncryptionKeyArn"
+  ],
+  "AWS::EMR::StudioSessionMapping": [
+    "StudioId",
+    "IdentityType",
+    "IdentityName"
+  ],
+  "AWS::EMRContainers::VirtualCluster": [
+    "ContainerProvider",
+    "Name",
+    "SecurityConfigurationId",
+    "SessionEnabled"
+  ],
+  "AWS::EMRServerless::Application": [
+    "Name",
+    "Type"
+  ],
   "AWS::ElastiCache::CacheCluster": [
     "Port",
     "SnapshotArns",
@@ -591,6 +717,9 @@
   "AWS::Events::Archive": [
     "ArchiveName",
     "SourceArn"
+  ],
+  "AWS::Events::Connection": [
+    "Name"
   ],
   "AWS::Events::EventBus": [
     "Name"
@@ -758,6 +887,9 @@
     "FilterName",
     "LogGroupName"
   ],
+  "AWS::ObservabilityAdmin::TelemetryEnrichment": [
+    "Scope"
+  ],
   "AWS::Organizations::Account": [],
   "AWS::Organizations::Organization": [],
   "AWS::Organizations::OrganizationalUnit": [
@@ -874,7 +1006,8 @@
   "AWS::Route53::HealthCheck": [
     "HealthCheckConfig/Type",
     "HealthCheckConfig/MeasureLatency",
-    "HealthCheckConfig/RequestInterval"
+    "HealthCheckConfig/RequestInterval",
+    "HealthCheckConfig/EndpointType"
   ],
   "AWS::Route53::HostedZone": [
     "Name",
@@ -902,7 +1035,7 @@
     "DistanceMetric",
     "EncryptionConfiguration",
     "IndexName",
-    "MetadataConfiguration",
+    "MetadataConfiguration/NonFilterableMetadataKeys",
     "VectorBucketArn",
     "VectorBucketName"
   ],
@@ -941,6 +1074,7 @@
   "AWS::SSM::Parameter": [
     "Name"
   ],
+  "AWS::SSO::Instance": [],
   "AWS::Scheduler::Schedule": [
     "Name"
   ],
@@ -984,6 +1118,13 @@
   "AWS::Transfer::User": [
     "ServerId",
     "UserName"
+  ],
+  "AWS::VerifiedPermissions::Policy": [
+    "PolicyStoreId"
+  ],
+  "AWS::VerifiedPermissions::PolicyStore": [],
+  "AWS::VerifiedPermissions::PolicyTemplate": [
+    "PolicyStoreId"
   ],
   "AWS::WAFv2::IPSet": [
     "Name",

@@ -3,11 +3,15 @@ package io.floci.aws.services.cognito;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsRegions;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.storage.InMemoryStorage;
 import io.floci.aws.services.acm.AcmService;
 import io.floci.aws.services.cognito.model.UserPoolDomain;
+import io.floci.aws.testing.ParallelLocks;
+import io.floci.core.storage.InMemoryStorage;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Map;
@@ -19,14 +23,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 /**
- * User pool custom domains are not available in AWS GovCloud (US) or in the AWS European Sovereign
- * Cloud, so one cannot be created or configured there, while a prefix domain works in every
- * partition that has user pools.
+ * User pool custom domains are not available in AWS GovCloud (US), the AWS European Sovereign
+ * Cloud or the China Regions, so one cannot be created or configured there, while a prefix domain
+ * works in every partition.
  */
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class CognitoCustomDomainPartitionTest {
 
     private static final String ACCOUNT = "000000000000";
@@ -56,8 +66,8 @@ class CognitoCustomDomainPartitionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"us-gov-west-1", "us-gov-east-1", "eusc-de-east-1"})
-    void aCustomDomainIsRefusedInGovCloudAndEusc(String region) {
+    @ValueSource(strings = {"us-gov-west-1", "us-gov-east-1", "eusc-de-east-1", "cn-north-1", "cn-northwest-1"})
+    void aCustomDomainIsRefusedInGovCloudEuscAndChina(String region) {
         CognitoService service = serviceIn(region);
         String poolId = createPool(service, region);
 
@@ -71,8 +81,8 @@ class CognitoCustomDomainPartitionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"us-gov-west-1", "us-gov-east-1", "eusc-de-east-1"})
-    void aPrefixDomainCannotBeGivenACustomDomainConfigInGovCloudOrEusc(String region) {
+    @ValueSource(strings = {"us-gov-west-1", "us-gov-east-1", "eusc-de-east-1", "cn-north-1"})
+    void aPrefixDomainCannotBeGivenACustomDomainConfigInGovCloudEuscOrChina(String region) {
         CognitoService service = serviceIn(region);
         String poolId = createPool(service, region);
         service.createUserPoolDomain("only-prefix", poolId, null, null);
@@ -85,7 +95,7 @@ class CognitoCustomDomainPartitionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"us-east-1", "us-gov-west-1", "us-gov-east-1", "eusc-de-east-1"})
+    @ValueSource(strings = {"us-east-1", "us-gov-west-1", "us-gov-east-1", "eusc-de-east-1", "cn-north-1"})
     void aPrefixDomainIsAcceptedAndUpdatedInEveryPartition(String region) {
         CognitoService service = serviceIn(region);
         String poolId = createPool(service, region);
@@ -112,16 +122,49 @@ class CognitoCustomDomainPartitionTest {
         assertEquals(replacement.get("CertificateArn"), updated.getCertificateArn());
     }
 
-    @Test
-    void aCustomDomainInChinaIsServedFromTheChinaCloudFrontSuffix() {
-        CognitoService service = serviceIn("cn-north-1");
-        String poolId = createPool(service, "cn-north-1");
-        Map<String, Object> certificate =
-                Map.of("CertificateArn", "arn:aws-cn:acm:us-east-1:" + ACCOUNT + ":certificate/abc");
+    /**
+     * The certificate of a custom domain lives in the global Region of the pool's partition, wherever
+     * in the partition the pool is: us-east-1 in aws, us-iso-east-1 in aws-iso, the one partition
+     * besides the commercial one where Floci serves custom domains and CloudFront's Region differs
+     * from us-east-1.
+     */
+    @ParameterizedTest
+    @CsvSource({
+            "us-east-1,     arn:aws:acm:us-east-1:000000000000:certificate/abc,         us-east-1",
+            "eu-west-1,     arn:aws:acm:us-east-1:000000000000:certificate/abc,         us-east-1",
+            "us-iso-east-1, arn:aws-iso:acm:us-iso-east-1:000000000000:certificate/abc, us-iso-east-1",
+            "us-iso-west-1, arn:aws-iso:acm:us-iso-east-1:000000000000:certificate/abc, us-iso-east-1"})
+    void aCertificateInThePartitionsGlobalRegionIsAccepted(String region, String certificateArn, String globalRegion) {
+        CognitoService service = serviceIn(region);
+        when(acmService.describeCertificate(certificateArn, globalRegion))
+                .thenReturn(CognitoCertificateStubs.issuedCertificate(certificateArn));
+        String poolId = createPool(service, region);
 
-        UserPoolDomain created = service.createUserPoolDomain(CUSTOM_DOMAIN, poolId, certificate, null);
+        UserPoolDomain created = service.createUserPoolDomain(
+                CUSTOM_DOMAIN, poolId, Map.of("CertificateArn", certificateArn), null);
 
-        assertThat(created.getCloudFrontDistribution(), matchesPattern("d[0-9a-f]{13}\\.cloudfront\\.cn"));
+        assertEquals(certificateArn, created.getCertificateArn());
+        verify(acmService).addInUseBy(eq(certificateArn), anyString(), eq(globalRegion));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "us-east-1,     arn:aws:acm:us-west-2:000000000000:certificate/abc",
+            "eu-west-1,     arn:aws:acm:eu-west-1:000000000000:certificate/abc",
+            "us-iso-east-1, arn:aws-iso:acm:us-iso-west-1:000000000000:certificate/abc",
+            "us-iso-west-1, arn:aws-iso:acm:us-iso-west-1:000000000000:certificate/abc",
+            "us-iso-east-1, arn:aws-iso:acm:us-east-1:000000000000:certificate/abc"})
+    void aCertificateOutsideThePartitionsGlobalRegionIsRefused(String region, String certificateArn) {
+        CognitoService service = serviceIn(region);
+        String poolId = createPool(service, region);
+
+        AwsException error = assertThrows(AwsException.class, () -> service.createUserPoolDomain(
+                CUSTOM_DOMAIN, poolId, Map.of("CertificateArn", certificateArn), null));
+
+        assertEquals("InvalidParameterException", error.getErrorCode());
+        assertThat(error.getMessage(), containsString("isn't in us-east-1 region"));
+        assertTrue(service.findCustomDomain(CUSTOM_DOMAIN).isEmpty());
+        verify(acmService, never()).describeCertificate(anyString(), anyString());
     }
 
     @ParameterizedTest

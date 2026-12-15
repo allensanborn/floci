@@ -5,9 +5,11 @@ import io.floci.aws.config.FlociCertificateAuthority;
 import io.floci.aws.services.acm.CertificateGenerator;
 import io.floci.aws.services.elasticache.model.AuthMode;
 import io.floci.aws.services.elasticache.model.TransitEncryption;
+import io.floci.aws.testing.ParallelLocks;
 import io.floci.aws.testing.TlsTrust;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -39,6 +41,7 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(ParallelLocks.PORTS)
 class ElastiCacheTlsProxyTest {
     private static final byte[] AUTH = "*2\r\n$4\r\nAUTH\r\n$18\r\nsynthetic-password\r\n"
             .getBytes(StandardCharsets.UTF_8);
@@ -96,6 +99,28 @@ class ElastiCacheTlsProxyTest {
                 assertEquals("+OK", send(client, reader, AUTH));
                 assertEquals("+PONG", send(client, reader, PING));
                 assertEquals("PING", received.get(5, TimeUnit.SECONDS));
+            } finally {
+                proxy.stop();
+            }
+        }
+    }
+
+    @Test
+    void resetClosesEstablishedClientAndBackendSockets() throws Exception {
+        FlociCertificateAuthority authority = FlociCertificateAuthority.loadOrCreate(directory);
+        try (ServerSocket backend = new ServerSocket(0)) {
+            ElastiCacheAuthProxy proxy = proxy(authority, backend.getLocalPort());
+            proxy.start(0);
+            try (Socket client = tlsClient(authority, proxy.localPort(), "localhost")) {
+                backend.setSoTimeout(5000);
+                client.setSoTimeout(5000);
+                assertEquals("+OK", send(client, reader(client), AUTH));
+                try (Socket server = backend.accept()) {
+                    server.setSoTimeout(5000);
+                    proxy.stopForReset();
+                    assertEquals(-1, client.getInputStream().read());
+                    assertEquals(-1, server.getInputStream().read());
+                }
             } finally {
                 proxy.stop();
             }

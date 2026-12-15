@@ -9,7 +9,8 @@ import io.floci.aws.core.common.docker.ContainerDetector;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager;
 import io.floci.aws.core.common.docker.ContainerLifecycleManager.ContainerInfo;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
-import io.floci.aws.core.common.docker.LaunchedContainerAwsEnv;
+import io.floci.aws.core.common.docker.LaunchImage;
+import io.floci.aws.services.common.container.LaunchedContainerAwsEnv;
 import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.ecs.model.ContainerDefinition;
 import io.floci.aws.services.ecs.model.EcsTask;
@@ -22,7 +23,6 @@ import io.floci.aws.services.efs.model.AccessPointDescription;
 import io.floci.aws.services.efs.model.CreationInfo;
 import io.floci.aws.services.efs.model.PosixUser;
 import io.floci.aws.services.efs.model.RootDirectory;
-import io.floci.aws.services.lambda.launcher.ImageCacheService.LaunchImage;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.secretsmanager.SecretsManagerService;
 import io.floci.aws.services.ssm.SsmService;
@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -178,13 +179,13 @@ class EcsContainerManagerVolumesTest {
                 ephemeralDefinition(new Volume("shared", null)), List.of(), "us-east-1");
         String name = handle.getTaskVolumeNames().iterator().next();
         doThrow(new IllegalStateException("remove failed")).when(lifecycleManager)
-                .stopAndRemoveStrict("docker-id", null, 5, true);
+                .stopAndRemoveStrict(eq("docker-id"), any(), eq(5), eq(true), any());
 
         manager.cleanupStoppedTask(handle);
         assertTrue(handle.hasTaskVolumes());
         verify(lifecycleManager, never()).removeVolume(name);
 
-        doNothing().when(lifecycleManager).stopAndRemoveStrict("docker-id", null, 5, true);
+        doNothing().when(lifecycleManager).stopAndRemoveStrict(eq("docker-id"), any(), eq(5), eq(true), any());
         when(lifecycleManager.removeVolume(name)).thenReturn(true);
         manager.cleanupStoppedTask(handle);
         assertFalse(handle.hasTaskVolumes());
@@ -197,7 +198,7 @@ class EcsContainerManagerVolumesTest {
                 .thenThrow(new IllegalStateException("launch failed"));
         if (containerRemovalFails) {
             doThrow(new IllegalStateException("remove failed")).when(lifecycleManager)
-                    .stopAndRemoveStrict("docker-id", null, 5, true);
+                    .stopAndRemoveStrict(eq("docker-id"), any(), eq(5), eq(true), any());
         } else {
             when(lifecycleManager.removeVolume(anyString())).thenReturn(false);
         }
@@ -209,7 +210,7 @@ class EcsContainerManagerVolumesTest {
         assertEquals(!containerRemovalFails, handle.allContainersRemoved());
         assertEquals("launch failed", failure.getMessage());
 
-        doNothing().when(lifecycleManager).stopAndRemoveStrict("docker-id", null, 5, true);
+        doNothing().when(lifecycleManager).stopAndRemoveStrict(eq("docker-id"), any(), eq(5), eq(true), any());
         when(lifecycleManager.removeVolume(anyString())).thenReturn(true);
         manager.cleanupStoppedTask(handle);
         assertTrue(handle.allContainersRemoved());
@@ -227,6 +228,26 @@ class EcsContainerManagerVolumesTest {
         definition.setVolumes(List.of(new Volume("shared", null,
                 new EfsVolumeConfiguration("fs-test", null, null, null, null, null))));
         assertTrue(manager.taskVolumeNames(task, definition).isEmpty());
+    }
+
+    @Test
+    void readOnlyContainersRetainTheirPrivateTrustVolumesForTeardownAndRecovery() {
+        EcsTask task = task("000000000000", "us-east-1");
+        TaskDefinition definition = ephemeralDefinition(new Volume("shared", "/host/path"));
+        definition.setVolumes(List.of());
+        definition.getContainerDefinitions().forEach(container -> {
+            container.setReadonlyRootFilesystem(true);
+            container.setMountPoints(List.of());
+        });
+        EcsTaskHandle handle = manager.startTask(task, definition, List.of(), "us-east-1");
+        Set<String> volumes = manager.taskVolumeNames(task, definition);
+        assertEquals(2, volumes.size());
+        assertEquals(volumes, handle.getTaskVolumeNames());
+        manager.cleanupStoppedTask(handle);
+        for (String volume : volumes) {
+            verify(lifecycleManager).removeVolume(volume);
+        }
+        assertFalse(handle.hasTaskVolumes());
     }
 
     private static TaskDefinition ephemeralDefinition(Volume volume) {
@@ -261,7 +282,7 @@ class EcsContainerManagerVolumesTest {
 
         lifecycleManager = mock(ContainerLifecycleManager.class);
         // Its confirmed removal goes through the strict removal each test stubs.
-        when(lifecycleManager.stopAndConfirmRemoved(any(), any(), anyInt(), anyBoolean())).thenCallRealMethod();
+        when(lifecycleManager.stopAndConfirmRemoved(any(), any(), anyInt(), anyBoolean(), any())).thenCallRealMethod();
         when(lifecycleManager.removeVolume(anyString())).thenReturn(true);
         when(lifecycleManager.resolveImageForLaunch(any(), any(), any()))
                 .thenAnswer(invocation -> new LaunchImage(invocation.getArgument(0), null));
