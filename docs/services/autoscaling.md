@@ -10,7 +10,12 @@ Floci implements the EC2 Auto Scaling API — stored-state management for launch
 
 - `arn:aws:autoscaling:<region>:<account>:autoScalingGroup:<uuid>:autoScalingGroupName/<name>`
 - `arn:aws:autoscaling:<region>:<account>:launchConfiguration:<uuid>:launchConfigurationName/<name>`
-- `arn:aws:autoscaling:<region>:<account>:scalingPolicy:<uuid>:autoScalingGroupName/<group>/policyName/<name>`
+- `arn:aws:autoscaling:<region>:<account>:scalingPolicy:<uuid>:autoScalingGroupName/<group>:policyName/<name>`
+- `arn:aws:autoscaling:<region>:<account>:scheduledUpdateGroupAction:<uuid>:autoScalingGroupName/<group>:scheduledActionName/<name>`
+
+A scaling policy's or scheduled action's id is minted when it is created and kept when it is
+updated, so a CloudWatch alarm or a stack naming its ARN keeps naming it. One stored before this
+format was used keeps its earlier ARN.
 
 ## Supported Operations (55 total)
 
@@ -27,7 +32,7 @@ Floci implements the EC2 Auto Scaling API — stored-state management for launch
 | Operation | Notes |
 |---|---|
 | `CreateAutoScalingGroup` | Creates a group with min/max/desired capacity, AZs, tags, launch configuration, launch template, or mixed instances policy; starts capacity reconciliation loop |
-| `DescribeAutoScalingGroups` | Filtered by name list; returns all if no filter; includes current instance list with lifecycle state and mixed instances policy shape when configured |
+| `DescribeAutoScalingGroups` | Filtered by name list and by `Filters` (`tag:<key>`, `tag-key`, `tag-value`; values ORed, filters ANDed); `MaxRecords`/`NextToken` paging; includes current instance list with lifecycle state and mixed instances policy shape when configured |
 | `UpdateAutoScalingGroup` | Updates capacity bounds, cooldown, launch source, AZs |
 | `DeleteAutoScalingGroup` | `ForceDelete=true` terminates all instances before deletion, except in an [EKS nodegroup's group](eks.md#auto-scaling-group) |
 | `DescribeTags` | Group tags; filters `auto-scaling-group`, `key`, `value`, `propagate-at-launch` (values ORed, filters ANDed); `MaxRecords`/`NextToken` paging |

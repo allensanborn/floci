@@ -1,28 +1,31 @@
 package io.floci.aws.services.ec2;
 
+import io.floci.aws.testing.ClassFixturePort;
 import io.floci.aws.testing.QueryRequests;
 import io.quarkus.test.InjectMock;
+import io.quarkus.test.common.http.TestHTTPResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.path.xml.XmlPath;
 import io.restassured.specification.RequestSpecification;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
 
+import static io.floci.aws.services.ec2.Ec2QueryCalls.ec2;
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
@@ -31,12 +34,16 @@ import static org.mockito.Mockito.verify;
  * HTTP 412 once the request has passed every check the real call makes, and it changes nothing: no
  * volume is created or deleted, no attachment made or ended, no tag written or removed, and no
  * backing device touched. The driver's controller sends a dry run CreateVolume each time it starts.
+ *
+ * <p>No case changes the fixture, so every case shares one, built once for the class. It is built before
+ * the first case installs its mock block device manager, so each case's mock sees only that case's calls.
  */
 @QuarkusTest
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class Ec2VolumeDryRunIntegrationTest {
 
-    /** Each test works in an account of its own, so DescribeVolumes lists only the fixture's volumes. */
-    private static final AtomicLong ACCOUNTS = new AtomicLong(726100000000L);
+    /** The class works in an account of its own, so DescribeVolumes lists only the fixture's volumes. */
+    private static final String ACCOUNT = "726100000001";
     private static final String MISSING_VOLUME = "vol-0123456789abcdef0";
     private static final String VOLUME = "DescribeVolumesResponse.volumeSet.item";
     private static final String INSTANCE = "DescribeInstancesResponse.reservationSet.item.instancesSet.item";
@@ -44,35 +51,46 @@ class Ec2VolumeDryRunIntegrationTest {
     @InjectMock
     Ec2VolumeBlockDeviceManager blockDevices;
 
-    private String account;
-    private String instanceId;
-    private String zone;
+    private static String instanceId;
+    private static String zone;
     /** Attached to the instance at /dev/xvdf. */
-    private String attachedVolumeId;
+    private static String attachedVolumeId;
     /** Not attached, tagged team=storage. */
-    private String availableVolumeId;
+    private static String availableVolumeId;
 
-    @BeforeEach
+    /** RestAssured's port before {@link ClassFixturePort#pin}, put back once the class is done. */
+    private static int previousPort;
+
+    @TestHTTPResource("/")
+    URI baseUri;
+
+    @BeforeAll
     void launchAnInstanceWithAnAttachedAndAnAvailableVolume() {
-        account = Long.toString(ACCOUNTS.incrementAndGet());
-        XmlPath launched = ec2("RunInstances", "ImageId", "ami-1234567890abcdef0", "InstanceType", "t3.micro",
+        previousPort = ClassFixturePort.pin(baseUri);
+        XmlPath launched = ec2(ACCOUNT, "RunInstances", "ImageId", "ami-1234567890abcdef0", "InstanceType", "t3.micro",
                 "MinCount", "1", "MaxCount", "1");
         instanceId = launched.getString("RunInstancesResponse.instancesSet.item.instanceId");
         zone = launched.getString("RunInstancesResponse.instancesSet.item.placement.availabilityZone");
         await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(100)).untilAsserted(() ->
-                assertEquals("running", ec2("DescribeInstances", "InstanceId.1", instanceId)
+                assertEquals("running", ec2(ACCOUNT, "DescribeInstances", "InstanceId.1", instanceId)
                         .getString(INSTANCE + ".instanceState.name")));
 
         attachedVolumeId = createVolume();
-        ec2("AttachVolume", "VolumeId", attachedVolumeId, "InstanceId", instanceId, "Device", "/dev/xvdf");
+        ec2(ACCOUNT, "AttachVolume", "VolumeId", attachedVolumeId, "InstanceId", instanceId, "Device", "/dev/xvdf");
         availableVolumeId = createVolume();
-        ec2("CreateTags", "ResourceId.1", availableVolumeId, "Tag.1.Key", "team", "Tag.1.Value", "storage");
-        clearInvocations(blockDevices);
+        ec2(ACCOUNT, "CreateTags", "ResourceId.1", availableVolumeId, "Tag.1.Key", "team", "Tag.1.Value", "storage");
     }
 
-    @AfterEach
-    void terminateTheInstance() {
-        ec2("TerminateInstances", "InstanceId.1", instanceId);
+    @AfterAll
+    void deleteTheVolumesAndTerminateTheInstance() {
+        try {
+            ec2(ACCOUNT, "DetachVolume", "VolumeId", attachedVolumeId, "InstanceId", instanceId);
+            ec2(ACCOUNT, "DeleteVolume", "VolumeId", attachedVolumeId);
+            ec2(ACCOUNT, "DeleteVolume", "VolumeId", availableVolumeId);
+            ec2(ACCOUNT, "TerminateInstances", "InstanceId.1", instanceId);
+        } finally {
+            ClassFixturePort.restore(previousPort);
+        }
     }
 
     @ParameterizedTest
@@ -178,7 +196,7 @@ class Ec2VolumeDryRunIntegrationTest {
 
     /** Every volume of the account with its state, attachments and tags, ordered by volume id. */
     private List<String> volumes() {
-        XmlPath described = ec2("DescribeVolumes");
+        XmlPath described = ec2(ACCOUNT, "DescribeVolumes");
         List<String> volumes = new ArrayList<>();
         for (String volumeId : described.getList(VOLUME + ".volumeId", String.class)) {
             String volume = VOLUME + ".find { it.volumeId == '" + volumeId + "' }";
@@ -192,16 +210,12 @@ class Ec2VolumeDryRunIntegrationTest {
         return volumes;
     }
 
-    private String createVolume() {
-        return ec2("CreateVolume", "AvailabilityZone", zone, "Size", "1")
+    private static String createVolume() {
+        return ec2(ACCOUNT, "CreateVolume", "AvailabilityZone", zone, "Size", "1")
                 .getString("CreateVolumeResponse.volumeId");
     }
 
-    private XmlPath ec2(String action, String... params) {
-        return request(action, params).post("/").then().statusCode(200).extract().xmlPath();
-    }
-
-    private RequestSpecification request(String action, String... params) {
-        return QueryRequests.request(account, "ec2", action, params);
+    private static RequestSpecification request(String action, String... params) {
+        return QueryRequests.request(ACCOUNT, "ec2", action, params);
     }
 }

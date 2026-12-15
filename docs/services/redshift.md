@@ -171,7 +171,7 @@ The attributes follow the [CloudFormation resource schema](https://docs.aws.amaz
 | `ModifyScheduledAction` | Change the role, schedule, target, window, description or `Enable` of an action; a new schedule, or enabling a disabled action, restarts the count from now |
 | `DeleteScheduledAction` | Remove an action |
 | `DescribeScheduledActions` | List actions filtered by `ScheduledActionName`, `TargetActionType`, `Active`, `StartTime`, `EndTime` and the `cluster-identifier` and `iam-role` filters, paged with `MaxRecords` (20 to 100) and `Marker`, with `State` and `NextInvocations` |
-| `CreateSnapshotSchedule` | Create a UTC rate or cron schedule that takes automated snapshots on associated clusters, with optional tags |
+| `CreateSnapshotSchedule` | Create a UTC rate or cron schedule that takes automated snapshots on associated clusters, with optional tags; with `DryRun=true`, answers with the schedule it would create after the same checks, and creates nothing |
 | `ModifySnapshotSchedule` | Replace a schedule's definitions |
 | `DescribeSnapshotSchedules` | List schedules filtered by `ScheduleIdentifier`, `ClusterIdentifier`, `TagKeys` and `TagValues`, paged with `MaxRecords` and `Marker`, with their associated clusters |
 | `DeleteSnapshotSchedule` | Remove a schedule; refused with `InvalidClusterSnapshotScheduleState` while a cluster uses it |
@@ -646,8 +646,10 @@ data-type, pause and resume, serverless restore and modification events do not o
 is best effort. It is skipped when the EventBridge service is disabled, a refused or failed
 delivery is logged, and neither changes the outcome of the Redshift operation.
 
-`CREATE DATABASE ... FROM INTEGRATION`, history mode and `SVV_INTEGRATION*` views are not
-supported, and a provisioned cluster's namespace ARN (`arn:aws:redshift:<region>:<account>:namespace:<id>`)
+`CREATE DATABASE ... FROM INTEGRATION` is supported for RDS and Aurora PostgreSQL integrations only;
+see [Zero-ETL integrations with Amazon Redshift](rds.md#zero-etl-integrations-with-amazon-redshift).
+For a DynamoDB integration it fails with SQLSTATE `0A000`. History mode and `SVV_INTEGRATION*` views
+are not supported, and a provisioned cluster's namespace ARN (`arn:aws:redshift:<region>:<account>:namespace:<id>`)
 is not accepted as a target.
 
 ## CloudFormation
@@ -847,6 +849,11 @@ Floci's Redshift auth proxy inspects frontend queries on the PostgreSQL wire pro
 - The rewrite only runs when the statement's first keyword is `CREATE TABLE` or `ALTER TABLE`. A `SELECT`, `INSERT`, function body, or string literal that merely contains one of these keywords is forwarded byte-for-byte. Single-quoted and dollar-quoted string literals are masked before the rewrite, so a keyword inside a quoted value (including in a later statement of a multi-statement query) is preserved.
 - Columns legitimately named `distkey`, `sortkey`, or `encode` survive.
 
+### Catalog and query compatibility
+
+- A query that reads `pg_attrdef` has its `adsrc` column, which Redshift keeps and PostgreSQL 12 removed, read as `pg_get_expr(adbin, adrelid)`. The Spark Redshift connector looks up identity columns this way before a write.
+- An `UNLOAD` query may leave a derived table unnamed, as in `SELECT * FROM (SELECT ...)`, which Redshift accepts and PostgreSQL 15 does not. Floci names such a table before running the query. Only a parenthesized `SELECT` or `WITH` after `JOIN`, or after the `FROM` of a `SELECT`, is named; `EXTRACT(year FROM (...))` and `x IS DISTINCT FROM (...)` are left as written.
+
 ### Redshift Spectrum Phase 1
 
 The PostgreSQL wire proxy supports a bounded Spectrum subset for CSV data in S3. The supported
@@ -971,7 +978,12 @@ scratch bucket; because AWS Spectrum performs no S3 write and realistic role pol
 boundaries or SCPs follow AWS's read-only permissions on source data, this internal scratch write
 is authorized ahead of the role's policies directly for the minted transfer session key and scratch key,
 verifying Floci's internal tag on the bucket. Reads of the scratch bucket and every other bucket stay under
-normal policy evaluation.
+normal policy evaluation. With `FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED` alone, the role is checked for each
+listing and object before the transfer, its identity policy together with the bucket policy, but the floci-duck
+transfer itself is signed with the account's key, so it is the up-front checks that hold the role to its
+permissions. Those checks see the keys S3 offers a request on the bucket, such as `aws:ResourceAccount`, the bucket
+owner's account, the bucket's tags and, for a read of an object, its tags as `s3:ExistingObjectTag/<key>`, so a policy
+matching on them decides as it would at S3.
 
 With `floci.services.redshift.spectrum-lake-formation-enforcement=true`
 (`FLOCI_SERVICES_REDSHIFT_SPECTRUM_LAKE_FORMATION_ENFORCEMENT`, default `false`), a query on an external
@@ -1067,8 +1079,98 @@ kept, as in Redshift.
 - `CREATE EXTERNAL SCHEMA` inside an explicit transaction fails with SQLSTATE `0A000`, and `DROP SCHEMA`
   with `25001`, because the schema registration is not part of the PostgreSQL transaction.
 - `DROP EXTERNAL DATABASE` and dropping several schemas in one statement are outside this implementation.
-- Schemas over Amazon MSK or Kafka are not supported.
 - `DROP SCHEMA ... CASCADE` also drops the streaming views that read the schema.
+
+### External schemas over Amazon MSK
+
+An external schema over an Amazon MSK cluster maps a local schema to the cluster for streaming ingestion.
+
+```sql
+CREATE EXTERNAL SCHEMA [IF NOT EXISTS] msk
+FROM MSK
+IAM_ROLE 'arn:aws:iam::123456789012:role/StreamRole'
+AUTHENTICATION iam
+CLUSTER_ARN 'arn:aws:kafka:us-east-1:123456789012:cluster/my-cluster/00000000-0000-0000-0000-000000000000-1';
+```
+
+`CREATE EXTERNAL SCHEMA` creates a local PostgreSQL schema, remembers the role, authentication mode and cluster ARN, and lists the schema in `svv_external_schemas` with `eskind` 10 and those options in `esoptions`. `DROP SCHEMA [IF EXISTS] msk [CASCADE | RESTRICT]` removes the local schema, its metadata row and its registration; `RESTRICT` is the default, as in Redshift.
+
+- `AUTHENTICATION` accepts `iam` or `none`. `AUTHENTICATION mtls`, `AUTHENTICATION_ARN`, `SECRET_ARN`, `URI`, `IAM_ROLE DEFAULT` and `FROM KAFKA` schemas are refused with SQLSTATE `0A000`.
+- The role and cluster ARN are not checked when the schema is created.
+- A statement that names a relation of the schema (`SELECT * FROM msk.my_topic`, `INSERT INTO msk.t`, `UPDATE msk.t`, `CREATE TABLE msk.t (...)`) is refused with SQLSTATE `0A000`. A topic is read through a streaming materialized view; see
+  [Streaming materialized views over Amazon MSK](#streaming-materialized-views-over-amazon-msk).
+- `CREATE EXTERNAL SCHEMA` inside an explicit transaction fails with SQLSTATE `0A000`, and `DROP SCHEMA` with `25001`, because the schema registration is not part of the PostgreSQL transaction.
+- `DROP EXTERNAL DATABASE` and dropping several schemas in one statement are outside this implementation.
+
+### Federated external schemas over PostgreSQL and MySQL
+
+A federated external schema maps a local schema to a database on RDS or Aurora PostgreSQL, or on RDS or Aurora
+MySQL.
+
+```sql
+CREATE EXTERNAL SCHEMA [IF NOT EXISTS] apg
+FROM POSTGRES
+DATABASE 'orders' [SCHEMA 'sales']
+URI 'my-cluster.cluster-abc.us-east-1.rds.amazonaws.com' [PORT 5432]
+IAM_ROLE 'arn:aws:iam::123456789012:role/FederatedRole'
+SECRET_ARN 'arn:aws:secretsmanager:us-east-1:123456789012:secret:pg-AbCdEf';
+
+CREATE EXTERNAL SCHEMA [IF NOT EXISTS] ams
+FROM MYSQL
+DATABASE 'shop'
+URI 'my-cluster.cluster-abc.us-east-1.rds.amazonaws.com' [PORT 3306]
+IAM_ROLE 'arn:aws:iam::123456789012:role/FederatedRole'
+SECRET_ARN 'arn:aws:secretsmanager:us-east-1:123456789012:secret:my-AbCdEf';
+```
+
+`CREATE EXTERNAL SCHEMA` creates a local PostgreSQL schema, remembers the source, and lists the schema in
+`svv_external_schemas` with `eskind` 3 for PostgreSQL or 8 for MySQL, the source database in `databasename`, and
+`SCHEMA`, `URI`, `PORT`, `IAM_ROLE` and `SECRET_ARN` in `esoptions`. `SCHEMA` defaults to `public` and `PORT` to
+5432 on PostgreSQL or 3306 on MySQL. `DROP SCHEMA [IF EXISTS] apg [CASCADE | RESTRICT]` removes the local schema,
+its metadata row and its registration.
+
+- The schema is read only. A write that targets one of its relations (`INSERT`, `UPDATE`, `DELETE`,
+  `TRUNCATE`, `ALTER TABLE ... SET SCHEMA apg`), creating an object of any kind in it (`CREATE TABLE apg.t`,
+  `CREATE SEQUENCE apg.s`, `CREATE EXTERNAL TABLE`, `CREATE EXTERNAL FUNCTION apg.f`, a materialized view)
+  and any `ALTER SCHEMA apg ...` are refused with SQLSTATE `0A000`. With the schema on the `search_path`, an
+  unqualified name is refused too when it would land there: an object created while the schema is the current
+  schema, or a relation that no local schema holds.
+- `ALTER DATABASE dev RENAME TO dw` moves the database's federated schemas to the new name.
+- `DATABASE`, `URI`, `IAM_ROLE` and `SECRET_ARN` are required, and `SECRET_ARN` must be the ARN of a
+  Secrets Manager secret. `SCHEMA` on a MySQL schema, a missing or duplicated clause, and a `PORT` outside 1 to
+  65535 fail with SQLSTATE `42601`. `IAM_ROLE DEFAULT` is refused with `0A000`.
+- A local schema name longer than 63 bytes is refused with SQLSTATE `42622`, for every kind of external schema:
+  PostgreSQL would truncate it.
+- The role, the secret and the endpoint are not checked when the schema is created.
+- `CREATE EXTERNAL SCHEMA` inside an explicit transaction fails with SQLSTATE `0A000`, and `DROP SCHEMA` with
+  `25001`, because the schema registration is not part of the PostgreSQL transaction.
+
+#### Reading a PostgreSQL federated schema
+
+A query that reads a table of a PostgreSQL federated schema, such as `SELECT * FROM apg.orders o JOIN
+local_customers c ON ...`, runs against the RDS instance or Aurora cluster whose endpoint matches `URI` and
+`PORT`:
+
+1. The `IAM_ROLE` must be one of the cluster's associated roles, or the query fails with SQLSTATE `42501`. This
+   is checked before the secret is read; the role must then allow `secretsmanager:GetSecretValue` on
+   `SECRET_ARN`, whose `username` and `password` are the credentials used to connect.
+2. Floci opens a connection to the source database, starts a `READ ONLY` `REPEATABLE READ` transaction, and
+   copies every table of the schema that the statement reads into the cluster. All of them are copied from
+   that one transaction and swapped in together, so a join of two federated tables sees one source snapshot.
+3. The statement then runs on the cluster against the copies, and `svv_external_tables` and
+   `svv_external_columns` list the tables and columns of the source schema.
+
+- A table that holds more rows than `floci.services.redshift.spectrum-max-rows` (default 1000000) fails the
+  query with SQLSTATE `58030`.
+- A table that does not exist in the source schema fails with `42P01`. A source that cannot be resolved to a
+  running RDS instance or Aurora cluster, or cannot be reached, fails with `08001`.
+- Each statement opens its own source transaction. AWS keeps the remote `READ ONLY REPEATABLE READ`
+  transaction for the duration of the Amazon Redshift transaction; here, inside an explicit transaction, a
+  table already read keeps its copy until the transaction ends, but a table first read by a later statement
+  comes from a newer snapshot of the source.
+- Still refused with SQLSTATE `0A000`: reading a MySQL federated schema (planned as the next part), a federated
+  table reached through the `search_path` by an unqualified name rather than as `apg.table`, and a view or a
+  streaming materialized view that reads a federated table.
 
 ### Streaming materialized views
 
@@ -1113,6 +1215,121 @@ service, never through Firehose or S3.
   the last view that reads the stream, so `DROP SCHEMA` without `CASCADE` works once every view is dropped.
 - Refreshes of the views over one stream run one at a time.
 
+### Streaming materialized views over Amazon MSK
+
+A streaming materialized view reads one topic of an MSK external schema, and `REFRESH` loads what the topic
+holds since the last refresh.
+
+```sql
+CREATE MATERIALIZED VIEW my_view [AUTO REFRESH NO] AS
+SELECT kafka_partition, kafka_offset, kafka_timestamp, refresh_time,
+       JSON_PARSE(FROM_VARBYTE(kafka_value, 'utf-8')) AS doc
+FROM msk."my_topic";
+
+REFRESH MATERIALIZED VIEW my_view;
+DROP MATERIALIZED VIEW [IF EXISTS] my_view [CASCADE | RESTRICT];
+```
+
+The topic's relation has the eight columns Redshift documents: `kafka_partition` (`bigint`), `kafka_offset`
+(`bigint`), `kafka_timestamp_type` (`char(1)`), `kafka_timestamp` (`timestamp`), `kafka_key` (`varbyte`),
+`kafka_value` (`varbyte`), `kafka_headers` (`super`) and `refresh_time` (`timestamp`). The view is a PostgreSQL
+table that `SELECT` fills; an unqualified name is created in `public`. Records are read from the cluster's
+Redpanda container through the Kafka REST Proxy sidecar that EventBridge Pipes uses, so Docker is needed.
+
+- **Refresh:** every partition is assigned and positioned by Floci itself, never by a group rebalance. The first
+  refresh reads each partition from its earliest offset. Every later one starts at the offset after the last
+  record that a refresh loaded, kept per partition. A refresh reads each partition up to the offset it ends at
+  when the refresh starts; a record at or past that offset waits for the next refresh. A batch is loaded, run through the view's `SELECT` and committed as one statement,
+  and the partition's offset is saved only after that commit, so it never runs ahead of the data. A crash between
+  the commit and the save re-reads that last batch. `TRUNCATE` or `DELETE` on the view does not move the offsets.
+  A partition that ends before its saved offset means the topic was deleted and created again, so that partition is
+  read from its beginning. A recreated topic that has already grown past the old offset cannot be told apart from
+  the old one, and its earlier records are skipped.
+- **Stopping early:** a refresh also stops after three polls of one second that return no records, because the offsets
+  left may hold none (transaction markers, compaction). It logs a warning naming the partitions that fell short, and
+  the next refresh continues from the saved offsets.
+- **Consumer groups:** each view reads through its own group, named `floci-redshift-msk-` and a hash of the view,
+  so it never shares a group with EventBridge Pipes or Lambda. The consumer instance is closed when the refresh
+  ends, and refreshes of the views over one topic run one at a time.
+- **Broker failures:** `CREATE MATERIALIZED VIEW` and `REFRESH` fail with SQLSTATE `58030` when the cluster has
+  no running broker, the Kafka REST bridge cannot start, or the broker cannot be reached, so an unavailable
+  broker never looks like an empty topic. A refresh that fails leaves the offsets where they were.
+  A cluster that does not exist, or a `CLUSTER_ARN` that is not a cluster ARN, fails with `42704`, and a topic that does
+  not exist with `42P01`.
+- **Columns:** `kafka_timestamp_type` is `C` when the record has a timestamp and `U` otherwise. Floci cannot tell
+  `LogAppendTime` from `CreateTime`, because the Kafka REST Proxy does not report it. `kafka_headers` is a JSON
+  object of header name to value as UTF-8 text, or null for a header without a value; a name that repeats keeps
+  its last value. Bytes that are not UTF-8 text, and a NUL, which `jsonb` refuses, become U+FFFD, so one binary
+  header cannot fail every refresh. `kafka_key` and `kafka_headers` values of a record that has none are null and `{}`.
+- **IAM:** `CREATE MATERIALIZED VIEW`, before it looks at the broker, and each refresh check the schema's role
+  against `kafka:GetBootstrapBrokers` on the cluster, with trust
+  for `redshift.amazonaws.com`, when IAM enforcement is on. With `AUTHENTICATION iam` it also checks
+  `kafka-cluster:Connect` on the cluster, `kafka-cluster:DescribeTopic` and `kafka-cluster:ReadData` on the topic,
+  and `kafka-cluster:AlterGroup` and `kafka-cluster:DescribeGroup` on the view's consumer group.
+- **Not supported:** `AUTO REFRESH YES` is refused with `0A000`; refresh the view yourself. `JOIN`, grouping and
+  aggregation in the view are refused with `0A000` as for Kinesis, as is a view that reads more than one topic.
+  `ALTER MATERIALIZED VIEW`, a view that reads both Kinesis and MSK, and PartiQL navigation into `SUPER` values are
+  not implemented.
+- `CREATE MATERIALIZED VIEW` over a topic fails with `0A000` inside a transaction block, and `DROP MATERIALIZED VIEW`
+  and `REFRESH MATERIALIZED VIEW` of a streaming view with `25001`.
+- Floci keeps a staging table named after the topic in the external schema. Do not query it. It is dropped with
+  the last view that reads the topic, so `DROP SCHEMA` without `CASCADE` works once every view is dropped, and
+  `DROP SCHEMA ... CASCADE` also drops the views that read the schema.
+
+### Scalar Lambda UDFs
+
+`CREATE EXTERNAL FUNCTION` registers a scalar Lambda UDF, and `DROP FUNCTION` removes it.
+
+```sql
+CREATE [OR REPLACE] EXTERNAL FUNCTION exfunc_sum(INT, INT)
+RETURNS INT
+{ VOLATILE | STABLE }
+LAMBDA 'lambda_sum'
+IAM_ROLE 'arn:aws:iam::123456789012:role/LambdaUdfRole'
+[RETRY_TIMEOUT 20000] [MAX_BATCH_ROWS 1000] [MAX_BATCH_SIZE 5 MB];
+
+DROP FUNCTION exfunc_sum(INT, INT) [CASCADE | RESTRICT];
+```
+
+The statement creates a stub function of the same signature in the local database and remembers the Lambda function,
+role, volatility and batch options. `CREATE OR REPLACE` replaces only a function that `CREATE EXTERNAL FUNCTION` made, with the same signature and return type; an ordinary function of that signature is refused with `42723`. An overload of
+the same name with other argument types is a separate function. `DROP FUNCTION` removes both the stub and the
+registration; a `DROP FUNCTION` of any function Floci does not track is left to PostgreSQL.
+
+- **Calling the function works over both the PostgreSQL wire protocol (Simple and Extended Query) and the Redshift Data API.**
+  Before executing a statement that references a registered external function, Floci runs bounded collect passes (inside a
+  rolled-back savepoint, or a PL/pgSQL subtransaction for Extended Query), batches the collected argument tuples
+  according to `MAX_BATCH_ROWS` and `MAX_BATCH_SIZE`, invokes Lambda via the documented Redshift JSON contract (with
+  `RETRY_TIMEOUT` backoff on throttling), and caches the results in a trigger-guarded session temp table for the
+  statement's execution. In autocommit the collect passes and the statement share one transaction, so transaction-time
+  arguments such as `now()` and `current_timestamp` keep the value Lambda was called with.
+- Nested calls (such as `outer_udf(inner_udf(x))`), `WHERE` filters, `PreparedStatement` bind parameters (including
+  binary-format parameters and interleaved bound portals), Data API named parameters, explicit transactions
+  (`BEGIN` / `COMMIT` / `ROLLBACK`), and write statements (`INSERT ... SELECT`, `UPDATE`, `DELETE`) are supported. Write
+  statements whose target table enforces a `NOT NULL` or `CHECK` constraint that rejects `NULL` during the collect pass
+  will fail with PostgreSQL's constraint error.
+- Multi-statement queries, transaction-control statements (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`), procedural blocks
+  (`DO`, `CALL`), and volatile argument expressions (`nextval`, `setval`, `random`, `clock_timestamp`,
+  `statement_timestamp`, `timeofday`, `gen_random_uuid`, `txid_current`) cannot be combined with external function calls and fail with SQLSTATE `0A000`.
+- Results are cached per statement only, never across statements, for both `STABLE` and `VOLATILE` functions; execute
+  mode and cached rows are cleared after each statement.
+- Argument and return types are `SMALLINT`, `INTEGER`, `BIGINT`, `DECIMAL`, `REAL`, `DOUBLE PRECISION`, `CHAR`,
+  `VARCHAR`, `BOOLEAN`, `DATE` and `TIMESTAMP`, with their aliases. Any other type is refused with `0A000`.
+- `VOLATILE` or `STABLE` is required, and `IMMUTABLE` is refused with `0A000`, as Redshift does not support it for
+  Lambda UDFs. `IAM_ROLE DEFAULT` is refused with `0A000`.
+- `MAX_BATCH_SIZE` takes `KB` or `MB` (`KB` when omitted) between 1 KB and 5 MB, and `MAX_BATCH_ROWS` is at least 1.
+  The defaults are the documented 20000 ms, 2147483647 rows and 5 MB.
+- When IAM enforcement is enabled, the function's `IAM_ROLE` must trust `redshift.amazonaws.com` and be allowed to call
+  `lambda:InvokeFunction` on the target Lambda function; refusals fail with SQLSTATE `42501`.
+- An unqualified name is created in the session's current schema (`search_path`), failing with `3F000` if no schema is
+  selected, and unqualified `DROP FUNCTION` resolves through `search_path`. The role and the Lambda function are not
+  checked at creation.
+- `CREATE EXTERNAL FUNCTION` and `DROP FUNCTION` of such a function inside an explicit transaction fail with SQLSTATE
+  `25001`, because the registration is not part of the PostgreSQL transaction.
+- Privileges on `LANGUAGE exfunc` are not modeled: any user the backend lets create a function can create one.
+- `DROP SCHEMA ... CASCADE` of a schema holding such a function removes the stub. The registration is cleared by the
+  next `DROP FUNCTION` of it, or replaced by a new `CREATE`.
+
 ### COPY from S3
 
 `COPY <table> [(<columns>)] FROM 's3://<bucket>/<keyOrPrefix>' [options]` sent over the Simple
@@ -1120,7 +1337,7 @@ Query protocol is emulated: Floci reads the object (or every object under the pr
 order) through its own S3 service and streams the rows into the backing PostgreSQL container with
 `COPY ... FROM STDIN`.
 
-- Supported options: `DELIMITER`, `FORMAT CSV` (or a bare `CSV`), `GZIP`, `IGNOREHEADER <n>` and
+- Supported options: `DELIMITER`, `FORMAT CSV` (or a bare `CSV`), `FORMAT AS PARQUET` (or bare `PARQUET`), `GZIP`, `IGNOREHEADER <n>` and
   `HEADER`, `NULL AS`, `FORMAT AS JSON 'auto'`, `FORMAT AS JSON 'auto ignorecase'` (or bare `JSON 'auto'`),
   `MANIFEST`, `COMPUPDATE`, `STATUPDATE`, `TRIMBLANKS`, `IGNOREBLANKLINES`, `ROUNDEC`,
   `IGNOREALLERRORS`, and an explicit column list.
@@ -1157,7 +1374,8 @@ order) through its own S3 service and streams the rows into the backing PostgreS
   identity policy must allow the required S3 actions, and any bucket policy must not deny the
   request. `IAM_ROLE default` uses the cluster's default role with the same permission checks.
 - `REGION '<region>'` is accepted and ignored: Floci has one S3.
-- `CREDENTIALS 'aws_iam_role=<arn>'` behaves like `IAM_ROLE`. `ACCESS_KEY_ID` with `SECRET_ACCESS_KEY`
+- `CREDENTIALS 'aws_iam_role=<arn>'`, optionally written `WITH CREDENTIALS` as the Spark Redshift connector
+  sends it, behaves like `IAM_ROLE`. `ACCESS_KEY_ID` with `SECRET_ACCESS_KEY`
   (and an optional `SESSION_TOKEN`), or `CREDENTIALS 'aws_access_key_id=...;aws_secret_access_key=...[;token=...]'`,
   make S3 be read as that principal when S3 authorization is enforced. IAM must know the access key (a temporary
   key also needs its session token) and the secret must match, otherwise the `COPY` fails with SQLSTATE `XX000`.
@@ -1244,7 +1462,10 @@ order) through its own S3 service and streams the rows into the backing PostgreS
   session user's records and superusers all records; raw rows live in a private backing table. Existing
   catalog rows are retained when an older cluster's catalog is bootstrapped again.
   Floci deviations: `position` and `copy_job_id` are zero, and unknown error categories use code 1200.
-- Any other clause (`FIXEDWIDTH`, `PARQUET`, `AVRO`, `ORC`,
+- `FORMAT AS PARQUET` (also `FORMAT PARQUET` or bare `PARQUET`) reads Parquet files from S3 through `floci-duck`
+  and loads them into the target table. It can be combined with `MANIFEST`, `COMPUPDATE`, `STATUPDATE`, and
+  authorization clauses, and cannot be combined with `REGION`, text/CSV framing, or field-transform options.
+- Any other clause (`FIXEDWIDTH`, `AVRO`, `ORC`,
   `ENCODING`, `ESCAPE`, `ENCRYPTED`, `MASTER_SYMMETRIC_KEY`,
   `KMS_KEY_ID`, and so on) is not recognized: the statement is forwarded unchanged and PostgreSQL
   returns its own error.
@@ -1302,9 +1523,9 @@ the result to S3 as one or more objects under `<prefix>`.
   AWS, the compression suffix is added only when no extension is given, so `EXTENSION 'txt.gz' GZIP`
   gives `<prefix>0000_part_00.txt.gz`. The value is not validated; an empty value or one containing
   `/` is not intercepted. AWS does not document whether it inserts the dot itself.
-- `REGION` behaves as described for COPY. The key credential clauses (`CREDENTIALS 'aws_access_key_id=...'`,
-  `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`) are accepted but ignored by UNLOAD, which writes
-  as the role or as an unsigned request. Only COPY reads S3 as the principal those clauses name.
+- `REGION` and key credential clauses (`CREDENTIALS 'aws_access_key_id=...'`, `ACCESS_KEY_ID`,
+  `SECRET_ACCESS_KEY`, `SESSION_TOKEN`) behave as described for COPY: when S3 authorization is enforced,
+  UNLOAD writes as the principal those keys name.
 - `ESCAPE` is accepted and relies on PostgreSQL text framing, which already escapes the backslash,
   newline, carriage return and the delimiter. It is only valid with text framing: combined with
   `CSV`, `ADDQUOTES` or `HEADER` (which switch the framing to CSV here) the statement is not

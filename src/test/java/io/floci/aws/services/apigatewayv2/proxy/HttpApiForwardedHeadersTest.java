@@ -1,6 +1,9 @@
 package io.floci.aws.services.apigatewayv2.proxy;
 
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.util.List;
 import java.util.Map;
@@ -8,6 +11,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class HttpApiForwardedHeadersTest {
 
     private static Map<String, List<String>> apply(Map<String, List<String>> headers) {
@@ -20,6 +24,16 @@ class HttpApiForwardedHeadersTest {
 
         assertEquals(List.of("for=192.0.2.43;by=10.0.0.1;host=api.example.test;proto=https"), result.get("Forwarded"));
         assertEquals(List.of("10.0.0.1"), result.get("X-Forwarded-For"));
+    }
+
+    /** RFC 7239 section 6.2 names a preceding entity whose identity is not known {@code unknown}. */
+    @Test
+    void callerWithoutAnAddressIsUnknown() {
+        Map<String, List<String>> result = HttpApiForwardedHeaders.apply(
+                Map.of("x-forwarded-for", List.of("198.51.100.7")), null, "10.0.0.1", "api.example.test", "https");
+
+        assertEquals(List.of("for=198.51.100.7,for=unknown;by=10.0.0.1;host=api.example.test;proto=https"),
+                result.get("Forwarded"));
     }
 
     @Test

@@ -1,7 +1,7 @@
 {
   "_source": {
     "generator": "tools/aws/regen_athena_shapes.py",
-    "botocore": "botocore 1.43.118 (installed package)"
+    "botocore": "botocore 1.44.22 (local/aws/botocore)"
   },
   "operations": {
     "BatchGetNamedQuery": "BatchGetNamedQueryInput",
@@ -14,12 +14,14 @@
     "CreateNotebook": "CreateNotebookInput",
     "CreatePreparedStatement": "CreatePreparedStatementInput",
     "CreatePresignedNotebookUrl": "CreatePresignedNotebookUrlRequest",
+    "CreateSystemTableConfiguration": "CreateSystemTableConfigurationInput",
     "CreateWorkGroup": "CreateWorkGroupInput",
     "DeleteCapacityReservation": "DeleteCapacityReservationInput",
     "DeleteDataCatalog": "DeleteDataCatalogInput",
     "DeleteNamedQuery": "DeleteNamedQueryInput",
     "DeleteNotebook": "DeleteNotebookInput",
     "DeletePreparedStatement": "DeletePreparedStatementInput",
+    "DeleteSystemTableConfiguration": "DeleteSystemTableConfigurationInput",
     "DeleteWorkGroup": "DeleteWorkGroupInput",
     "ExportNotebook": "ExportNotebookInput",
     "GetCalculationExecution": "GetCalculationExecutionRequest",
@@ -33,12 +35,14 @@
     "GetNotebookMetadata": "GetNotebookMetadataInput",
     "GetPreparedStatement": "GetPreparedStatementInput",
     "GetQueryExecution": "GetQueryExecutionInput",
+    "GetQueryResultStream": "GetQueryResultStreamInput",
     "GetQueryResults": "GetQueryResultsInput",
     "GetQueryRuntimeStatistics": "GetQueryRuntimeStatisticsInput",
     "GetResourceDashboard": "GetResourceDashboardRequest",
     "GetSession": "GetSessionRequest",
     "GetSessionEndpoint": "GetSessionEndpointRequest",
     "GetSessionStatus": "GetSessionStatusRequest",
+    "GetSystemTableConfiguration": "GetSystemTableConfigurationInput",
     "GetTableMetadata": "GetTableMetadataInput",
     "GetWorkGroup": "GetWorkGroupInput",
     "ImportNotebook": "ImportNotebookInput",
@@ -55,6 +59,7 @@
     "ListPreparedStatements": "ListPreparedStatementsInput",
     "ListQueryExecutions": "ListQueryExecutionsInput",
     "ListSessions": "ListSessionsRequest",
+    "ListSystemTableStatuses": "ListSystemTableStatusesInput",
     "ListTableMetadata": "ListTableMetadataInput",
     "ListTagsForResource": "ListTagsForResourceInput",
     "ListWorkGroups": "ListWorkGroupsInput",
@@ -73,7 +78,108 @@
     "UpdateNotebook": "UpdateNotebookInput",
     "UpdateNotebookMetadata": "UpdateNotebookMetadataInput",
     "UpdatePreparedStatement": "UpdatePreparedStatementInput",
+    "UpdateSystemTableConfiguration": "UpdateSystemTableConfigurationInput",
     "UpdateWorkGroup": "UpdateWorkGroupInput"
+  },
+  "query": {
+    "DeleteDataCatalog": [
+      "DeleteCatalogOnly"
+    ],
+    "DeleteWorkGroup": [
+      "RecursiveDeleteOption"
+    ],
+    "GetDataCatalog": [
+      "WorkGroup"
+    ],
+    "GetDatabase": [
+      "WorkGroup"
+    ],
+    "GetQueryResults": [
+      "NextToken",
+      "MaxResults",
+      "QueryResultType"
+    ],
+    "GetTableMetadata": [
+      "WorkGroup"
+    ],
+    "ListApplicationDPUSizes": [
+      "MaxResults",
+      "NextToken"
+    ],
+    "ListCalculationExecutions": [
+      "StateFilter",
+      "MaxResults",
+      "NextToken"
+    ],
+    "ListCapacityReservations": [
+      "NextToken",
+      "MaxResults"
+    ],
+    "ListDataCatalogs": [
+      "NextToken",
+      "MaxResults",
+      "WorkGroup"
+    ],
+    "ListDatabases": [
+      "NextToken",
+      "MaxResults",
+      "WorkGroup",
+      "AttributesToGet"
+    ],
+    "ListEngineVersions": [
+      "NextToken",
+      "MaxResults"
+    ],
+    "ListExecutors": [
+      "ExecutorStateFilter",
+      "MaxResults",
+      "NextToken"
+    ],
+    "ListNamedQueries": [
+      "NextToken",
+      "MaxResults",
+      "WorkGroup"
+    ],
+    "ListNotebookSessions": [
+      "MaxResults",
+      "NextToken"
+    ],
+    "ListPreparedStatements": [
+      "NextToken",
+      "MaxResults"
+    ],
+    "ListQueryExecutions": [
+      "NextToken",
+      "MaxResults",
+      "WorkGroup"
+    ],
+    "ListSessions": [
+      "StateFilter",
+      "MaxResults",
+      "NextToken"
+    ],
+    "ListSystemTableStatuses": [
+      "NextToken",
+      "MaxResults"
+    ],
+    "ListTableMetadata": [
+      "Expression",
+      "NextToken",
+      "MaxResults",
+      "WorkGroup",
+      "AttributesToGet"
+    ],
+    "ListTagsForResource": [
+      "NextToken",
+      "MaxResults"
+    ],
+    "ListWorkGroups": [
+      "NextToken",
+      "MaxResults"
+    ],
+    "UntagResource": [
+      "TagKeys"
+    ]
   },
   "shapes": {
     "AclConfiguration": {
@@ -316,6 +422,18 @@
         "SessionId": "SessionId"
       }
     },
+    "CreateSystemTableConfigurationInput": {
+      "type": "structure",
+      "required": [
+        "TableName"
+      ],
+      "members": {
+        "ClientRequestToken": "IdempotencyToken",
+        "TableName": "SystemTableName",
+        "KmsKeyArn": "KmsKeyArn",
+        "Tags": "TagList"
+      }
+    },
     "CreateWorkGroupInput": {
       "type": "structure",
       "required": [
@@ -345,6 +463,18 @@
         "HIVE",
         "FEDERATED"
       ]
+    },
+    "DatabaseAttributes": {
+      "type": "string",
+      "enum": [
+        "NAME"
+      ]
+    },
+    "DatabaseAttributesList": {
+      "type": "list",
+      "min": 0,
+      "max": 1,
+      "member": "DatabaseAttributes"
     },
     "DatabaseString": {
       "type": "string",
@@ -402,6 +532,15 @@
       "members": {
         "StatementName": "StatementName",
         "WorkGroup": "WorkGroupName"
+      }
+    },
+    "DeleteSystemTableConfigurationInput": {
+      "type": "structure",
+      "required": [
+        "TableName"
+      ],
+      "members": {
+        "TableName": "SystemTableName"
       }
     },
     "DeleteWorkGroupInput": {
@@ -601,6 +740,16 @@
         "QueryExecutionId": "QueryExecutionId"
       }
     },
+    "GetQueryResultStreamInput": {
+      "type": "structure",
+      "required": [
+        "QueryExecutionId"
+      ],
+      "members": {
+        "QueryExecutionId": "QueryExecutionId",
+        "Range": "RangeHeaderString"
+      }
+    },
     "GetQueryResultsInput": {
       "type": "structure",
       "required": [
@@ -656,6 +805,15 @@
       ],
       "members": {
         "SessionId": "SessionId"
+      }
+    },
+    "GetSystemTableConfigurationInput": {
+      "type": "structure",
+      "required": [
+        "TableName"
+      ],
+      "members": {
+        "TableName": "SystemTableName"
       }
     },
     "GetTableMetadataInput": {
@@ -725,7 +883,13 @@
       "type": "string",
       "min": 1,
       "max": 2048,
-      "pattern": "^arn:aws[a-z\\-]*:kms:([a-z0-9\\-]+):\\d{12}:key/?[a-zA-Z_0-9+=,.@\\-_/]+$|^arn:aws[a-z\\-]*:kms:([a-z0-9\\-]+):\\d{12}:alias/?[a-zA-Z_0-9+=,.@\\-_/]+$|^alias/[a-zA-Z0-9/_-]+$|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
+      "pattern": "^(arn:aws[a-z\\-]*:kms:([a-z0-9\\-]+):\\d{12}:key/?[a-zA-Z_0-9+=,.@\\-_/]+|arn:aws[a-z\\-]*:kms:([a-z0-9\\-]+):\\d{12}:alias/?[a-zA-Z_0-9+=,.@\\-_/]+|alias/[a-zA-Z0-9/_-]+|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$"
+    },
+    "KmsKeyArn": {
+      "type": "string",
+      "min": 20,
+      "max": 2048,
+      "pattern": "^arn:aws[a-z\\-]*:kms:[a-z0-9\\-]+:\\d{12}:(key/(mrk-)?[0-9a-f\\-]+|alias/[a-zA-Z0-9/_\\-]+)$"
     },
     "ListApplicationDPUSizesInput": {
       "type": "structure",
@@ -770,7 +934,8 @@
         "CatalogName": "CatalogNameString",
         "NextToken": "Token",
         "MaxResults": "MaxDatabasesCount",
-        "WorkGroup": "WorkGroupName"
+        "WorkGroup": "WorkGroupName",
+        "AttributesToGet": "DatabaseAttributesList"
       }
     },
     "ListEngineVersionsInput": {
@@ -854,6 +1019,13 @@
         "NextToken": "SessionManagerToken"
       }
     },
+    "ListSystemTableStatusesInput": {
+      "type": "structure",
+      "members": {
+        "NextToken": "Token",
+        "MaxResults": "MaxSystemTableStatusesCount"
+      }
+    },
     "ListTableMetadataInput": {
       "type": "structure",
       "required": [
@@ -866,7 +1038,8 @@
         "Expression": "ExpressionString",
         "NextToken": "Token",
         "MaxResults": "MaxTableMetadataCount",
-        "WorkGroup": "WorkGroupName"
+        "WorkGroup": "WorkGroupName",
+        "AttributesToGet": "TableAttributesList"
       }
     },
     "ListTagsForResourceInput": {
@@ -1021,6 +1194,11 @@
       "min": 1,
       "max": 100
     },
+    "MaxSystemTableStatusesCount": {
+      "type": "integer",
+      "min": 1,
+      "max": 50
+    },
     "MaxTableMetadataCount": {
       "type": "integer",
       "min": 1,
@@ -1155,6 +1333,12 @@
       "min": 1,
       "max": 262144
     },
+    "RangeHeaderString": {
+      "type": "string",
+      "min": 0,
+      "max": 256,
+      "pattern": "^bytes=[0-9]+-[0-9]*$"
+    },
     "ResultConfiguration": {
       "type": "structure",
       "members": {
@@ -1282,7 +1466,8 @@
         "WorkGroup": "WorkGroupName",
         "ExecutionParameters": "ExecutionParameters",
         "ResultReuseConfiguration": "ResultReuseConfiguration",
-        "EngineConfiguration": "EngineConfiguration"
+        "EngineConfiguration": "EngineConfiguration",
+        "EngineVersion": "NameString"
       }
     },
     "StartSessionRequest": {
@@ -1330,6 +1515,48 @@
     },
     "String": {
       "type": "string"
+    },
+    "SystemTableName": {
+      "type": "string",
+      "enum": [
+        "ALL"
+      ]
+    },
+    "SystemTableStatus": {
+      "type": "structure",
+      "required": [
+        "TableName",
+        "Enabled"
+      ],
+      "members": {
+        "TableName": "SystemTableType",
+        "Enabled": "BoxedBoolean"
+      }
+    },
+    "SystemTableStatusList": {
+      "type": "list",
+      "min": 0,
+      "max": 50,
+      "member": "SystemTableStatus"
+    },
+    "SystemTableType": {
+      "type": "string",
+      "enum": [
+        "QUERY_EXECUTIONS"
+      ]
+    },
+    "TableAttributes": {
+      "type": "string",
+      "enum": [
+        "NAME",
+        "TABLE_TYPE"
+      ]
+    },
+    "TableAttributesList": {
+      "type": "list",
+      "min": 1,
+      "max": 2,
+      "member": "TableAttributes"
     },
     "Tag": {
       "type": "structure",
@@ -1475,6 +1702,16 @@
         "Description": "DescriptionString"
       }
     },
+    "UpdateSystemTableConfigurationInput": {
+      "type": "structure",
+      "required": [
+        "TableName"
+      ],
+      "members": {
+        "TableName": "SystemTableName",
+        "KmsKeyArn": "KmsKeyArn"
+      }
+    },
     "UpdateWorkGroupInput": {
       "type": "structure",
       "required": [
@@ -1504,7 +1741,8 @@
         "CustomerContentEncryptionConfiguration": "CustomerContentEncryptionConfiguration",
         "EnableMinimumEncryptionConfiguration": "BoxedBoolean",
         "IdentityCenterConfiguration": "IdentityCenterConfiguration",
-        "QueryResultsS3AccessGrantsConfiguration": "QueryResultsS3AccessGrantsConfiguration"
+        "QueryResultsS3AccessGrantsConfiguration": "QueryResultsS3AccessGrantsConfiguration",
+        "SystemTableStatuses": "SystemTableStatusList"
       }
     },
     "WorkGroupConfigurationUpdates": {

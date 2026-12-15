@@ -7,13 +7,16 @@ import io.floci.aws.services.appsync.graphql.auth.LambdaAuthorizerCache;
 import io.floci.aws.services.appsync.graphql.auth.LambdaAuthorizerResult;
 import io.floci.aws.services.appsync.model.ApiKey;
 import io.floci.aws.services.appsync.model.AuthenticationType;
+import io.floci.aws.services.appsync.model.ChannelNamespace;
 import io.floci.aws.services.appsync.model.DomainName;
 import io.floci.aws.services.appsync.model.FunctionConfiguration;
 import io.floci.aws.services.appsync.model.GraphqlApi;
 import io.floci.aws.services.appsync.model.SchemaCreationStatusType;
+import io.floci.aws.testing.ParallelLocks;
 import io.floci.aws.testing.ParkingStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -30,6 +33,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static io.floci.aws.testing.ParkingStoreAssertions.assertOperationWaitsForParkedStore;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -42,6 +46,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(ParallelLocks.PORTS)
 class AppSyncServiceTest {
 
     private static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
@@ -68,6 +73,12 @@ class AppSyncServiceTest {
         assertEquals("Z2FDTNDATAQYW2", commercial.getHostedZoneId());
         assertTrue(commercial.getAppsyncDomainName().matches("d[0-9a-f]{13}\\.cloudfront\\.net"),
                 commercial.getAppsyncDomainName());
+
+        region = "eusc-de-east-1";
+        DomainName sovereign = newService(Clock.fixed(NOW, ZoneOffset.UTC))
+                .createDomainName(Map.of("domainName", "api.example.eu"));
+        assertTrue(sovereign.getAppsyncDomainName().endsWith(".cloudfront.net"));
+        assertNull(sovereign.getHostedZoneId());
 
         region = "cn-north-1";
         DomainName china = newService(Clock.fixed(NOW, ZoneOffset.UTC))
@@ -762,5 +773,22 @@ class AppSyncServiceTest {
         request.put("format", "SDL");
         service.createType(api.getApiId(), request);
         assertEquals("SDL", service.getType(api.getApiId(), "Item").getFormat().name());
+    }
+
+    @Test
+    void channelNamespaceTimestampsComeFromTheInjectedClock() {
+        AppSyncServiceFixture.MutableClock clock = new AppSyncServiceFixture.MutableClock(NOW);
+        AppSyncService svc = AppSyncServiceFixture.create(clock);
+        GraphqlApi api = svc.createGraphqlApi(Map.of("name", "events", "authenticationType", "API_KEY"), "us-east-1");
+
+        ChannelNamespace created = svc.createChannelNamespace(api.getApiId(), Map.of("name", "ns"));
+        // The wire shape is a timestamp, which the REST JSON protocol carries as epoch seconds.
+        assertEquals(NOW.getEpochSecond(), created.getCreated());
+        assertEquals(NOW.getEpochSecond(), created.getLastModified());
+
+        clock.set(NOW.plus(Duration.ofMinutes(5)));
+        ChannelNamespace updated = svc.updateChannelNamespace(api.getApiId(), "ns", Map.of("description", "d"));
+        assertEquals(NOW.getEpochSecond(), updated.getCreated());
+        assertEquals(NOW.plus(Duration.ofMinutes(5)).getEpochSecond(), updated.getLastModified());
     }
 }

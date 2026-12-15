@@ -16,6 +16,8 @@ import io.floci.aws.services.route53.model.ResourceRecord;
 import io.floci.aws.services.route53.model.ResourceRecordSet;
 import io.floci.aws.services.route53.model.VpcAssociation;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -27,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static io.floci.aws.testing.LocaleTestSupport.withTurkishLocale;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -77,6 +80,24 @@ class Route53ServiceTest {
     }
 
     @Test
+    void createHostedZoneStoresNameLowercased() {
+        Route53Service service = newService();
+        String id = service.createHostedZone("Svc-KqVD.Internal", "mixed-case", null, null).zone().getId();
+
+        assertEquals("svc-kqvd.internal.", service.getHostedZone(id).getName());
+    }
+
+    @Test
+    void createHostedZoneKeepsSpecialCharactersUnescaped() {
+        Route53Service service = newService();
+        String id = service.createHostedZone("A~B.Example.com", "special", null, null).zone().getId();
+
+        assertEquals("a~b.example.com.", service.getHostedZone(id).getName());
+        assertEquals(List.of(id), service.listHostedZonesByName("a~b.example.com", 0).stream()
+                .map(HostedZone::getId).toList());
+    }
+
+    @Test
     void hostedZonesByNameUseReversedLabelsAndFilteredPageBoundary() {
         Route53Service service = newService();
         String firstId = service.createHostedZone("z.example.com.", "byname-first", null, null).zone().getId();
@@ -88,6 +109,17 @@ class Route53ServiceTest {
         Route53Pagination.Page<HostedZone> lastPage = service.pageHostedZonesByName("a.other.com.", null, 1);
         assertEquals(List.of(lastId), lastPage.items().stream().map(HostedZone::getId).toList());
         assertFalse(lastPage.isTruncated());
+    }
+
+    @Test
+    void hostedZonesByNameMatchesAMixedCaseQueryAgainstLowercaseStoredNames() {
+        Route53Service service = newService();
+        service.createHostedZone("apple.com", "before", null, null);
+        String id = service.createHostedZone("zone.example.com", "mixed-query", null, null).zone().getId();
+
+        // apple.com sorts before zone.example.com, so an unlowercased start key would wrongly include it
+        assertEquals(List.of(id), service.listHostedZonesByName("Zone.Example.COM", 0).stream()
+                .map(HostedZone::getId).toList());
     }
 
     @Test
@@ -146,6 +178,23 @@ class Route53ServiceTest {
                 answer.records(), "answers");
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @ResourceLock(Resources.GLOBAL)
+    void resolvesAsciiNamesUnderTurkishLocale(boolean privateZone) {
+        Route53Service service = newService();
+        VpcAssociation vpc = privateZone ? new VpcAssociation("vpc-123", "us-east-1") : null;
+        String zoneId = service.createHostedZone("indigo.example", "dns-case", null, vpc).zone().getId();
+        service.changeResourceRecordSets(zoneId,
+                List.of(change("CREATE", aRecord("api.indigo.example", 60, "192.0.2.53"))), null);
+        Route53DnsRecordSource dns = new Route53DnsRecordSource(service);
+        withTurkishLocale(() -> {
+            String name = "API.INDIGO.EXAMPLE.";
+            DnsAnswer answer = (privateZone ? dns.resolve(name, 1) : dns.resolveAuthoritative(name, 1)).orElseThrow();
+            assertEquals(List.of("192.0.2.53"), answer.addresses());
+        });
+    }
+
     @Test
     void privateZonesKeepTheirConfiguredNameServers() {
         Route53Service service = newService();
@@ -159,11 +208,12 @@ class Route53ServiceTest {
     @Test
     void rejectedBatchDoesNotRenameSharedStoredRecord() {
         Route53Service service = newService();
-        String zone = service.createHostedZone("EXAMPLE.COM", "shared-record", null, null).zone().getId();
+        String zone = service.createHostedZone("example.com", "shared-record", null, null).zone().getId();
         ResourceRecordSet stored = service.listResourceRecordSets(zone, null, null, 100).stream()
                 .filter(record -> "NS".equals(record.getType())).findFirst().orElseThrow();
+        // zone names are stored lowercase, so give the shared record a mixed-case name a leaked rename would show
+        stored.setName("EXAMPLE.COM.");
         String originalName = stored.getName();
-        assertEquals("EXAMPLE.COM.", originalName);
         assertThrows(AwsException.class, () -> service.changeResourceRecordSets(zone,
                 List.of(change("UPSERT", stored), change("DELETE", aRecord("missing.example.com.", 60, "192.0.2.1"))), null));
         assertEquals(originalName, stored.getName());
@@ -673,12 +723,12 @@ class Route53ServiceTest {
         service.changeResourceRecordSets(zoneId,
                 List.of(change("CREATE", aRecord("app.corp.internal.", 300, "10.0.0.1"))), null);
 
-        List<ResourceRecordSet> beforeClear = service.findPrivateRecordsForName("app.corp.internal.");
+        List<ResourceRecordSet> beforeClear = service.findPrivateRecordsForName("app.corp.internal.", null);
         assertThat(beforeClear, hasSize(1));
 
         service.clear();
 
-        List<ResourceRecordSet> afterClear = service.findPrivateRecordsForName("app.corp.internal.");
+        List<ResourceRecordSet> afterClear = service.findPrivateRecordsForName("app.corp.internal.", null);
         assertThat(afterClear, empty());
     }
 
@@ -689,12 +739,12 @@ class Route53ServiceTest {
                 new VpcAssociation("vpc-123", "us-east-1"));
         service.createHostedZone("public.com.", "ref-public", null, null);
 
-        assertTrue(service.isCoveredByPrivateZone("corp.internal"));
-        assertTrue(service.isCoveredByPrivateZone("app.corp.internal."));
-        assertTrue(service.isCoveredByPrivateZone("sub.service.corp.internal"));
-        assertFalse(service.isCoveredByPrivateZone("public.com"));
-        assertFalse(service.isCoveredByPrivateZone("othercorp.internal"));
-        assertFalse(service.isCoveredByPrivateZone("example.org"));
+        assertTrue(service.isCoveredByPrivateZone("corp.internal", null));
+        assertTrue(service.isCoveredByPrivateZone("app.corp.internal.", null));
+        assertTrue(service.isCoveredByPrivateZone("sub.service.corp.internal", null));
+        assertFalse(service.isCoveredByPrivateZone("public.com", null));
+        assertFalse(service.isCoveredByPrivateZone("othercorp.internal", null));
+        assertFalse(service.isCoveredByPrivateZone("example.org", null));
     }
 
     private static HealthCheckConfig httpsCheck(String path) {
@@ -722,6 +772,58 @@ class Route53ServiceTest {
     }
 
     @Test
+    void wildcardRecordIsListedWithOctalEscapedAsteriskAndMatchesStartRecordName() {
+        Route53Service service = newService();
+        String zone = service.createHostedZone("sandbox.example.com", "wildcard-escape", null, null).zone().getId();
+        service.changeResourceRecordSets(zone, List.of(change("CREATE",
+                aRecord("*.sandbox.example.com", 60, "10.0.0.1"))), null);
+
+        List<ResourceRecordSet> listed = service.listResourceRecordSets(zone, "\\052.sandbox.example.com.", "A", 1);
+        assertEquals(1, listed.size());
+        assertEquals("\\052.sandbox.example.com.", listed.getFirst().getName());
+        assertEquals("A", listed.getFirst().getType());
+
+        // Creating the same record with the escaped spelling must be rejected as a duplicate.
+        AwsException dup = assertThrows(AwsException.class, () -> service.changeResourceRecordSets(zone,
+                List.of(change("CREATE", aRecord("\\052.sandbox.example.com.", 60, "10.0.0.2"))), null));
+        assertEquals("InvalidChangeBatch", dup.getErrorCode());
+
+        // Deleting by either literal or escaped spelling succeeds.
+        service.changeResourceRecordSets(zone, List.of(change("DELETE",
+                aRecord("\\052.sandbox.example.com.", 60, "10.0.0.1"))), null);
+        assertTrue(service.listResourceRecordSets(zone, null, null, 100).stream()
+                .noneMatch(r -> "A".equals(r.getType())));
+    }
+
+    @Test
+    void wildcardRecordSortsBeforeNumericAndAlphaSiblingsAndHonorsStartName() {
+        Route53Service service = newService();
+        String zone = service.createHostedZone("sandbox.example.com", "wildcard-sort", null, null).zone().getId();
+        service.changeResourceRecordSets(zone, List.of(
+                change("CREATE", aRecord("a.sandbox.example.com", 60, "10.0.0.3")),
+                change("CREATE", aRecord("0.sandbox.example.com", 60, "10.0.0.2")),
+                change("CREATE", aRecord("*.sandbox.example.com", 60, "10.0.0.1"))), null);
+
+        List<String> aNames = service.listResourceRecordSets(zone, null, null, 100).stream()
+                .filter(r -> "A".equals(r.getType()))
+                .map(ResourceRecordSet::getName)
+                .toList();
+        assertEquals(List.of("\\052.sandbox.example.com.", "0.sandbox.example.com.", "a.sandbox.example.com."), aNames);
+
+        List<String> fromZero = service.listResourceRecordSets(zone, "0.sandbox.example.com.", "A", 100).stream()
+                .filter(r -> "A".equals(r.getType()))
+                .map(ResourceRecordSet::getName)
+                .toList();
+        assertEquals(List.of("0.sandbox.example.com.", "a.sandbox.example.com."), fromZero);
+
+        List<String> fromWildcard = service.listResourceRecordSets(zone, "*.sandbox.example.com.", "A", 100).stream()
+                .filter(r -> "A".equals(r.getType()))
+                .map(ResourceRecordSet::getName)
+                .toList();
+        assertEquals(List.of("\\052.sandbox.example.com.", "0.sandbox.example.com.", "a.sandbox.example.com."), fromWildcard);
+    }
+
+    @Test
     void createHealthCheck_sameReferenceWithDifferentSettings_isHealthCheckAlreadyExists() {
         Route53Service service = newService();
         service.createHealthCheck("tf-ref-2", httpsCheck("/health"), "ResourcePath=/health");
@@ -731,5 +833,36 @@ class Route53ServiceTest {
 
         assertEquals("HealthCheckAlreadyExists", e.getErrorCode());
         assertEquals(409, e.getHttpStatus());
+    }
+
+    /**
+     * IAM reads the tags Route 53 keeps on a hosted zone or a health check it holds, by the ARN's {@code <type>/<id>},
+     * as a copy. Tags {@code ChangeTagsForResource} kept under a type it holds no resource of (a health check source,
+     * until it holds one) or an id naming nothing count for no condition.
+     */
+    @Test
+    void heldTagsReadTheTagsOfAResourceItHolds() {
+        Route53Service service = newService();
+        String zone = service.createHostedZone("tags.example.com.", "tags-zone", null, null).zone().getId();
+        String check = service.createHealthCheck("tags-check", httpsCheck("/health"), "ResourcePath=/health").getId();
+        service.changeTagsForResource("hostedzone", zone, List.of(Map.of("Key", "team", "Value", "blue")), null);
+        service.changeTagsForResource("healthcheck", check, List.of(Map.of("Key", "team", "Value", "red")), null);
+        service.changeTagsForResource("healthchecksource", "src-1", List.of(Map.of("Key", "team", "Value", "x")), null);
+        service.changeTagsForResource("hostedzone", "ZNONE", List.of(Map.of("Key", "team", "Value", "x")), null);
+
+        assertEquals(Map.of("team", "blue"), service.heldTags("hostedzone", zone, ACCOUNT));
+        assertEquals(Map.of("team", "red"), service.heldTags("healthcheck", check, ACCOUNT));
+        service.heldTags("hostedzone", zone, ACCOUNT).put("forged", "yes");
+        assertEquals(Map.of("team", "blue"), service.heldTags("hostedzone", zone, ACCOUNT));
+        assertEquals(Map.of(), service.heldTags("healthchecksource", "src-1", ACCOUNT));
+        assertEquals(Map.of(), service.heldTags("hostedzone", "ZNONE", ACCOUNT));
+        assertEquals(Map.of(), service.heldTags("hostedzone", zone, "111122223333"));
+
+        Route53StoredResourceArns stored =
+                new Route53StoredResourceArns(service, new RegionResolver("us-east-1", ACCOUNT));
+        assertEquals(Map.of("team", "blue"), stored.storedTags("arn:aws:route53:::hostedzone/" + zone));
+        assertEquals(Map.of(), stored.storedTags("arn:aws:route53:::healthchecksource/src-1"));
+        assertEquals(Map.of(), stored.storedTags("arn:aws:route53:::hostedzone/"));
+        assertEquals(Map.of(), stored.storedTags("arn:aws:s3:::hostedzone/" + zone));
     }
 }

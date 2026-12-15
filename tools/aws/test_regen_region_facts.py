@@ -119,7 +119,48 @@ Sign in to the AWS GovCloud (US) console and open the IAM console at https://con
 GUIDE_CHINA_MARKDOWN = """
 The Amazon Web Services Management Console is available in both Chinese and English and can be accessed at [https://console.amazonaws.cn](https://console.amazonaws.cn). The Amazon Web Services Management Console is dedicated to the China Regions.
 """
-GUIDES = {"aws": GUIDE_COMMERCIAL, "aws-cn": GUIDE_CHINA, "aws-us-gov": GUIDE_GOVCLOUD}
+# the EUSC IAM guide's sign-in page, as the aws-refs docs TextExtractor renders it
+GUIDE_EUSC = """
+You can also sign in at the following general sign-in endpoint and type your
+account ID or account alias manually:
+
+https://eusc-de-east-1.console.amazonaws-eusc.eu/
+"""
+GUIDES = {"aws": GUIDE_COMMERCIAL, "aws-cn": GUIDE_CHINA, "aws-us-gov": GUIDE_GOVCLOUD, "aws-eusc": GUIDE_EUSC}
+# the EUSC IAM guide's SAML console page: the extractor sets each inline code span apart with spaces
+GUIDE_EUSC_SAML = """
+"Condition": {
+"StringEquals": {
+"saml:edupersonorgdn": "ExampleOrg",
+"saml:aud": "https:// region-code .signin. amazonaws-eusc.eu /saml/acs/ SAMLSP4SHN3UIS2D558H46 "
+}
+}
+"""
+# the commercial IAM guide's SAML console page, which gives the same regional form
+GUIDE_COMMERCIAL_SAML = """
+"Condition": {
+"StringEquals": {
+"saml:edupersonorgdn": "ExampleOrg",
+"saml:aud": "https:// region-code .signin. aws.amazon.com /saml/acs/ SAMLSP4SHN3UIS2D558H46 "
+}
+}
+"""
+# the commercial and EUSC IAM guides' SAML assertions pages: the sign-in URL without the provider id
+GUIDE_COMMERCIAL_SAML_ASSERTIONS = """
+assigns to your SAML provider, which you can find on the Identity provider detail page. The
+following example shows the sign-in URL format with the optional region-code .
+
+https:// region-code .signin.aws.amazon.com/saml
+
+https:// region-code .signin.aws.amazon.com/saml/acs/ IdP-ID
+"""
+GUIDE_EUSC_SAML_ASSERTIONS = """
+following example shows the sign-in URL format with the required region-code .
+
+https:// region-code .signin.amazonaws-eusc.eu/saml
+
+https:// region-code .signin.amazonaws-eusc.eu/saml/acs/ IdP-ID
+"""
 GUIDE_CHINA_CLOUDFRONT = """
 You can\u2019t use the default CloudFront domain, *.cloudfront.cn, to serve content. You must add an alternate domain name.
 """
@@ -178,6 +219,7 @@ PARTITIONS = {"partitions": [
         {"id": "us-gov-east-1", "description": "AWS GovCloud (US-East)"},
         {"id": "us-gov-west-1", "description": "AWS GovCloud (US-West)"}]},
     {"id": "aws-iso-f", "dnsSuffix": "csp.hci.ic.gov", "regions": [{"id": "us-isof-south-1"}]},
+    {"id": "aws-eusc", "dnsSuffix": "amazonaws.eu", "regions": [{"id": "eusc-de-east-1"}]},
 ]}
 
 
@@ -192,6 +234,10 @@ def write_sources(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
         (guides, r.CLOUDFRONT_SUFFIX_SENTENCES["aws-cn"][0], GUIDE_CHINA_CLOUDFRONT),
         (guides, r.APIGATEWAY_REGIONAL_ZONE_PAGE, GUIDE_GOVCLOUD_APIGATEWAY),
         (guides, r.RDS_ZONE_SENTENCES["us-east-1"][0], RDS_CLI_EXAMPLE),
+        (guides, r.SAML_REGIONAL_ACS_SENTENCES["aws-eusc"][0], GUIDE_EUSC_SAML),
+        (guides, r.SAML_REGIONAL_ACS_SENTENCES["aws"][0], GUIDE_COMMERCIAL_SAML),
+        (guides, r.SAML_REGIONAL_SIGN_IN_SENTENCES["aws"][0], GUIDE_COMMERCIAL_SAML_ASSERTIONS),
+        (guides, r.SAML_REGIONAL_SIGN_IN_SENTENCES["aws-eusc"][0], GUIDE_EUSC_SAML_ASSERTIONS),
         (botocore, r.BOTOCORE_CLOUDFRONT, BOTOCORE_CLOUDFRONT),
         (tmp_path, r.APIGATEWAY_ENDPOINTS_PAGE, GENERAL_REFERENCE_APIGATEWAY),
     ] + [(guides, r.CONSOLE_HOST_SENTENCES[partition][0], body) for partition, body in GUIDES.items()]:
@@ -229,6 +275,23 @@ def test_cloudfront_zones_from_both_sources_agree():
     assert r.parse_cdk_cloudfront_zones(TS_CLOUDFRONT) == r.parse_go_cloudfront_zones(GO_CLIENT)
 
 
+def test_cloudfront_zones_accept_partition_switch_and_eusc():
+    source = """
+func (c *AWSClient) CloudFrontDistributionHostedZoneID(ctx context.Context) string {
+    switch c.Partition(ctx) {
+    case endpoints.AwsCnPartitionID:
+        return "Z3RFFRIM2A3IF5"
+    case endpoints.AwsEuscPartitionID:
+        return "Z02010231DDS20FNRTLEC"
+    default:
+        return "Z2FDTNDATAQYW2" // See https://docs.aws.amazon.com/Route53/latest/APIReference/API_AliasTarget.html
+    }
+}
+"""
+    assert r.parse_go_cloudfront_zones(source) == {
+        "aws": "Z2FDTNDATAQYW2", "aws-cn": "Z3RFFRIM2A3IF5", "aws-eusc": "Z02010231DDS20FNRTLEC"}
+
+
 def test_vpc_endpoint_exceptions_are_per_region_and_service():
     services, prefixes, cn_suffix = r.parse_vpc_endpoint_exceptions(TS_VPCE)
     assert services == {"cn-northwest-1": ["ecr.api", "s3", "sts"], "us-isof-south-1": ["ebs", "ecr.api"]}
@@ -240,9 +303,68 @@ def test_vpc_endpoint_exceptions_are_per_region_and_service():
 def test_console_hosts_come_from_the_guide_sentences(tmp_path):
     _, _, guides, _ = write_sources(tmp_path)
     assert r.parse_console_hosts(guides) == {"aws": "console.aws.amazon.com", "aws-cn": "console.amazonaws.cn",
-                                             "aws-us-gov": "console.amazonaws-us-gov.com"}
+                                             "aws-us-gov": "console.amazonaws-us-gov.com",
+                                             "aws-eusc": "eusc-de-east-1.console.amazonaws-eusc.eu"}
     assert r.guides_present(guides)
     assert not r.guides_present(tmp_path / "nowhere")
+
+
+def test_the_regional_saml_endpoints_are_the_acs_form_with_placeholders(tmp_path):
+    _, _, guides, _ = write_sources(tmp_path)
+    assert r.parse_saml_regional_acs_urls(guides) == {
+        "aws": "https://{region}.signin.aws.amazon.com/saml/acs/{id}",
+        "aws-eusc": "https://{region}.signin.amazonaws-eusc.eu/saml/acs/{id}"}
+    page, sentence = r.SAML_REGIONAL_ACS_SENTENCES["aws-eusc"]
+    with pytest.raises(ValueError):
+        r.parse_guide_sentence('"saml:aud": "https://signin.aws.amazon.com/saml"', sentence, page)
+
+
+def test_the_regional_saml_sign_in_urls_are_the_form_without_the_provider_id(tmp_path):
+    _, _, guides, _ = write_sources(tmp_path)
+    assert r.parse_saml_regional_sign_in_urls(guides) == {
+        "aws": "https://{region}.signin.aws.amazon.com/saml",
+        "aws-eusc": "https://{region}.signin.amazonaws-eusc.eu/saml"}
+    page, sentence = r.SAML_REGIONAL_SIGN_IN_SENTENCES["aws"]
+    with pytest.raises(ValueError):
+        r.parse_guide_sentence("the sign-in URL format with the optional region-code .\n\n"
+                               "https:// region-code .signin.aws.amazon.com/saml/acs/ IdP-ID", sentence, page)
+
+
+@pytest.mark.parametrize(("partition", "domain", "qualifier"), [
+    ("aws", "aws.amazon.com", "optional"),
+    ("aws-eusc", "amazonaws-eusc.eu", "required"),
+])
+def test_regional_saml_urls_accept_native_markdown(tmp_path, partition, domain, qualifier):
+    _, _, guides, _ = write_sources(tmp_path)
+    acs_page, _ = r.SAML_REGIONAL_ACS_SENTENCES[partition]
+    acs_example = '"saml:aud": "https://{{region-code}}.signin.DOMAIN/saml/acs/{{SAMLSP4SHN3UIS2D558H46}}"'
+    (guides / acs_page).write_text(acs_example.replace("DOMAIN", domain))
+    sign_in_page, _ = r.SAML_REGIONAL_SIGN_IN_SENTENCES[partition]
+    (guides / sign_in_page).write_text(
+        f"The following example shows the sign-in URL format with the {qualifier}\n"
+        "`region-code`.\n\n`https://{{region-code}}.signin." + domain + "/saml`\n")
+
+    assert r.parse_saml_regional_acs_urls(guides)[partition] == f"https://{{region}}.signin.{domain}/saml/acs/{{id}}"
+    assert r.parse_saml_regional_sign_in_urls(guides)[partition] == f"https://{{region}}.signin.{domain}/saml"
+
+
+@pytest.mark.parametrize("url", [
+    "`https://{{region-code}}.signin.aws.amazon.com/saml",
+    "https://{{region-code}}.signin.aws.amazon.com/saml`",
+])
+def test_regional_saml_sign_in_rejects_an_unpaired_code_delimiter(url):
+    page, pattern = r.SAML_REGIONAL_SIGN_IN_SENTENCES["aws"]
+    document = f"sign-in URL format with the optional `region-code`.\n\n{url}\n"
+    with pytest.raises(ValueError, match="expected one value"):
+        r.parse_guide_sentence(document, pattern, page)
+
+
+@pytest.mark.parametrize("placeholder", ["{{region-code}", "{region-code}}"])
+def test_regional_saml_acs_rejects_unbalanced_replaceable_placeholders(placeholder):
+    page, pattern = r.SAML_REGIONAL_ACS_SENTENCES["aws"]
+    document = GUIDE_COMMERCIAL_SAML.replace("region-code", placeholder)
+    with pytest.raises(ValueError, match="expected one value"):
+        r.parse_guide_sentence(document, pattern, page)
 
 
 def test_the_china_cloudfront_suffix_parses_from_the_markdown_escaped_form():
@@ -300,6 +422,12 @@ def test_api_gateway_regional_zones_resolve_the_region_by_its_description():
     assert "(US-West)" in west_only and "(US-East)" not in west_only
     with pytest.raises(ValueError, match="no regional endpoint hosted zone for us-gov-east-1"):
         r.parse_apigateway_regional_zones(west_only, PARTITIONS)
+
+
+@pytest.mark.parametrize("ending", [" |", " |  ", " |\r\n", "\r\n"])
+def test_api_gateway_endpoint_table_accepts_markdown_row_endings(ending):
+    table = "| US East | us-east-1 | execute-api.us-east-1.amazonaws.com | HTTPS | Z1UJRXOUMOOFQ8" + ending
+    assert r.parse_apigateway_endpoint_zones(table) == {"us-east-1": "Z1UJRXOUMOOFQ8"}
 
 
 def test_api_gateway_endpoint_table_reads_the_data_plane_rows_only():
@@ -366,6 +494,9 @@ def test_build_merges_sources_with_terraform_winning_the_s3_conflicts(tmp_path):
                                     "consoleHost": "console.amazonaws.cn",
                                     "cloudfrontDomainSuffix": "cloudfront.cn"}
     assert partitions["aws"]["cloudfrontDomainSuffix"] == "cloudfront.net"
+    assert partitions["aws"]["samlSignOnUrl"] == "https://signin.aws.amazon.com/saml"
+    assert partitions["aws"]["samlRegionalAcsUrl"] == "https://{region}.signin.aws.amazon.com/saml/acs/{id}"
+    assert partitions["aws"]["samlRegionalSignInUrl"] == "https://{region}.signin.aws.amazon.com/saml"
     assert partitions["aws-us-gov"] == {"vpcEndpointServiceNamePrefix": "com.amazonaws.vpce",
                                         "consoleHost": "console.amazonaws-us-gov.com"}
     assert regions["us-gov-west-1"] == {"apiGatewayRegionalHostedZoneId": "Z1K6XKP9SAGWDV"}
@@ -374,6 +505,10 @@ def test_build_merges_sources_with_terraform_winning_the_s3_conflicts(tmp_path):
     assert "apiGatewayRegionalHostedZoneId" not in regions["af-south-1"], "a region with no row stays absent"
     assert document["_source"]["apiGatewayRegionalHostedZones"].startswith(r.APIGATEWAY_ENDPOINTS_URL)
     assert partitions["aws-iso-f"] == {"vpcEndpointServiceNamePrefix": "gov.ic.hci.csp.vpce"}
+    assert partitions["aws-eusc"] == {"vpcEndpointServiceNamePrefix": "eu.amazonaws.vpce",
+                                      "samlRegionalAcsUrl": "https://{region}.signin.amazonaws-eusc.eu/saml/acs/{id}",
+                                      "samlRegionalSignInUrl": "https://{region}.signin.amazonaws-eusc.eu/saml",
+                                      "consoleHost": "eusc-de-east-1.console.amazonaws-eusc.eu"}
 
 
 def test_build_refuses_a_region_the_partition_data_does_not_publish(tmp_path):
@@ -451,6 +586,10 @@ def test_self_check_holds_the_values_to_what_partitions_json_publishes(tmp_path)
         "missing China console host": lambda d: d["partitions"]["aws-cn"].pop("consoleHost"),
         "missing GovCloud console host": lambda d: d["partitions"]["aws-us-gov"].pop("consoleHost"),
         "missing commercial console host": lambda d: d["partitions"]["aws"].pop("consoleHost"),
+        "missing EUSC console host": lambda d: d["partitions"]["aws-eusc"].pop("consoleHost"),
+        "missing EUSC SAML endpoint": lambda d: d["partitions"]["aws-eusc"].pop("samlRegionalAcsUrl"),
+        "EUSC SAML endpoint without its placeholders": lambda d: d["partitions"]["aws-eusc"].update(
+            samlRegionalAcsUrl="https://eusc-de-east-1.signin.amazonaws-eusc.eu/saml/acs/SAMLSP4SHN3UIS2D558H46"),
         "missing commercial CloudFront suffix": lambda d: d["partitions"]["aws"].pop("cloudfrontDomainSuffix"),
         "missing China CloudFront suffix": lambda d: d["partitions"]["aws-cn"].pop("cloudfrontDomainSuffix"),
         "missing us-gov-west-1 API Gateway zone": lambda d: d["regions"]["us-gov-west-1"].pop(

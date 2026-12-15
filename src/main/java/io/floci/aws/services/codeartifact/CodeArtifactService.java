@@ -1,6 +1,5 @@
 package io.floci.aws.services.codeartifact;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
@@ -12,6 +11,7 @@ import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.Resettable;
 import io.floci.aws.core.common.ServiceConfigAccess;
+import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.core.common.StreamingResponses;
 import io.floci.aws.core.common.auth.SigV4RequestValidator;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
@@ -24,14 +24,17 @@ import io.floci.aws.services.codeartifact.model.PackageAsset;
 import io.floci.aws.services.codeartifact.model.PackageGroup;
 import io.floci.aws.services.codeartifact.model.PackageGroupRestriction;
 import io.floci.aws.services.codeartifact.model.PackageOriginConfig;
+import io.floci.aws.services.iam.TokenCreator;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.type.TypeReference;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -126,6 +129,11 @@ public class CodeArtifactService implements Resettable {
      * than {@link #UPDATE_EXPECTED_STATUSES} by exactly {@code Disposed} itself. */
     private static final Set<String> DISPOSE_EXPECTED_STATUSES =
             Set.of("Published", "Unlisted", "Archived", "Unfinished", "Disposed");
+    /** The statuses whose versions a package manager's own version list leaves out. The user guide's packages
+     * overview says an {@code Unlisted} version "is not included in the list of versions returned to package
+     * managers", an {@code Archived} one "will not be included in the list of versions returned to package
+     * managers", and a {@code Disposed} one "doesn't appear in listings". */
+    private static final Set<String> LEFT_OFF_PACKAGE_MANAGER_LISTS = Set.of("Unlisted", "Archived", "Disposed");
 
     /** The real {@code PackageGroupOriginRestrictionType} wire enum, in the order every
      * restrictions map this service returns iterates them. */
@@ -241,8 +249,17 @@ public class CodeArtifactService implements Resettable {
             Long publishedEpochSeconds, String originType, String externalConnectionName,
             String upstreamRepositoryName) {}
     public record AuthorizationToken(String token, long expirationEpochSeconds) {}
-    public record AuthorizationTokenScope(String owner, String region) {}
-    private record AuthorizationTokenRecord(String owner, String region, String domain, Instant expiration) {}
+    /**
+     * What a token stands for at its use: the account and Region it was issued under, and the caller it was issued to,
+     * whose policies its uses are checked against under IAM enforcement (null where none was recorded).
+     */
+    public record AuthorizationTokenScope(String owner, String region, TokenCreator creator) {
+        public AuthorizationTokenScope(String owner, String region) {
+            this(owner, region, null);
+        }
+    }
+    private record AuthorizationTokenRecord(String owner, String region, String domain, Instant expiration,
+                                            TokenCreator creator) {}
 
     // ------------------------------------------------------------- package groups (views)
 
@@ -558,7 +575,7 @@ public class CodeArtifactService implements Resettable {
      */
     private PackageGroup rootPackageGroup(String owner, CodeArtifactDomain d) {
         String arn = regionResolver.buildArn("codeartifact", d.getRegion(), owner,
-                "package-group/" + d.getName() + ROOT_PACKAGE_GROUP);
+                "package-group/" + d.getName() + encodedPattern(ROOT_PACKAGE_GROUP));
         PackageGroup root = new PackageGroup(ROOT_PACKAGE_GROUP, arn, d.getName(), owner, d.getRegion(), null,
                 ROOT_PACKAGE_GROUP_DESCRIPTION, d.getCreatedTime());
         Map<String, PackageGroupRestriction> restrictions = new LinkedHashMap<>();
@@ -609,6 +626,17 @@ public class CodeArtifactService implements Resettable {
                 .filter(k -> k.startsWith(groupPrefix))
                 .forEach(k -> packageGroups.deleteForAccount(owner, k));
         return new DomainView(d, 0, 0L);
+    }
+
+    /** The policy document of the domain of that name {@code account} holds in the Region; empty for none. */
+    public Optional<String> domainPolicyDocument(String account, String region, String domain) {
+        return domains.getForAccount(account, domainKey(region, domain)).map(CodeArtifactDomain::getPolicyDocument);
+    }
+
+    /** The policy document of the repository of that name {@code account} holds in the domain; empty for none. */
+    public Optional<String> repositoryPolicyDocument(String account, String region, String domain, String repository) {
+        return repositories.getForAccount(account, repositoryKey(region, domain, repository))
+                .map(CodeArtifactRepository::getPolicyDocument);
     }
 
     public DomainView describeDomain(String region, String domain, String domainOwner) {
@@ -697,7 +725,7 @@ public class CodeArtifactService implements Resettable {
         r.setDomainOwner(owner);
         r.setAdministratorAccount(regionResolver.getAccountId());
         r.setRegion(region);
-        r.setArn(regionResolver.buildArn("codeartifact", region, "repository/" + domain + "/" + repository));
+        r.setArn(regionResolver.buildArn("codeartifact", region, repositoryResource(domain, repository)));
         r.setDescription(description);
         r.setUpstreams(upstreams != null ? new ArrayList<>(upstreams) : new ArrayList<>());
         r.setCreatedTime(Instant.now().getEpochSecond());
@@ -2796,6 +2824,24 @@ public class CodeArtifactService implements Resettable {
             }
         }
         return result;
+    }
+
+    /**
+     * The versions of one container-backed package that the version list a package manager reads leaves out,
+     * keyed as {@link #containerBackedOverridesForPackage} keys them: those whose status is in {@link
+     * #LEFT_OFF_PACKAGE_MANAGER_LISTS}. An {@code Unlisted} one stays downloadable all the same; only the list
+     * leaves it out. Empty for a package no status change has touched, an in-memory read only.
+     */
+    public Set<String> containerBackedVersionsLeftOffPackageLists(String owner, String region, String domain,
+            String repository, String format, String namespace, String packageName) {
+        Set<String> leftOut = new HashSet<>();
+        containerBackedOverridesForPackage(owner, region, domain, repository, format, namespace, packageName)
+                .forEach((version, override) -> {
+                    if (LEFT_OFF_PACKAGE_MANAGER_LISTS.contains(override.status())) {
+                        leftOut.add(version);
+                    }
+                });
+        return leftOut;
     }
 
     /**
@@ -5442,13 +5488,24 @@ public class CodeArtifactService implements Resettable {
 
     public AuthorizationToken getAuthorizationToken(String region, String domain, String domainOwner,
                                                       Long durationSeconds) {
+        return getAuthorizationToken(region, domain, domainOwner, durationSeconds, null);
+    }
+
+    /** A token for {@code domain} issued to {@code creator}, the caller whose policies its uses are checked against. */
+    public AuthorizationToken getAuthorizationToken(String region, String domain, String domainOwner,
+                                                      Long durationSeconds, TokenCreator creator) {
         String owner = effectiveOwner(domainOwner);
         requireDomain(owner, domainKey(region, domain), domain);
         long duration = validateTokenDuration(durationSeconds);
         Instant expiration = Instant.now().plusSeconds(duration);
         String token = generateAuthorizationToken();
-        authorizationTokens.put(token, new AuthorizationTokenRecord(owner, region, domain, expiration));
+        authorizationTokens.put(token, new AuthorizationTokenRecord(owner, region, domain, expiration, creator));
         return new AuthorizationToken(token, expiration.getEpochSecond());
+    }
+
+    /** A repository's ARN resource, as CodeArtifact names one: {@code repository/<domain>/<repository>}. */
+    private static String repositoryResource(String domain, String repository) {
+        return "repository/" + domain + "/" + repository;
     }
 
     /**
@@ -5473,7 +5530,7 @@ public class CodeArtifactService implements Resettable {
         if (!record.domain().equals(domain)) {
             return Optional.empty();
         }
-        return Optional.of(new AuthorizationTokenScope(record.owner(), record.region()));
+        return Optional.of(new AuthorizationTokenScope(record.owner(), record.region(), record.creator()));
     }
 
     private static long validateTokenDuration(Long durationSeconds) {
@@ -5517,7 +5574,7 @@ public class CodeArtifactService implements Resettable {
         // caller), the real CodeArtifact quotas page publishes no numbered "package groups per
         // domain" limit at all (confirmed against docs.aws.amazon.com/codeartifact/latest/ug/
         // service-limits.html's full table), so there is no documented threshold to enforce here.
-        String arn = regionResolver.buildArn("codeartifact", region, "package-group/" + domain + pattern);
+        String arn = regionResolver.buildArn("codeartifact", region, "package-group/" + domain + encodedPattern(pattern));
         PackageGroup group = new PackageGroup(pattern, arn, domain, owner, region, contactInfo, description,
                 Instant.now().getEpochSecond());
         group.setTags(validateTags(tags, Map.of(), pattern, "package-group"));
@@ -6042,10 +6099,69 @@ public class CodeArtifactService implements Resettable {
         if (parts.length >= 3 && "package-group".equals(parts[0])) {
             // The pattern's own literal '/' separators were split apart along with the ARN's;
             // rejoin everything after the domain and restore the pattern's leading '/'.
-            String pattern = "/" + String.join("/", Arrays.asList(parts).subList(2, parts.length));
+            String pattern = decodedPattern("/" + String.join("/", Arrays.asList(parts).subList(2, parts.length)));
             return new ResourceRef("package-group", arn.region(), arn.accountId(), parts[1], null, pattern);
         }
         throw validation("resourceArn must reference a domain, a repository, or a package group.");
+    }
+
+    /**
+     * A package group's pattern as its ARN holds it, percent-encoded with lower-case hex digits, its {@code /} kept, as
+     * CodeArtifact writes it: {@code /npm/group/*} is {@code /npm/group/%2a}, and a pattern ending {@code $} ends
+     * {@code %24}.
+     */
+    static String encodedPattern(String pattern) {
+        return StoredResourceArns.percentEncoded(pattern, true);
+    }
+
+    /**
+     * The ARN CodeArtifact stores for the package group an ARN names, however the ARN spells its pattern
+     * ({@code %2A} or {@code %2a}), as the tag handlers read it; empty for another ARN, or a group it does not hold.
+     */
+    public Optional<String> storedPackageGroupArn(String arn) {
+        try {
+            ResourceRef ref = parseResourceArn(arn);
+            if (!"package-group".equals(ref.type())) {
+                return Optional.empty();
+            }
+            return Optional.of(requirePackageGroup(ref.owner(), packageGroupKey(ref.region(), ref.domain(),
+                    ref.packageGroupPattern()), ref.packageGroupPattern()).getArn());
+        } catch (AwsException notHeld) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * The ARN of a package an ARN names with its name normalized as CodeArtifact stores it and AWS writes it in ARNs
+     * ("the normalized name must be used in CodeArtifact CLI or API requests ... and in ARNs"): a PyPI package's
+     * lowercased, each run of {@code .}, {@code -} and {@code _} one {@code -}, a NuGet package's lowercased; empty
+     * for another ARN, or one whose name is normalized already.
+     */
+    public Optional<String> normalizedPackageArn(String arn) {
+        if (!AwsArnUtils.isArnFor(arn, "codeartifact")) {
+            return Optional.empty();
+        }
+        AwsArnUtils.Arn parsed = AwsArnUtils.parse(arn);
+        String[] parts = parsed.resource().split("/", -1);
+        if (parts.length != 6 || !"package".equals(parts[0]) || parts[5].isEmpty() || parts[5].contains("*")) {
+            return Optional.empty();
+        }
+        String normalized = accountingPackageName(parts[3], parts[5]);
+        if (normalized.equals(parts[5])) {
+            return Optional.empty();
+        }
+        parts[5] = normalized;
+        return Optional.of(new AwsArnUtils.Arn(parsed.partition(), parsed.service(), parsed.region(), parsed.accountId(),
+                String.join("/", parts)).toString());
+    }
+
+    /** A package group's pattern from its ARN, each percent-encoded byte decoded. */
+    private static String decodedPattern(String encoded) {
+        try {
+            return URLDecoder.decode(encoded.replace("+", "%2B"), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException malformed) {
+            throw validation("resourceArn is not a valid package group ARN.");
+        }
     }
 
     private String effectiveOwner(String domainOwner) {
@@ -6337,6 +6453,14 @@ public class CodeArtifactService implements Resettable {
      */
     private static String ownerScopedKey(String owner, String packageKey) {
         return owner + "::" + packageKey;
+    }
+
+    /**
+     * A package's name as CodeArtifact stores it and AWS writes it in ARNs ("the normalized name must be used in
+     * CodeArtifact CLI or API requests ... and in ARNs"), the name a package manager's publish of it is checked on.
+     */
+    static String normalizedPackageName(String format, String packageName) {
+        return accountingPackageName(format, packageName);
     }
 
     /**

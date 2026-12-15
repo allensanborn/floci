@@ -1,18 +1,15 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.eventbridge.EventBridgeService;
 import io.floci.aws.services.eventbridge.model.ApiDestination;
 import io.floci.aws.services.eventbridge.model.BatchParameters;
+import io.floci.aws.services.eventbridge.model.Connection;
+import io.floci.aws.services.eventbridge.model.ConnectionState;
 import io.floci.aws.services.eventbridge.model.EcsParameters;
 import io.floci.aws.services.eventbridge.model.EventBus;
 import io.floci.aws.services.eventbridge.model.HttpParameters;
@@ -24,10 +21,20 @@ import io.floci.aws.services.eventbridge.model.Target;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.node.ObjectNode;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -52,16 +59,18 @@ import java.util.stream.Collectors;
 public class EventsCfnProvisioner implements CfnResourceProvisioner {
 
     private static final Logger LOG = Logger.getLogger(EventsCfnProvisioner.class);
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = JacksonConfig.jsonMapper();
 
     private static final String DEFAULT_EVENT_BUS = "default";
     private static final String EVENT_BUS_RESOURCE_PREFIX = "event-bus/";
     /** Joins a custom bus to the rule name in a rule's physical id; neither name can contain it. */
     private static final char RULE_ID_SEPARATOR = '|';
+    private static final List<String> RULE_IDENTITY_ATTRIBUTES = List.of("EventBusName", "Arn", "RuleName");
 
     /** The shape AWS::Events::Rule's resource schema declares for its targets. */
     private static final String TARGETS = CfnPropertyTypes.propertyShape("AWS::Events::Rule", "Targets");
 
+    private static final String CONNECTION = "AWS::Events::Connection";
     private static final String EVENT_BUS_CREATED_TIME_ATTR = "FlociEventBusCreatedTime";
     private static final String EVENT_BUS_MANAGED_TAG_KEYS_ATTR = "FlociEventBusManagedTagKeys";
     private static final String EVENT_BUS_MANAGED_POLICY_ATTR = "FlociEventBusManagedPolicy";
@@ -71,6 +80,15 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
             Pattern.compile("[\\p{L}\\p{N}\\p{Z}_.:/=+\\-@]*");
     private static final Pattern STATEMENT_ID_PATTERN = Pattern.compile("[a-zA-Z0-9\\-_]+");
     private static final int STATEMENT_ID_MAX_LENGTH = 64;
+    /** Connection properties an update cannot clear (EventBridge keeps an omitted field) or replace. */
+    private static final Set<String> CONNECTION_REFUSED_DROPS = Set.of(
+            "Name", "AuthorizationType", "AuthParameters");
+    /**
+     * Connection properties a template that drops them clears. A dropped {@code Description} is not
+     * among them: CloudFormation leaves it as it is, and only an explicit empty string clears it.
+     */
+    private static final Set<String> CONNECTION_CLEARED_DROPS = Set.of(
+            "InvocationConnectivityParameters", "KmsKeyIdentifier");
 
     private final EventBridgeService eventBridgeService;
 
@@ -82,7 +100,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
     @Override
     public Set<String> resourceTypes() {
         return Set.of("AWS::Events::Rule", "AWS::Events::EventBus", "AWS::Events::EventBusPolicy",
-                "AWS::Events::ApiDestination");
+                "AWS::Events::ApiDestination", "AWS::Events::Connection");
     }
 
     @Override
@@ -92,6 +110,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
             case "AWS::Events::EventBus" -> provisionEventBus(r, props, ctx);
             case "AWS::Events::EventBusPolicy" -> provisionEventBusPolicy(r, props, ctx);
             case "AWS::Events::ApiDestination" -> provisionApiDestination(r, props, ctx);
+            case "AWS::Events::Connection" -> provisionConnection(r, props, ctx);
             default -> throw new IllegalStateException(
                     "EventsCfnProvisioner cannot handle " + r.getResourceType());
         }
@@ -124,10 +143,43 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
             case "AWS::Events::EventBus" -> deleteEventBusSafe(physicalId, region);
             case "AWS::Events::EventBusPolicy" -> removeEventBusPolicySafe(physicalId, region);
             case "AWS::Events::ApiDestination" -> deleteApiDestinationSafe(physicalId, region);
+            case "AWS::Events::Connection" -> deleteConnectionSafe(physicalId, region);
             default -> {
                 // no other type reaches this provisioner
             }
         }
+    }
+
+    @Override
+    public boolean hasReplacementUpdate(StackResource resource) {
+        return ReplacementCleanup.hasReplacement(resource);
+    }
+
+    @Override
+    public String updateCleanupPhysicalId(StackResource resource) {
+        return ReplacementCleanup.cleanupPhysicalId(resource);
+    }
+
+    @Override
+    public UpdateCleanupResult completeUpdate(StackResource resource) {
+        resource.getAttributes().remove(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR);
+        return ReplacementCleanup.complete(resource, (resourceType, physicalId, region) -> {
+            // An older debt can become the live rule under a different accepted bus alias.
+            if (!"AWS::Events::Rule".equals(resourceType)
+                    || !sameRuleBackend(physicalId, resource.getPhysicalId())) {
+                delete(resourceType, physicalId, region);
+            }
+        });
+    }
+
+    @Override
+    public UpdateCleanupResult completeDeleteCleanup(StackResource resource) {
+        return ReplacementCleanup.complete(resource, this::delete);
+    }
+
+    @Override
+    public void clearUpdate(StackResource resource) {
+        ReplacementCleanup.clear(resource);
     }
 
     private void provisionRule(StackResource r, JsonNode props, ProvisionContext ctx) {
@@ -135,6 +187,17 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         // before this run touches a target, so a rollback never puts back a target the rule stopped
         // carrying two updates ago.
         r.getAttributes().remove(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR);
+        Map<String, String> attributesBefore = new LinkedHashMap<>(r.getAttributes());
+        if (ctx.isUpdate()) {
+            ReplacementCleanup.endRollbackRetry(r);
+        }
+        ObjectNode priorIdentity = null;
+        if (ctx.isUpdate()) {
+            priorIdentity = MAPPER.createObjectNode().put("physicalId", ctx.priorPhysicalId());
+            for (String attribute : RULE_IDENTITY_ATTRIBUTES) {
+                priorIdentity.put(attribute, r.getAttributes().get(attribute));
+            }
+        }
         // Name is createOnly, so an unnamed rule keeps its name across an UpdateStack: without that it
         // was given a fresh random name on every update, creating a second rule and leaving the first
         // behind with its targets. The prior name comes out of the prior physical id, which for a rule
@@ -149,11 +212,8 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         String roleArn = ctx.resolveOptional(props, "RoleArn");
         String scheduleExpression = ctx.resolveOptional(props, "ScheduleExpression");
 
-        String eventPattern = null;
-        if (props != null && props.has("EventPattern") && !props.get("EventPattern").isNull()) {
-            JsonNode patternNode = ctx.engine().resolveNode(props.get("EventPattern"));
-            eventPattern = patternNode.toString();
-        }
+        String eventPattern = props == null ? null
+                : ctx.engine().resolveJsonAttribute(props.path("EventPattern"));
 
         String stateStr = ctx.resolveOptional(props, "State");
         RuleState state = "DISABLED".equals(stateStr) ? RuleState.DISABLED : RuleState.ENABLED;
@@ -162,21 +222,36 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         // touches the rule.
         List<Target> targets = declaredTargets(props, ctx);
 
+        String physicalId = rulePhysicalId(ruleName, busName, ctx.accountId());
+        String priorPhysicalId = ctx.priorPhysicalId();
+        if (ctx.isUpdate()) {
+            String priorBus = busNameOf(priorPhysicalId);
+            priorPhysicalId = rulePhysicalId(ruleNameOf(priorPhysicalId),
+                    priorBus != null ? priorBus : attributesBefore.get("EventBusName"), ctx.accountId());
+        }
+        boolean replaced = ctx.isUpdate() && !sameRuleBackend(physicalId, priorPhysicalId);
+        boolean replacementPreexisting = replaced && eventBridgeService.ruleExists(ruleName, busName, ctx.region());
         Rule rule = eventBridgeService.putRule(ruleName, busName, eventPattern, scheduleExpression,
                 state, description, roleArn, Map.of(), ctx.region());
-        r.setPhysicalId(rulePhysicalId(ruleName, busName, ctx.accountId()));
+        r.setPhysicalId(physicalId);
         r.getAttributes().put("Arn", rule.getArn());
         r.getAttributes().put("RuleName", ruleName);
         // The bus as the template gave it, name or ARN. The physical id carries it too; this copy is
         // what a delete reads for a rule saved before the physical id did.
         if (busName != null && !busName.isBlank()) {
             r.getAttributes().put("EventBusName", busName);
+        } else {
+            r.getAttributes().remove("EventBusName");
         }
 
         if (ctx.isUpdate()) {
-            snapshotTargetsBeforeUpdate(r, ruleName, busName, ctx.region());
+            ReplacementCleanup.record(r, ctx.withPriorPhysicalId(priorPhysicalId), attributesBefore,
+                    replaced, !replacementPreexisting);
         }
         try {
+            if (ctx.isUpdate()) {
+                snapshotTargetsBeforeUpdate(r, ruleName, busName, ctx.region(), priorIdentity);
+            }
             if (!targets.isEmpty()) {
                 eventBridgeService.putTargets(ruleName, busName, targets, ctx.region());
             }
@@ -205,10 +280,10 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
             return targets;
         }
         for (JsonNode resolved : targetNodes) {
-            String targetId = resolved.path("Id").asText(null);
-            String targetArn = resolved.path("Arn").asText(null);
-            String input = resolved.path("Input").asText(null);
-            String inputPath = resolved.path("InputPath").asText(null);
+            String targetId = JsonNodes.asText(resolved.path("Id"), null);
+            String targetArn = JsonNodes.asText(resolved.path("Arn"), null);
+            String input = JsonNodes.asText(resolved.path("Input"), null);
+            String inputPath = JsonNodes.asText(resolved.path("InputPath"), null);
             if (targetId == null || targetArn == null) {
                 continue;
             }
@@ -224,7 +299,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
             }
             JsonNode sqsParamsNode = resolved.path("SqsParameters");
             if (!sqsParamsNode.isMissingNode() && sqsParamsNode.isObject()) {
-                String messageGroupId = sqsParamsNode.path("MessageGroupId").asText(null);
+                String messageGroupId = JsonNodes.asText(sqsParamsNode.path("MessageGroupId"), null);
                 if (messageGroupId != null) {
                     SqsParameters sqsParameters = new SqsParameters();
                     sqsParameters.setMessageGroupId(messageGroupId);
@@ -235,8 +310,8 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
             if (!batchParamsNode.isMissingNode() && batchParamsNode.isObject()) {
                 JsonNode arrayProperties = batchParamsNode.path("ArrayProperties");
                 BatchParameters batchParameters = new BatchParameters();
-                batchParameters.setJobDefinition(batchParamsNode.path("JobDefinition").asText(null));
-                batchParameters.setJobName(batchParamsNode.path("JobName").asText(null));
+                batchParameters.setJobDefinition(JsonNodes.asText(batchParamsNode.path("JobDefinition"), null));
+                batchParameters.setJobName(JsonNodes.asText(batchParamsNode.path("JobName"), null));
                 if (arrayProperties.isObject()) {
                     batchParameters.setArrayProperties(jsonObjectToMap(arrayProperties));
                 }
@@ -245,7 +320,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
                 }
                 target.setBatchParameters(batchParameters);
             }
-            target.setRoleArn(resolved.path("RoleArn").asText(null));
+            target.setRoleArn(JsonNodes.asText(resolved.path("RoleArn"), null));
             JsonNode appSyncParamsNode = resolved.path("AppSyncParameters");
             if (appSyncParamsNode.isObject()) {
                 target.setAppSyncParameters(MAPPER.convertValue(appSyncParamsNode, Target.AppSyncParameters.class));
@@ -277,11 +352,13 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
      * <p>The rule name, its bus and the region travel with the targets because the rollback hook is
      * handed the stack resource alone, and those three are how targets are addressed.
      */
-    private void snapshotTargetsBeforeUpdate(StackResource r, String ruleName, String busName, String region) {
+    private void snapshotTargetsBeforeUpdate(StackResource r, String ruleName, String busName, String region,
+                                             ObjectNode priorIdentity) {
         ObjectNode snapshot = MAPPER.createObjectNode();
         snapshot.put("ruleName", ruleName);
         snapshot.put("busName", busName);
         snapshot.put("region", region);
+        snapshot.set("identity", priorIdentity);
         snapshot.set("targets", MAPPER.valueToTree(
                 eventBridgeService.listTargetsByRule(ruleName, busName, region)));
         r.getAttributes().put(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR, snapshot.toString());
@@ -303,12 +380,13 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
      */
     private void restoreTargetsAfterFailedUpdate(StackResource r, RuntimeException updateFailure) {
         String rawSnapshot = r.getAttributes().get(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR);
-        if (rawSnapshot == null) {
-            return;
-        }
         try {
-            restoreSnapshottedTargets(r, MAPPER.readTree(rawSnapshot));
-        } catch (RuntimeException | JsonProcessingException restoreFailure) {
+            if (rawSnapshot != null) {
+                restoreSnapshottedTargets(r, MAPPER.readTree(rawSnapshot));
+            } else {
+                ReplacementCleanup.rollback(r, this::delete);
+            }
+        } catch (RuntimeException  restoreFailure) {
             if (restoreFailure != updateFailure) {
                 updateFailure.addSuppressed(restoreFailure);
             }
@@ -328,8 +406,24 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
      */
     @Override
     public boolean retainsFailedUpdateState(StackResource resource) {
-        return "AWS::Events::EventBus".equals(resource.getResourceType())
-                && resource.getAttributes().containsKey(CfnRollback.EVENT_BUS_UPDATE_SNAPSHOT_ATTR);
+        return ("AWS::Events::EventBus".equals(resource.getResourceType())
+                && resource.getAttributes().containsKey(CfnRollback.EVENT_BUS_UPDATE_SNAPSHOT_ATTR))
+                || ("AWS::Events::Rule".equals(resource.getResourceType())
+                && (resource.getAttributes().containsKey(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR)
+                    || ReplacementCleanup.hasRollbackState(resource)));
+    }
+
+    @Override
+    public void mergeFailedUpdateResourceTracking(StackResource previous, StackResource attempted) {
+        if (!"AWS::Events::Rule".equals(attempted.getResourceType())) {
+            return;
+        }
+        ReplacementCleanup.mergeDisplaced(previous, attempted);
+        String snapshot = attempted.getAttributes().get(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR);
+        previous.getAttributes().remove(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR);
+        if (snapshot != null && attempted.getAttributes().containsKey(CfnRollback.UPDATE_ROLLBACK_FAILURE_ATTR)) {
+            previous.getAttributes().put(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR, snapshot);
+        }
     }
 
     /**
@@ -352,13 +446,17 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         if ("AWS::Events::EventBus".equals(resource.getResourceType())) {
             return rollbackEventBusUpdate(resource);
         }
+        if ("AWS::Events::Connection".equals(resource.getResourceType())) {
+            return rollbackConnectionUpdate(resource);
+        }
         String rawSnapshot = resource.getAttributes().get(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR);
         if (rawSnapshot == null) {
-            return false;
+            return "AWS::Events::Rule".equals(resource.getResourceType())
+                    && ReplacementCleanup.rollback(resource, this::delete);
         }
         try {
             restoreSnapshottedTargets(resource, MAPPER.readTree(rawSnapshot));
-        } catch (JsonProcessingException unreadableSnapshot) {
+        } catch (JacksonException unreadableSnapshot) {
             throw new IllegalStateException("Could not read the rule target snapshot for "
                     + resource.getLogicalId(), unreadableSnapshot);
         }
@@ -368,7 +466,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
     private void restoreSnapshottedTargets(StackResource resource, JsonNode snapshot) {
         String ruleName = snapshotText(snapshot, "ruleName");
         String busName = snapshotText(snapshot, "busName");
-        String region = snapshot.get("region").asText();
+        String region = JsonNodes.asText(snapshot.get("region"));
         List<Target> restored = MAPPER.convertValue(
                 snapshot.path("targets"), new TypeReference<List<Target>>() { });
         Set<String> restoredIds = restored.stream().map(Target::getId).collect(Collectors.toSet());
@@ -382,13 +480,26 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         if (!restored.isEmpty()) {
             eventBridgeService.restoreAcceptedTargets(ruleName, busName, restored, region);
         }
+        ReplacementCleanup.rollback(resource, this::delete);
+        JsonNode identity = snapshot.path("identity");
+        if (identity.isObject()) {
+            resource.setPhysicalId(snapshotText(identity, "physicalId"));
+            for (String attribute : RULE_IDENTITY_ATTRIBUTES) {
+                String value = snapshotText(identity, attribute);
+                if (value == null) {
+                    resource.getAttributes().remove(attribute);
+                } else {
+                    resource.getAttributes().put(attribute, value);
+                }
+            }
+        }
         resource.getAttributes().remove(CfnRollback.RULE_TARGETS_SNAPSHOT_ATTR);
     }
 
     /** A snapshotted string, or null when the rule carried none. */
     private static String snapshotText(JsonNode snapshot, String property) {
         JsonNode value = snapshot.get(property);
-        return value == null || value.isNull() ? null : value.asText();
+        return value == null || value.isNull() ? null : JsonNodes.asText(value);
     }
 
     /**
@@ -410,8 +521,8 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
     /**
      * Provisions an {@code AWS::Events::EventBus} (a custom EventBridge event bus). Without this the
      * resource would fall through to the generic stub, which assigns a physical id but never registers
-     * the bus with the EventBridge service, so any {@code AWS::Events::Rule} (or PutEvents) targeting
-     * the bus fails "EventBus not found". Per the AWS spec, {@code Ref} returns the bus <em>name</em>
+     * the bus with the EventBridge service, so any {@code AWS::Events::Rule} targeting the bus fails with
+     * "Event bus ... does not exist.". Per the AWS spec, {@code Ref} returns the bus <em>name</em>
      * (not the ARN), so the physical id is the name; {@code Fn::GetAtt "Arn"} exposes the ARN.
      */
     private void provisionEventBus(StackResource r, JsonNode props, ProvisionContext ctx) {
@@ -497,7 +608,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
                     "AWS::Events::EventBus Properties must be an object.", 400);
         }
         List<String> unsupported = new ArrayList<>();
-        props.fieldNames().forEachRemaining(name -> {
+        props.propertyNames().iterator().forEachRemaining(name -> {
             if (!EVENT_BUS_SUPPORTED_PROPERTIES.contains(name)) {
                 unsupported.add(name);
             }
@@ -554,8 +665,8 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
                 throw new AwsException("ValidationError",
                         "Each AWS::Events::EventBus tag must be an object.", 400);
             }
-            String key = entry.path("Key").asText(null);
-            String value = entry.path("Value").asText(null);
+            String key = JsonNodes.asText(entry.path("Key"), null);
+            String value = JsonNodes.asText(entry.path("Value"), null);
             if (key == null || key.isEmpty() || key.length() > 128) {
                 throw new AwsException("ValidationError",
                         "Event bus tag Key must contain 1 to 128 characters.", 400);
@@ -605,7 +716,22 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         if (props == null || !props.has("Policy") || props.get("Policy").isNull()) {
             return JsonNodeFactory.instance.nullNode();
         }
-        return ctx.engine().resolveNode(props.get("Policy"));
+        JsonNode policy = ctx.engine().resolveNode(props.get("Policy"));
+        if (policy == null || policy.isNull() || policy.isMissingNode()) {
+            return JsonNodeFactory.instance.nullNode();
+        }
+        if (policy.isString()) {
+            try {
+                policy = MAPPER.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                        .readTree(policy.stringValue(null));
+            } catch (JacksonException e) {
+                throw new AwsException("ValidationError", "EventBus Policy must contain valid JSON.", 400);
+            }
+        }
+        if (policy == null || !policy.isObject()) {
+            throw new AwsException("ValidationError", "EventBus Policy must resolve to a JSON object.", 400);
+        }
+        return policy;
     }
 
     private JsonNode parseEventBusPolicy(String policy, String source) {
@@ -614,6 +740,10 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         }
         try {
             JsonNode parsed = MAPPER.readTree(policy);
+            // Older stacks stored string policies with an extra layer of JSON quoting.
+            if (parsed != null && parsed.isString()) {
+                parsed = MAPPER.readTree(parsed.stringValue(null));
+            }
             return parsed != null ? parsed : JsonNodeFactory.instance.nullNode();
         } catch (Exception e) {
             throw new AwsException("InternalFailure",
@@ -666,8 +796,8 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         if (snapshot == null) {
             return false;
         }
-        reconcileEventBusTags(snapshot.path("arn").asText(), CfnRollback.snapshotTagKeys(snapshot),
-                CfnRollback.snapshotTags(snapshot), snapshot.path("region").asText());
+        reconcileEventBusTags(JsonNodes.asText(snapshot.path("arn")), CfnRollback.snapshotTagKeys(snapshot),
+                CfnRollback.snapshotTags(snapshot), JsonNodes.asText(snapshot.path("region")));
         String managedTagKeys = snapshotText(snapshot, "managedTagKeys");
         if (managedTagKeys == null) {
             resource.getAttributes().remove(EVENT_BUS_MANAGED_TAG_KEYS_ATTR);
@@ -700,7 +830,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
                 throw new IllegalArgumentException("managed tag keys are not an array");
             }
             Set<String> result = new HashSet<>();
-            keys.forEach(key -> result.add(key.asText()));
+            keys.forEach(key -> result.add(JsonNodes.asText(key)));
             return result;
         } catch (Exception e) {
             throw new AwsException("InternalFailure",
@@ -743,6 +873,12 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
             return DEFAULT_EVENT_BUS.equals(busName) ? ruleName : busName + RULE_ID_SEPARATOR + ruleName;
         }
         return busNameOrArn + RULE_ID_SEPARATOR + ruleName;
+    }
+
+    private static boolean sameRuleBackend(String first, String second) {
+        return first != null && second != null && ruleNameOf(first).equals(ruleNameOf(second))
+                && EventBridgeService.resolvedBusName(busNameOf(first))
+                        .equals(EventBridgeService.resolvedBusName(busNameOf(second)));
     }
 
     /** The rule name a rule's physical id carries: all of it, or what follows its custom bus. */
@@ -860,7 +996,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
                 }
                 ArrayNode statements = policy.withArray("Statement");
                 for (int i = 0; i < statements.size(); i++) {
-                    if (statementId.equals(statements.get(i).path("Sid").asText(null))) {
+                    if (statementId.equals(JsonNodes.asText(statements.get(i).path("Sid"), null))) {
                         statements.remove(i);
                         break;
                     }
@@ -884,9 +1020,9 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         String conditionJson = null;
         if (props != null && props.has("Condition") && !props.get("Condition").isNull()) {
             JsonNode c = ctx.engine().resolveNode(props.get("Condition"));
-            String type = c.path("Type").asText(null);
-            String key = c.path("Key").asText(null);
-            String value = c.path("Value").asText(null);
+            String type = JsonNodes.asText(c.path("Type"), null);
+            String key = JsonNodes.asText(c.path("Key"), null);
+            String value = JsonNodes.asText(c.path("Value"), null);
             if (type != null && key != null && value != null) {
                 ObjectNode condition = MAPPER.createObjectNode();
                 condition.set(type, MAPPER.createObjectNode().put(key, value));
@@ -941,7 +1077,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         String description = ctx.resolveOptional(props, "Description");
         Integer rateLimit = null;
         if (props != null && props.has("InvocationRateLimitPerSecond") && !props.get("InvocationRateLimitPerSecond").isNull()) {
-            rateLimit = props.get("InvocationRateLimitPerSecond").asInt();
+            rateLimit = JsonNodes.asInt(props.get("InvocationRateLimitPerSecond"), 0);
         }
 
         // A snapshot describes the update in flight; one an earlier update left behind is stale
@@ -993,18 +1129,18 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
         JsonNode snapshot;
         try {
             snapshot = MAPPER.readTree(raw);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Could not read the API destination update snapshot for "
                     + resource.getLogicalId(), e);
         }
-        eventBridgeService.restoreApiDestination(snapshot.path("name").asText(),
+        eventBridgeService.restoreApiDestination(JsonNodes.asText(snapshot.path("name")),
                 snapshotText(snapshot, "description"),
                 snapshotText(snapshot, "connectionArn"),
                 snapshotText(snapshot, "invocationEndpoint"),
                 snapshotText(snapshot, "httpMethod"),
                 snapshot.hasNonNull("invocationRateLimitPerSecond")
-                        ? snapshot.get("invocationRateLimitPerSecond").asInt() : null,
-                snapshot.path("region").asText());
+                        ? JsonNodes.asInt(snapshot.get("invocationRateLimitPerSecond"), 0) : null,
+                JsonNodes.asText(snapshot.path("region")));
         resource.getAttributes().remove(CfnRollback.API_DESTINATION_UPDATE_SNAPSHOT_ATTR);
         return true;
     }
@@ -1016,13 +1152,139 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
     }
 
     /**
+     * {@code AWS::Events::Connection}: {@code Ref} is the connection name, {@code Fn::GetAtt} gives
+     * {@code Arn} and {@code SecretArn}. An update changes the supplied properties in place, and a
+     * template that drops {@code InvocationConnectivityParameters} or {@code KmsKeyIdentifier}
+     * clears it. A dropped {@code Description} stays as it is and an empty one clears it. These
+     * follow what a real AWS account does, checked against a stack. EventBridge's UpdateConnection leaves an omitted
+     * {@code AuthorizationType} or {@code AuthParameters} as it is, so dropping one is refused rather
+     * than left silently stale, and a different name is a replacement, refused too. The properties are
+     * read as the resource handler reads them, so an {@code ApiKeyAuthParameters} without its
+     * {@code ApiKeyValue} fails the resource. A connection an older Floci stubbed names nothing that
+     * exists, so an update creates it.
+     */
+    private void provisionConnection(StackResource r, JsonNode template, ProvisionContext ctx) {
+        // A snapshot describes the update in flight; one an earlier update left behind is stale, and
+        // a check below that refuses this update would otherwise leave it for the rollback to restore
+        r.getAttributes().remove(CfnRollback.CONNECTION_UPDATE_SNAPSHOT_ATTR);
+        Map<String, String> attributesBefore = new HashMap<>(r.getAttributes());
+        boolean updating = ctx.isUpdate() && !CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), attributesBefore);
+        Set<String> cleared = new HashSet<>();
+        if (updating) {
+            for (String dropped : ctx.changes(CONNECTION, template).dropped()) {
+                if (CONNECTION_REFUSED_DROPS.contains(dropped)) {
+                    throw new AwsException("ValidationError", "Removing " + dropped
+                            + " from a Connection is not supported: EventBridge keeps the value it has.", 400);
+                }
+                if (CONNECTION_CLEARED_DROPS.contains(dropped)) {
+                    cleared.add(dropped);
+                }
+            }
+        }
+        JsonNode props = new CfnPropertyTypes.HandlerReader(ctx.engine()).read(CONNECTION, template);
+        String name = ctx.stablePhysicalName(
+                ctx.resolveOptional(props, "Name"), r.getLogicalId(), 64, false);
+        if (updating && ctx.priorPhysicalId() != null && !ctx.priorPhysicalId().equals(name)) {
+            throw new AwsException("ValidationError",
+                    "Updating Connection Name requires resource replacement, which is not supported.", 400);
+        }
+
+        String description = ctx.resolveOptional(props, "Description");
+        String authorizationType = ctx.resolveOptional(props, "AuthorizationType");
+        String authParameters = resolvedObjectAsJson(props, "AuthParameters", ctx);
+        String connectivityParameters = resolvedObjectAsJson(props, "InvocationConnectivityParameters", ctx);
+        String kmsKeyIdentifier = ctx.resolveOptional(props, "KmsKeyIdentifier");
+
+        Connection connection;
+        if (updating && ctx.reusesPriorEntity(name)) {
+            snapshotConnectionBeforeUpdate(r, eventBridgeService.describeConnection(name, ctx.region()),
+                    ctx.region());
+            connection = eventBridgeService.updateConnection(name, description, authorizationType,
+                    authParameters, connectivityParameters, kmsKeyIdentifier, cleared, ctx.region());
+        } else {
+            connection = eventBridgeService.createConnection(name, description, authorizationType,
+                    authParameters, connectivityParameters, kmsKeyIdentifier, ctx.region());
+        }
+
+        r.setPhysicalId(name);
+        String arn = connection.getConnectionArn();
+        r.getAttributes().put("Arn", arn);
+        // The ARN EventBridge allows in a policy is the one without the trailing id: connection/<name>
+        r.getAttributes().put("ArnForPolicy", arn.substring(0, arn.lastIndexOf('/')));
+        r.getAttributes().put("SecretArn", connection.getSecretArn());
+        r.getAttributes().put("Name", name);
+    }
+
+    /**
+     * A nested object property with its intrinsics resolved, as the JSON text EventBridge stores;
+     * null when the property is absent or empty, which the service reads as "not supplied".
+     */
+    private static String resolvedObjectAsJson(JsonNode props, String name, ProvisionContext ctx) {
+        if (props == null || !props.has(name) || props.get(name).isNull()) {
+            return null;
+        }
+        JsonNode resolved = ctx.engine().resolveNode(props.get(name));
+        return resolved != null && resolved.isObject() && !resolved.isEmpty() ? resolved.toString() : null;
+    }
+
+    private void snapshotConnectionBeforeUpdate(StackResource r, Connection current, String region) {
+        ObjectNode snapshot = MAPPER.createObjectNode();
+        snapshot.put("region", region);
+        snapshot.put("name", current.getName());
+        snapshot.put("description", current.getDescription());
+        snapshot.put("authorizationType", current.getAuthorizationType());
+        snapshot.put("authParameters", current.getAuthParameters());
+        snapshot.put("invocationConnectivityParameters", current.getInvocationConnectivityParameters());
+        snapshot.put("kmsKeyIdentifier", current.getKmsKeyIdentifier());
+        snapshot.put("connectionState",
+                current.getConnectionState() == null ? null : current.getConnectionState().name());
+        snapshot.put("stateReason", current.getStateReason());
+        snapshot.put("lastModifiedTime",
+                current.getLastModifiedTime() == null ? null : current.getLastModifiedTime().toString());
+        snapshot.put("lastAuthorizedTime",
+                current.getLastAuthorizedTime() == null ? null : current.getLastAuthorizedTime().toString());
+        r.getAttributes().put(CfnRollback.CONNECTION_UPDATE_SNAPSHOT_ATTR, snapshot.toString());
+    }
+
+    // The snapshot is spent only once the restore succeeded: a restore that throws leaves it for the next attempt
+    private boolean rollbackConnectionUpdate(StackResource resource) {
+        JsonNode snapshot = CfnRollback.updateSnapshot(resource, CfnRollback.CONNECTION_UPDATE_SNAPSHOT_ATTR);
+        if (snapshot == null) {
+            return false;
+        }
+        Connection previous = new Connection();
+        previous.setName(JsonNodes.asText(snapshot.path("name")));
+        previous.setDescription(snapshotText(snapshot, "description"));
+        previous.setAuthorizationType(snapshotText(snapshot, "authorizationType"));
+        previous.setAuthParameters(snapshotText(snapshot, "authParameters"));
+        previous.setInvocationConnectivityParameters(snapshotText(snapshot, "invocationConnectivityParameters"));
+        previous.setKmsKeyIdentifier(snapshotText(snapshot, "kmsKeyIdentifier"));
+        String state = snapshotText(snapshot, "connectionState");
+        previous.setConnectionState(state == null ? null : ConnectionState.valueOf(state));
+        previous.setStateReason(snapshotText(snapshot, "stateReason"));
+        String modified = snapshotText(snapshot, "lastModifiedTime");
+        previous.setLastModifiedTime(modified == null ? null : Instant.parse(modified));
+        String authorized = snapshotText(snapshot, "lastAuthorizedTime");
+        previous.setLastAuthorizedTime(authorized == null ? null : Instant.parse(authorized));
+        eventBridgeService.restoreConnection(previous, JsonNodes.asText(snapshot.path("region")));
+        resource.getAttributes().remove(CfnRollback.CONNECTION_UPDATE_SNAPSHOT_ATTR);
+        return true;
+    }
+
+    private void deleteConnectionSafe(String name, String region) {
+        CfnDeletes.safeDelete("EventBridge connection", name,
+                () -> eventBridgeService.deleteConnection(name, region),
+                "ResourceNotFoundException");
+    }
+
+    /**
      * A template's {@code EcsParameters} in the shape PutTargets takes. The resource schema
      * capitalizes members the EventBridge API spells in camel case ({@code AwsVpcConfiguration},
      * the placement and capacity provider items) and names two lists differently
      * ({@code PlacementStrategies}, {@code TagList}); the rest is the same.
      */
     private static ObjectNode ecsParametersInApiShape(JsonNode template) {
-        ObjectNode api = template.deepCopy();
+        ObjectNode api = (ObjectNode) template.deepCopy();
         rename(api, "PlacementStrategies", "PlacementStrategy");
         rename(api, "TagList", "Tags");
         if (api.get("NetworkConfiguration") instanceof ObjectNode network) {
@@ -1056,7 +1318,7 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
     /** Copied from the monolith: the shared original serves six other callers and stays there. */
     private Map<String, Object> jsonObjectToMap(JsonNode node) {
         Map<String, Object> out = new LinkedHashMap<>();
-        node.fields().forEachRemaining(e -> out.put(e.getKey(), jsonNodeToValue(e.getValue())));
+        node.properties().iterator().forEachRemaining(e -> out.put(e.getKey(), jsonNodeToValue(e.getValue())));
         return out;
     }
 
@@ -1073,14 +1335,14 @@ public class EventsCfnProvisioner implements CfnResourceProvisioner {
             return values;
         }
         if (node.isBoolean()) {
-            return node.asBoolean();
+            return JsonNodes.asBoolean(node, false);
         }
         if (node.isIntegralNumber()) {
-            return node.asLong();
+            return JsonNodes.asLong(node, 0L);
         }
         if (node.isFloatingPointNumber()) {
-            return node.asDouble();
+            return JsonNodes.asDouble(node, 0.0);
         }
-        return node.asText();
+        return JsonNodes.asText(node);
     }
 }

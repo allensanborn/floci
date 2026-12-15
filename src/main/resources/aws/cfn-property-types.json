@@ -2,19 +2,32 @@
   "_source": {
     "generator": "tools/aws/regen_cfn_property_types.py",
     "schemas": "https://schema.cloudformation.us-east-1.amazonaws.com/CloudformationSchema.zip",
-    "retrieved": "2026-11-18",
+    "retrieved": "2026-12-11",
     "note": "make cfn-property-types-verify checks the file against AWS."
   },
   "operations": {
     "AWS::AutoScaling::LaunchConfiguration": "AWS::AutoScaling::LaunchConfiguration",
+    "AWS::CloudWatch::OTelEnrichment": "AWS::CloudWatch::OTelEnrichment",
+    "AWS::CloudWatch::ResourceMetricsConfiguration": "AWS::CloudWatch::ResourceMetricsConfiguration",
     "AWS::DSQL::Cluster": "AWS::DSQL::Cluster",
     "AWS::EC2::Instance": "AWS::EC2::Instance",
     "AWS::EC2::LaunchTemplate": "AWS::EC2::LaunchTemplate",
     "AWS::ECS::TaskDefinition": "AWS::ECS::TaskDefinition",
     "AWS::EKS::Cluster": "AWS::EKS::Cluster",
+    "AWS::EMR::Cluster": "AWS::EMR::Cluster",
+    "AWS::EMR::InstanceFleetConfig": "AWS::EMR::InstanceFleetConfig",
+    "AWS::EMR::InstanceGroupConfig": "AWS::EMR::InstanceGroupConfig",
+    "AWS::EMR::SecurityConfiguration": "AWS::EMR::SecurityConfiguration",
+    "AWS::EMR::Step": "AWS::EMR::Step",
+    "AWS::EMR::Studio": "AWS::EMR::Studio",
+    "AWS::EMR::StudioSessionMapping": "AWS::EMR::StudioSessionMapping",
+    "AWS::EMRContainers::VirtualCluster": "AWS::EMRContainers::VirtualCluster",
+    "AWS::EMRServerless::Application": "AWS::EMRServerless::Application",
+    "AWS::Events::Connection": "AWS::Events::Connection",
     "AWS::Events::Rule": "AWS::Events::Rule",
     "AWS::Lambda::Function": "AWS::Lambda::Function",
     "AWS::Lambda::LayerVersion": "AWS::Lambda::LayerVersion",
+    "AWS::ObservabilityAdmin::TelemetryEnrichment": "AWS::ObservabilityAdmin::TelemetryEnrichment",
     "AWS::SES::ConfigurationSetEventDestination": "AWS::SES::ConfigurationSetEventDestination"
   },
   "shapes": {
@@ -48,7 +61,8 @@
     },
     "AWS::AutoScaling::LaunchConfiguration.BlockDeviceMappings": {
       "type": "list",
-      "member": "AWS::AutoScaling::LaunchConfiguration/BlockDeviceMapping"
+      "member": "AWS::AutoScaling::LaunchConfiguration/BlockDeviceMapping",
+      "uniqueItems": true
     },
     "AWS::AutoScaling::LaunchConfiguration.ClassicLinkVPCSecurityGroups": {
       "type": "list",
@@ -99,6 +113,102 @@
         "HttpEndpoint": "String"
       }
     },
+    "AWS::CloudWatch::OTelEnrichment": {
+      "type": "structure",
+      "members": {
+        "AccountId": "String",
+        "Status": "AWS::CloudWatch::OTelEnrichment/Status",
+        "IncludeFilters": "AWS::CloudWatch::OTelEnrichment.IncludeFilters",
+        "ExcludeFilters": "AWS::CloudWatch::OTelEnrichment.ExcludeFilters",
+        "EnableTagEnrichment": "Boolean"
+      }
+    },
+    "AWS::CloudWatch::OTelEnrichment.ExcludeFilters": {
+      "type": "list",
+      "member": "AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector",
+      "maxItems": 100,
+      "uniqueItems": true
+    },
+    "AWS::CloudWatch::OTelEnrichment.IncludeFilters": {
+      "type": "list",
+      "member": "AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector",
+      "maxItems": 100,
+      "uniqueItems": true
+    },
+    "AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector": {
+      "type": "structure",
+      "members": {
+        "Namespace": "AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector.Namespace",
+        "MetricNames": "AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector.MetricNames"
+      },
+      "required": [
+        "Namespace"
+      ]
+    },
+    "AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector.MetricNames": {
+      "type": "list",
+      "member": "AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector.MetricNames[]",
+      "maxItems": 100,
+      "uniqueItems": true
+    },
+    "AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector.MetricNames[]": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "AWS::CloudWatch::OTelEnrichment/OTelEnrichmentMetricSelector.Namespace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^[^:].*$"
+    },
+    "AWS::CloudWatch::OTelEnrichment/Status": {
+      "type": "string"
+    },
+    "AWS::CloudWatch::ResourceMetricsConfiguration": {
+      "type": "structure",
+      "members": {
+        "ResourceArn": "AWS::CloudWatch::ResourceMetricsConfiguration.ResourceArn",
+        "MetricSelections": "AWS::CloudWatch::ResourceMetricsConfiguration.MetricSelections",
+        "CreatedAt": "String",
+        "UpdatedAt": "String"
+      },
+      "required": [
+        "ResourceArn"
+      ]
+    },
+    "AWS::CloudWatch::ResourceMetricsConfiguration.MetricSelections": {
+      "type": "list",
+      "member": "AWS::CloudWatch::ResourceMetricsConfiguration/ResourceMetricSelection",
+      "minItems": 1,
+      "maxItems": 1
+    },
+    "AWS::CloudWatch::ResourceMetricsConfiguration.ResourceArn": {
+      "type": "string",
+      "minLength": 20,
+      "maxLength": 2048,
+      "pattern": "^arn:[a-zA-Z0-9-]+:[a-zA-Z0-9-]+:[a-zA-Z0-9-]*:\\d{12}:.+$"
+    },
+    "AWS::CloudWatch::ResourceMetricsConfiguration/ResourceMetricSelection": {
+      "type": "structure",
+      "members": {
+        "IncludeMetrics": "AWS::CloudWatch::ResourceMetricsConfiguration/ResourceMetricSelection.IncludeMetrics"
+      },
+      "required": [
+        "IncludeMetrics"
+      ]
+    },
+    "AWS::CloudWatch::ResourceMetricsConfiguration/ResourceMetricSelection.IncludeMetrics": {
+      "type": "list",
+      "member": "AWS::CloudWatch::ResourceMetricsConfiguration/ResourceMetricSelection.IncludeMetrics[]",
+      "minItems": 1,
+      "maxItems": 500
+    },
+    "AWS::CloudWatch::ResourceMetricsConfiguration/ResourceMetricSelection.IncludeMetrics[]": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
     "AWS::DSQL::Cluster": {
       "type": "structure",
       "members": {
@@ -116,7 +226,9 @@
         "VpcEndpoint": "String",
         "PolicyVersion": "String",
         "PolicyDocument": "String",
-        "MetricGroups": "AWS::DSQL::Cluster.MetricGroups"
+        "MetricGroups": "AWS::DSQL::Cluster.MetricGroups",
+        "RecoveryPeriodInDays": "Integer",
+        "Source": "AWS::DSQL::Cluster.Source"
       }
     },
     "AWS::DSQL::Cluster.EncryptionDetails": {
@@ -129,7 +241,9 @@
     },
     "AWS::DSQL::Cluster.MetricGroups": {
       "type": "list",
-      "member": "AWS::DSQL::Cluster/MetricGroup"
+      "member": "AWS::DSQL::Cluster/MetricGroup",
+      "maxItems": 20,
+      "uniqueItems": true
     },
     "AWS::DSQL::Cluster.MultiRegionProperties": {
       "type": "structure",
@@ -140,11 +254,22 @@
     },
     "AWS::DSQL::Cluster.MultiRegionProperties.Clusters": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": true
+    },
+    "AWS::DSQL::Cluster.Source": {
+      "type": "structure",
+      "members": {
+        "PointInTime": "AWS::DSQL::Cluster/PointInTimeSource"
+      },
+      "required": [
+        "PointInTime"
+      ]
     },
     "AWS::DSQL::Cluster.Tags": {
       "type": "list",
-      "member": "AWS::DSQL::Cluster/Tag"
+      "member": "AWS::DSQL::Cluster/Tag",
+      "uniqueItems": false
     },
     "AWS::DSQL::Cluster/MetricGroup": {
       "type": "structure",
@@ -154,6 +279,24 @@
       "required": [
         "MetricGroup"
       ]
+    },
+    "AWS::DSQL::Cluster/PointInTimeSource": {
+      "type": "structure",
+      "members": {
+        "SourceClusterIdentifier": "String",
+        "Target": "AWS::DSQL::Cluster/PointInTimeTarget"
+      },
+      "required": [
+        "SourceClusterIdentifier",
+        "Target"
+      ]
+    },
+    "AWS::DSQL::Cluster/PointInTimeTarget": {
+      "type": "structure",
+      "members": {
+        "Timestamp": "String",
+        "Timespec": "AWS::DSQL::Cluster/Timespec"
+      }
     },
     "AWS::DSQL::Cluster/Tag": {
       "type": "structure",
@@ -176,6 +319,16 @@
       "minLength": 1,
       "maxLength": 256
     },
+    "AWS::DSQL::Cluster/Timespec": {
+      "type": "structure",
+      "members": {
+        "Seconds": "Integer",
+        "Nanoseconds": "Integer"
+      },
+      "required": [
+        "Seconds"
+      ]
+    },
     "AWS::EC2::Instance": {
       "type": "structure",
       "members": {
@@ -191,6 +344,7 @@
         "MetadataOptions": "AWS::EC2::Instance/MetadataOptions",
         "InstanceId": "String",
         "CpuOptions": "AWS::EC2::Instance.CpuOptions",
+        "AvailabilityZoneId": "String",
         "AvailabilityZone": "String",
         "PrivateDnsNameOptions": "AWS::EC2::Instance/PrivateDnsNameOptions",
         "HostId": "String",
@@ -231,7 +385,8 @@
     },
     "AWS::EC2::Instance.BlockDeviceMappings": {
       "type": "list",
-      "member": "AWS::EC2::Instance/BlockDeviceMapping"
+      "member": "AWS::EC2::Instance/BlockDeviceMapping",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.CpuOptions": {
       "type": "structure",
@@ -248,11 +403,13 @@
     },
     "AWS::EC2::Instance.ElasticGpuSpecifications": {
       "type": "list",
-      "member": "AWS::EC2::Instance/ElasticGpuSpecification"
+      "member": "AWS::EC2::Instance/ElasticGpuSpecification",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.ElasticInferenceAccelerators": {
       "type": "list",
-      "member": "AWS::EC2::Instance/ElasticInferenceAccelerator"
+      "member": "AWS::EC2::Instance/ElasticInferenceAccelerator",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.EnclaveOptions": {
       "type": "structure",
@@ -268,35 +425,43 @@
     },
     "AWS::EC2::Instance.Ipv6Addresses": {
       "type": "list",
-      "member": "AWS::EC2::Instance/InstanceIpv6Address"
+      "member": "AWS::EC2::Instance/InstanceIpv6Address",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.LicenseSpecifications": {
       "type": "list",
-      "member": "AWS::EC2::Instance/LicenseSpecification"
+      "member": "AWS::EC2::Instance/LicenseSpecification",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.NetworkInterfaces": {
       "type": "list",
-      "member": "AWS::EC2::Instance/NetworkInterface"
+      "member": "AWS::EC2::Instance/NetworkInterface",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.SecurityGroupIds": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.SecurityGroups": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.SsmAssociations": {
       "type": "list",
-      "member": "AWS::EC2::Instance/SsmAssociation"
+      "member": "AWS::EC2::Instance/SsmAssociation",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.Tags": {
       "type": "list",
-      "member": "AWS::EC2::Instance/Tag"
+      "member": "AWS::EC2::Instance/Tag",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance.Volumes": {
       "type": "list",
-      "member": "AWS::EC2::Instance/Volume"
+      "member": "AWS::EC2::Instance/Volume",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance/AssociationParameter": {
       "type": "structure",
@@ -311,7 +476,8 @@
     },
     "AWS::EC2::Instance/AssociationParameter.Value": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance/BlockDeviceMapping": {
       "type": "structure",
@@ -332,6 +498,7 @@
         "VolumeType": "String",
         "KmsKeyId": "String",
         "Encrypted": "Boolean",
+        "Throughput": "Integer",
         "Iops": "Integer",
         "VolumeSize": "Integer",
         "DeleteOnTermination": "Boolean"
@@ -429,15 +596,18 @@
     },
     "AWS::EC2::Instance/NetworkInterface.GroupSet": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance/NetworkInterface.Ipv6Addresses": {
       "type": "list",
-      "member": "AWS::EC2::Instance/InstanceIpv6Address"
+      "member": "AWS::EC2::Instance/InstanceIpv6Address",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance/NetworkInterface.PrivateIpAddresses": {
       "type": "list",
-      "member": "AWS::EC2::Instance/PrivateIpAddressSpecification"
+      "member": "AWS::EC2::Instance/PrivateIpAddressSpecification",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance/PrivateDnsNameOptions": {
       "type": "structure",
@@ -470,7 +640,8 @@
     },
     "AWS::EC2::Instance/SsmAssociation.AssociationParameters": {
       "type": "list",
-      "member": "AWS::EC2::Instance/AssociationParameter"
+      "member": "AWS::EC2::Instance/AssociationParameter",
+      "uniqueItems": false
     },
     "AWS::EC2::Instance/State": {
       "type": "structure",
@@ -518,7 +689,8 @@
     },
     "AWS::EC2::LaunchTemplate.TagSpecifications": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/LaunchTemplateTagSpecification"
+      "member": "AWS::EC2::LaunchTemplate/LaunchTemplateTagSpecification",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/AcceleratorCount": {
       "type": "structure",
@@ -685,35 +857,43 @@
     },
     "AWS::EC2::LaunchTemplate/InstanceRequirements.AcceleratorManufacturers": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/InstanceRequirements.AcceleratorNames": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/InstanceRequirements.AcceleratorTypes": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/InstanceRequirements.AllowedInstanceTypes": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/InstanceRequirements.CpuManufacturers": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/InstanceRequirements.ExcludedInstanceTypes": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/InstanceRequirements.InstanceGenerations": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/InstanceRequirements.LocalStorageTypes": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/Ipv4PrefixSpecification": {
       "type": "structure",
@@ -770,27 +950,33 @@
     },
     "AWS::EC2::LaunchTemplate/LaunchTemplateData.BlockDeviceMappings": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/BlockDeviceMapping"
+      "member": "AWS::EC2::LaunchTemplate/BlockDeviceMapping",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/LaunchTemplateData.LicenseSpecifications": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/LicenseSpecification"
+      "member": "AWS::EC2::LaunchTemplate/LicenseSpecification",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/LaunchTemplateData.NetworkInterfaces": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/NetworkInterface"
+      "member": "AWS::EC2::LaunchTemplate/NetworkInterface",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/LaunchTemplateData.SecurityGroupIds": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/LaunchTemplateData.SecurityGroups": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/LaunchTemplateData.TagSpecifications": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/TagSpecification"
+      "member": "AWS::EC2::LaunchTemplate/TagSpecification",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/LaunchTemplateTagSpecification": {
       "type": "structure",
@@ -801,7 +987,8 @@
     },
     "AWS::EC2::LaunchTemplate/LaunchTemplateTagSpecification.Tags": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/Tag"
+      "member": "AWS::EC2::LaunchTemplate/Tag",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/LicenseSpecification": {
       "type": "structure",
@@ -882,23 +1069,28 @@
     },
     "AWS::EC2::LaunchTemplate/NetworkInterface.Groups": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/NetworkInterface.Ipv4Prefixes": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/Ipv4PrefixSpecification"
+      "member": "AWS::EC2::LaunchTemplate/Ipv4PrefixSpecification",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/NetworkInterface.Ipv6Addresses": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/Ipv6Add"
+      "member": "AWS::EC2::LaunchTemplate/Ipv6Add",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/NetworkInterface.Ipv6Prefixes": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/Ipv6PrefixSpecification"
+      "member": "AWS::EC2::LaunchTemplate/Ipv6PrefixSpecification",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/NetworkInterface.PrivateIpAddresses": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/PrivateIpAdd"
+      "member": "AWS::EC2::LaunchTemplate/PrivateIpAdd",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/NetworkInterfaceCount": {
       "type": "structure",
@@ -950,7 +1142,8 @@
     },
     "AWS::EC2::LaunchTemplate/References": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/Reference"
+      "member": "AWS::EC2::LaunchTemplate/Reference",
+      "uniqueItems": true
     },
     "AWS::EC2::LaunchTemplate/SpotOptions": {
       "type": "structure",
@@ -982,7 +1175,8 @@
     },
     "AWS::EC2::LaunchTemplate/TagSpecification.Tags": {
       "type": "list",
-      "member": "AWS::EC2::LaunchTemplate/Tag"
+      "member": "AWS::EC2::LaunchTemplate/Tag",
+      "uniqueItems": false
     },
     "AWS::EC2::LaunchTemplate/TotalLocalStorageGB": {
       "type": "structure",
@@ -1025,19 +1219,23 @@
     },
     "AWS::ECS::TaskDefinition.ContainerDefinitions": {
       "type": "list",
-      "member": "AWS::ECS::TaskDefinition/ContainerDefinition"
+      "member": "AWS::ECS::TaskDefinition/ContainerDefinition",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition.InferenceAccelerators": {
       "type": "list",
-      "member": "AWS::ECS::TaskDefinition/InferenceAccelerator"
+      "member": "AWS::ECS::TaskDefinition/InferenceAccelerator",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition.PlacementConstraints": {
       "type": "list",
-      "member": "AWS::ECS::TaskDefinition/TaskDefinitionPlacementConstraint"
+      "member": "AWS::ECS::TaskDefinition/TaskDefinitionPlacementConstraint",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition.RequiresCompatibilities": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition.Tags": {
       "type": "list",
@@ -1045,7 +1243,8 @@
     },
     "AWS::ECS::TaskDefinition.Volumes": {
       "type": "list",
-      "member": "AWS::ECS::TaskDefinition/Volume"
+      "member": "AWS::ECS::TaskDefinition/Volume",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition/AuthorizationConfig": {
       "type": "structure",
@@ -1139,7 +1338,8 @@
     },
     "AWS::ECS::TaskDefinition/ContainerDefinition.Environment": {
       "type": "list",
-      "member": "AWS::ECS::TaskDefinition/KeyValuePair"
+      "member": "AWS::ECS::TaskDefinition/KeyValuePair",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition/ContainerDefinition.EnvironmentFiles": {
       "type": "list",
@@ -1151,15 +1351,18 @@
     },
     "AWS::ECS::TaskDefinition/ContainerDefinition.Links": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition/ContainerDefinition.MountPoints": {
       "type": "list",
-      "member": "AWS::ECS::TaskDefinition/MountPoint"
+      "member": "AWS::ECS::TaskDefinition/MountPoint",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition/ContainerDefinition.PortMappings": {
       "type": "list",
-      "member": "AWS::ECS::TaskDefinition/PortMapping"
+      "member": "AWS::ECS::TaskDefinition/PortMapping",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition/ContainerDefinition.ResourceRequirements": {
       "type": "list",
@@ -1179,7 +1382,8 @@
     },
     "AWS::ECS::TaskDefinition/ContainerDefinition.VolumesFrom": {
       "type": "list",
-      "member": "AWS::ECS::TaskDefinition/VolumeFrom"
+      "member": "AWS::ECS::TaskDefinition/VolumeFrom",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition/ContainerDependency": {
       "type": "structure",
@@ -1198,7 +1402,8 @@
     },
     "AWS::ECS::TaskDefinition/Device.Permissions": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition/DockerVolumeConfiguration": {
       "type": "structure",
@@ -1415,7 +1620,8 @@
     },
     "AWS::ECS::TaskDefinition/ProxyConfiguration.ProxyConfigurationProperties": {
       "type": "list",
-      "member": "AWS::ECS::TaskDefinition/KeyValuePair"
+      "member": "AWS::ECS::TaskDefinition/KeyValuePair",
+      "uniqueItems": true
     },
     "AWS::ECS::TaskDefinition/RepositoryCredentials": {
       "type": "structure",
@@ -1619,7 +1825,8 @@
     },
     "AWS::EKS::Cluster.Tags": {
       "type": "list",
-      "member": "AWS::EKS::Cluster/Tag"
+      "member": "AWS::EKS::Cluster/Tag",
+      "uniqueItems": true
     },
     "AWS::EKS::Cluster.Version": {
       "type": "string",
@@ -1949,6 +2156,1810 @@
         "Enabled": "Boolean"
       }
     },
+    "AWS::EMR::Cluster": {
+      "type": "structure",
+      "members": {
+        "MasterPublicDNS": "String",
+        "AdditionalInfo": "Json",
+        "Applications": "AWS::EMR::Cluster.Applications",
+        "AutoScalingRole": "String",
+        "AutoTerminationPolicy": "AWS::EMR::Cluster/AutoTerminationPolicy",
+        "BootstrapActions": "AWS::EMR::Cluster.BootstrapActions",
+        "Configurations": "AWS::EMR::Cluster.Configurations",
+        "CustomAmiId": "String",
+        "EbsRootVolumeSize": "Integer",
+        "Id": "String",
+        "Instances": "AWS::EMR::Cluster/JobFlowInstancesConfig",
+        "JobFlowRole": "String",
+        "KerberosAttributes": "AWS::EMR::Cluster/KerberosAttributes",
+        "LogEncryptionKmsKeyId": "String",
+        "LogUri": "String",
+        "ManagedScalingPolicy": "AWS::EMR::Cluster/ManagedScalingPolicy",
+        "Name": "String",
+        "ReleaseLabel": "String",
+        "OSReleaseLabel": "String",
+        "ScaleDownBehavior": "String",
+        "SecurityConfiguration": "String",
+        "ServiceRole": "String",
+        "StepConcurrencyLevel": "Integer",
+        "Steps": "AWS::EMR::Cluster.Steps",
+        "VisibleToAllUsers": "Boolean",
+        "EbsRootVolumeIops": "Integer",
+        "EbsRootVolumeThroughput": "Integer",
+        "PlacementGroupConfigs": "AWS::EMR::Cluster.PlacementGroupConfigs",
+        "Tags": "AWS::EMR::Cluster.Tags",
+        "MonitoringConfiguration": "AWS::EMR::Cluster/MonitoringConfiguration",
+        "SessionEnabled": "Boolean"
+      },
+      "required": [
+        "Instances",
+        "ServiceRole",
+        "JobFlowRole",
+        "Name"
+      ]
+    },
+    "AWS::EMR::Cluster.Applications": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/Application"
+    },
+    "AWS::EMR::Cluster.BootstrapActions": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/BootstrapActionConfig"
+    },
+    "AWS::EMR::Cluster.Configurations": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/EMRConfiguration"
+    },
+    "AWS::EMR::Cluster.PlacementGroupConfigs": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/PlacementGroupConfig"
+    },
+    "AWS::EMR::Cluster.Steps": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/StepConfig"
+    },
+    "AWS::EMR::Cluster.Tags": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/Tag",
+      "uniqueItems": false
+    },
+    "AWS::EMR::Cluster/Application": {
+      "type": "structure",
+      "members": {
+        "AdditionalInfo": "AWS::EMR::Cluster/Application.AdditionalInfo",
+        "Args": "AWS::EMR::Cluster/Application.Args",
+        "Name": "String",
+        "Version": "String"
+      }
+    },
+    "AWS::EMR::Cluster/Application.AdditionalInfo": {
+      "type": "map",
+      "value": "String"
+    },
+    "AWS::EMR::Cluster/Application.Args": {
+      "type": "list",
+      "member": "String"
+    },
+    "AWS::EMR::Cluster/AutoScalingPolicy": {
+      "type": "structure",
+      "members": {
+        "Constraints": "AWS::EMR::Cluster/ScalingConstraints",
+        "Rules": "AWS::EMR::Cluster/AutoScalingPolicy.Rules"
+      },
+      "required": [
+        "Constraints",
+        "Rules"
+      ]
+    },
+    "AWS::EMR::Cluster/AutoScalingPolicy.Rules": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/ScalingRule"
+    },
+    "AWS::EMR::Cluster/AutoTerminationPolicy": {
+      "type": "structure",
+      "members": {
+        "IdleTimeout": "Integer"
+      }
+    },
+    "AWS::EMR::Cluster/BootstrapActionConfig": {
+      "type": "structure",
+      "members": {
+        "Name": "String",
+        "ScriptBootstrapAction": "AWS::EMR::Cluster/ScriptBootstrapActionConfig"
+      },
+      "required": [
+        "Name",
+        "ScriptBootstrapAction"
+      ]
+    },
+    "AWS::EMR::Cluster/CloudWatchAlarmDefinition": {
+      "type": "structure",
+      "members": {
+        "ComparisonOperator": "String",
+        "Dimensions": "AWS::EMR::Cluster/CloudWatchAlarmDefinition.Dimensions",
+        "EvaluationPeriods": "Integer",
+        "MetricName": "String",
+        "Namespace": "String",
+        "Period": "Integer",
+        "Statistic": "String",
+        "Threshold": "Double",
+        "Unit": "String"
+      },
+      "required": [
+        "ComparisonOperator",
+        "MetricName",
+        "Period",
+        "Threshold"
+      ]
+    },
+    "AWS::EMR::Cluster/CloudWatchAlarmDefinition.Dimensions": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/MetricDimension"
+    },
+    "AWS::EMR::Cluster/CloudWatchLogConfiguration": {
+      "type": "structure",
+      "members": {
+        "Enabled": "Boolean",
+        "LogGroupName": "String",
+        "LogStreamNamePrefix": "String",
+        "EncryptionKeyArn": "String",
+        "LogTypes": "AWS::EMR::Cluster/CloudWatchLogConfiguration.LogTypes"
+      },
+      "required": [
+        "Enabled"
+      ]
+    },
+    "AWS::EMR::Cluster/CloudWatchLogConfiguration.LogTypes": {
+      "type": "map",
+      "value": "AWS::EMR::Cluster/CloudWatchLogConfiguration.LogTypes.*"
+    },
+    "AWS::EMR::Cluster/CloudWatchLogConfiguration.LogTypes.*": {
+      "type": "list",
+      "member": "String"
+    },
+    "AWS::EMR::Cluster/ComputeLimits": {
+      "type": "structure",
+      "members": {
+        "MaximumCapacityUnits": "Integer",
+        "MaximumCoreCapacityUnits": "Integer",
+        "MaximumOnDemandCapacityUnits": "Integer",
+        "MinimumCapacityUnits": "Integer",
+        "UnitType": "String"
+      },
+      "required": [
+        "MaximumCapacityUnits",
+        "MinimumCapacityUnits",
+        "UnitType"
+      ]
+    },
+    "AWS::EMR::Cluster/EMRConfiguration": {
+      "type": "structure",
+      "members": {
+        "Classification": "String",
+        "ConfigurationProperties": "AWS::EMR::Cluster/EMRConfiguration.ConfigurationProperties",
+        "Configurations": "AWS::EMR::Cluster/EMRConfiguration.Configurations"
+      }
+    },
+    "AWS::EMR::Cluster/EMRConfiguration.ConfigurationProperties": {
+      "type": "map",
+      "value": "String"
+    },
+    "AWS::EMR::Cluster/EMRConfiguration.Configurations": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/EMRConfiguration"
+    },
+    "AWS::EMR::Cluster/EbsBlockDeviceConfig": {
+      "type": "structure",
+      "members": {
+        "VolumeSpecification": "AWS::EMR::Cluster/VolumeSpecification",
+        "VolumesPerInstance": "Integer"
+      },
+      "required": [
+        "VolumeSpecification"
+      ]
+    },
+    "AWS::EMR::Cluster/EbsConfiguration": {
+      "type": "structure",
+      "members": {
+        "EbsBlockDeviceConfigs": "AWS::EMR::Cluster/EbsConfiguration.EbsBlockDeviceConfigs",
+        "EbsOptimized": "Boolean"
+      }
+    },
+    "AWS::EMR::Cluster/EbsConfiguration.EbsBlockDeviceConfigs": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/EbsBlockDeviceConfig",
+      "uniqueItems": false
+    },
+    "AWS::EMR::Cluster/HadoopJarStepConfig": {
+      "type": "structure",
+      "members": {
+        "Args": "AWS::EMR::Cluster/HadoopJarStepConfig.Args",
+        "Jar": "String",
+        "MainClass": "String",
+        "StepProperties": "AWS::EMR::Cluster/HadoopJarStepConfig.StepProperties"
+      },
+      "required": [
+        "Jar"
+      ]
+    },
+    "AWS::EMR::Cluster/HadoopJarStepConfig.Args": {
+      "type": "list",
+      "member": "String"
+    },
+    "AWS::EMR::Cluster/HadoopJarStepConfig.StepProperties": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/KeyValue",
+      "uniqueItems": true
+    },
+    "AWS::EMR::Cluster/InstanceFleetConfig": {
+      "type": "structure",
+      "members": {
+        "InstanceTypeConfigs": "AWS::EMR::Cluster/InstanceFleetConfig.InstanceTypeConfigs",
+        "LaunchSpecifications": "AWS::EMR::Cluster/InstanceFleetProvisioningSpecifications",
+        "ResizeSpecifications": "AWS::EMR::Cluster/InstanceFleetResizingSpecifications",
+        "Name": "String",
+        "TargetOnDemandCapacity": "Integer",
+        "TargetSpotCapacity": "Integer"
+      }
+    },
+    "AWS::EMR::Cluster/InstanceFleetConfig.InstanceTypeConfigs": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/InstanceTypeConfig"
+    },
+    "AWS::EMR::Cluster/InstanceFleetProvisioningSpecifications": {
+      "type": "structure",
+      "members": {
+        "OnDemandSpecification": "AWS::EMR::Cluster/OnDemandProvisioningSpecification",
+        "SpotSpecification": "AWS::EMR::Cluster/SpotProvisioningSpecification"
+      }
+    },
+    "AWS::EMR::Cluster/InstanceFleetResizingSpecifications": {
+      "type": "structure",
+      "members": {
+        "SpotResizeSpecification": "AWS::EMR::Cluster/SpotResizingSpecification",
+        "OnDemandResizeSpecification": "AWS::EMR::Cluster/OnDemandResizingSpecification"
+      }
+    },
+    "AWS::EMR::Cluster/InstanceGroupConfig": {
+      "type": "structure",
+      "members": {
+        "AutoScalingPolicy": "AWS::EMR::Cluster/AutoScalingPolicy",
+        "BidPrice": "String",
+        "Configurations": "AWS::EMR::Cluster/InstanceGroupConfig.Configurations",
+        "CustomAmiId": "String",
+        "EbsConfiguration": "AWS::EMR::Cluster/EbsConfiguration",
+        "InstanceCount": "Integer",
+        "InstanceType": "String",
+        "Market": "String",
+        "Name": "String"
+      },
+      "required": [
+        "InstanceCount",
+        "InstanceType"
+      ]
+    },
+    "AWS::EMR::Cluster/InstanceGroupConfig.Configurations": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/EMRConfiguration"
+    },
+    "AWS::EMR::Cluster/InstanceTypeConfig": {
+      "type": "structure",
+      "members": {
+        "BidPrice": "String",
+        "BidPriceAsPercentageOfOnDemandPrice": "Double",
+        "Configurations": "AWS::EMR::Cluster/InstanceTypeConfig.Configurations",
+        "CustomAmiId": "String",
+        "EbsConfiguration": "AWS::EMR::Cluster/EbsConfiguration",
+        "InstanceType": "String",
+        "Priority": "Double",
+        "WeightedCapacity": "Integer"
+      },
+      "required": [
+        "InstanceType"
+      ]
+    },
+    "AWS::EMR::Cluster/InstanceTypeConfig.Configurations": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/EMRConfiguration"
+    },
+    "AWS::EMR::Cluster/JobFlowInstancesConfig": {
+      "type": "structure",
+      "members": {
+        "AdditionalMasterSecurityGroups": "AWS::EMR::Cluster/JobFlowInstancesConfig.AdditionalMasterSecurityGroups",
+        "AdditionalSlaveSecurityGroups": "AWS::EMR::Cluster/JobFlowInstancesConfig.AdditionalSlaveSecurityGroups",
+        "Ec2KeyName": "String",
+        "Ec2SubnetId": "String",
+        "Ec2SubnetIds": "AWS::EMR::Cluster/JobFlowInstancesConfig.Ec2SubnetIds",
+        "EmrManagedMasterSecurityGroup": "String",
+        "EmrManagedSlaveSecurityGroup": "String",
+        "HadoopVersion": "String",
+        "KeepJobFlowAliveWhenNoSteps": "Boolean",
+        "CoreInstanceFleet": "AWS::EMR::Cluster/InstanceFleetConfig",
+        "MasterInstanceFleet": "AWS::EMR::Cluster/InstanceFleetConfig",
+        "TaskInstanceFleets": "AWS::EMR::Cluster/JobFlowInstancesConfig.TaskInstanceFleets",
+        "CoreInstanceGroup": "AWS::EMR::Cluster/InstanceGroupConfig",
+        "MasterInstanceGroup": "AWS::EMR::Cluster/InstanceGroupConfig",
+        "TaskInstanceGroups": "AWS::EMR::Cluster/JobFlowInstancesConfig.TaskInstanceGroups",
+        "Placement": "AWS::EMR::Cluster/PlacementType",
+        "ServiceAccessSecurityGroup": "String",
+        "TerminationProtected": "Boolean",
+        "UnhealthyNodeReplacement": "Boolean"
+      }
+    },
+    "AWS::EMR::Cluster/JobFlowInstancesConfig.AdditionalMasterSecurityGroups": {
+      "type": "list",
+      "member": "String"
+    },
+    "AWS::EMR::Cluster/JobFlowInstancesConfig.AdditionalSlaveSecurityGroups": {
+      "type": "list",
+      "member": "String"
+    },
+    "AWS::EMR::Cluster/JobFlowInstancesConfig.Ec2SubnetIds": {
+      "type": "list",
+      "member": "String"
+    },
+    "AWS::EMR::Cluster/JobFlowInstancesConfig.TaskInstanceFleets": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/InstanceFleetConfig"
+    },
+    "AWS::EMR::Cluster/JobFlowInstancesConfig.TaskInstanceGroups": {
+      "type": "list",
+      "member": "AWS::EMR::Cluster/InstanceGroupConfig"
+    },
+    "AWS::EMR::Cluster/KerberosAttributes": {
+      "type": "structure",
+      "members": {
+        "ADDomainJoinPassword": "String",
+        "ADDomainJoinUser": "String",
+        "CrossRealmTrustPrincipalPassword": "String",
+        "KdcAdminPassword": "String",
+        "Realm": "String"
+      },
+      "required": [
+        "Realm",
+        "KdcAdminPassword"
+      ]
+    },
+    "AWS::EMR::Cluster/KeyValue": {
+      "type": "structure",
+      "members": {
+        "Key": "String",
+        "Value": "String"
+      }
+    },
+    "AWS::EMR::Cluster/ManagedScalingPolicy": {
+      "type": "structure",
+      "members": {
+        "UtilizationPerformanceIndex": "Integer",
+        "ScalingStrategy": "String",
+        "ComputeLimits": "AWS::EMR::Cluster/ComputeLimits"
+      }
+    },
+    "AWS::EMR::Cluster/MetricDimension": {
+      "type": "structure",
+      "members": {
+        "Key": "String",
+        "Value": "String"
+      },
+      "required": [
+        "Key",
+        "Value"
+      ]
+    },
+    "AWS::EMR::Cluster/MonitoringConfiguration": {
+      "type": "structure",
+      "members": {
+        "CloudWatchLogConfiguration": "AWS::EMR::Cluster/CloudWatchLogConfiguration"
+      }
+    },
+    "AWS::EMR::Cluster/OnDemandCapacityReservationOptions": {
+      "type": "structure",
+      "members": {
+        "CapacityReservationPreference": "String",
+        "CapacityReservationResourceGroupArn": "String",
+        "UsageStrategy": "String"
+      }
+    },
+    "AWS::EMR::Cluster/OnDemandProvisioningSpecification": {
+      "type": "structure",
+      "members": {
+        "AllocationStrategy": "String",
+        "CapacityReservationOptions": "AWS::EMR::Cluster/OnDemandCapacityReservationOptions"
+      },
+      "required": [
+        "AllocationStrategy"
+      ]
+    },
+    "AWS::EMR::Cluster/OnDemandResizingSpecification": {
+      "type": "structure",
+      "members": {
+        "TimeoutDurationMinutes": "Integer",
+        "AllocationStrategy": "String",
+        "CapacityReservationOptions": "AWS::EMR::Cluster/OnDemandCapacityReservationOptions"
+      }
+    },
+    "AWS::EMR::Cluster/PlacementGroupConfig": {
+      "type": "structure",
+      "members": {
+        "InstanceRole": "String",
+        "PlacementStrategy": "String"
+      },
+      "required": [
+        "InstanceRole"
+      ]
+    },
+    "AWS::EMR::Cluster/PlacementType": {
+      "type": "structure",
+      "members": {
+        "AvailabilityZone": "String"
+      },
+      "required": [
+        "AvailabilityZone"
+      ]
+    },
+    "AWS::EMR::Cluster/ScalingAction": {
+      "type": "structure",
+      "members": {
+        "Market": "String",
+        "SimpleScalingPolicyConfiguration": "AWS::EMR::Cluster/SimpleScalingPolicyConfiguration"
+      },
+      "required": [
+        "SimpleScalingPolicyConfiguration"
+      ]
+    },
+    "AWS::EMR::Cluster/ScalingConstraints": {
+      "type": "structure",
+      "members": {
+        "MaxCapacity": "Integer",
+        "MinCapacity": "Integer"
+      },
+      "required": [
+        "MaxCapacity",
+        "MinCapacity"
+      ]
+    },
+    "AWS::EMR::Cluster/ScalingRule": {
+      "type": "structure",
+      "members": {
+        "Action": "AWS::EMR::Cluster/ScalingAction",
+        "Description": "String",
+        "Name": "String",
+        "Trigger": "AWS::EMR::Cluster/ScalingTrigger"
+      },
+      "required": [
+        "Action",
+        "Name",
+        "Trigger"
+      ]
+    },
+    "AWS::EMR::Cluster/ScalingTrigger": {
+      "type": "structure",
+      "members": {
+        "CloudWatchAlarmDefinition": "AWS::EMR::Cluster/CloudWatchAlarmDefinition"
+      },
+      "required": [
+        "CloudWatchAlarmDefinition"
+      ]
+    },
+    "AWS::EMR::Cluster/ScriptBootstrapActionConfig": {
+      "type": "structure",
+      "members": {
+        "Args": "AWS::EMR::Cluster/ScriptBootstrapActionConfig.Args",
+        "Path": "String"
+      },
+      "required": [
+        "Path"
+      ]
+    },
+    "AWS::EMR::Cluster/ScriptBootstrapActionConfig.Args": {
+      "type": "list",
+      "member": "String"
+    },
+    "AWS::EMR::Cluster/SimpleScalingPolicyConfiguration": {
+      "type": "structure",
+      "members": {
+        "AdjustmentType": "String",
+        "CoolDown": "Integer",
+        "ScalingAdjustment": "Integer"
+      },
+      "required": [
+        "ScalingAdjustment"
+      ]
+    },
+    "AWS::EMR::Cluster/SpotProvisioningSpecification": {
+      "type": "structure",
+      "members": {
+        "AllocationStrategy": "String",
+        "BlockDurationMinutes": "Integer",
+        "TimeoutAction": "String",
+        "TimeoutDurationMinutes": "Integer"
+      },
+      "required": [
+        "TimeoutAction",
+        "TimeoutDurationMinutes"
+      ]
+    },
+    "AWS::EMR::Cluster/SpotResizingSpecification": {
+      "type": "structure",
+      "members": {
+        "TimeoutDurationMinutes": "Integer",
+        "AllocationStrategy": "String"
+      }
+    },
+    "AWS::EMR::Cluster/StepConfig": {
+      "type": "structure",
+      "members": {
+        "ActionOnFailure": "String",
+        "HadoopJarStep": "AWS::EMR::Cluster/HadoopJarStepConfig",
+        "Name": "String"
+      },
+      "required": [
+        "HadoopJarStep",
+        "Name"
+      ]
+    },
+    "AWS::EMR::Cluster/Tag": {
+      "type": "structure",
+      "members": {
+        "Key": "String",
+        "Value": "String"
+      },
+      "required": [
+        "Key",
+        "Value"
+      ]
+    },
+    "AWS::EMR::Cluster/VolumeSpecification": {
+      "type": "structure",
+      "members": {
+        "Iops": "Integer",
+        "SizeInGB": "Integer",
+        "Throughput": "Integer",
+        "VolumeType": "String"
+      },
+      "required": [
+        "SizeInGB",
+        "VolumeType"
+      ]
+    },
+    "AWS::EMR::InstanceFleetConfig": {
+      "type": "structure",
+      "members": {
+        "InstanceFleetType": "String",
+        "TargetOnDemandCapacity": "Integer",
+        "ClusterId": "String",
+        "TargetSpotCapacity": "Integer",
+        "LaunchSpecifications": "AWS::EMR::InstanceFleetConfig/InstanceFleetProvisioningSpecifications",
+        "ResizeSpecifications": "AWS::EMR::InstanceFleetConfig/InstanceFleetResizingSpecifications",
+        "InstanceFleetId": "String",
+        "InstanceTypeConfigs": "AWS::EMR::InstanceFleetConfig.InstanceTypeConfigs",
+        "Name": "String"
+      },
+      "required": [
+        "InstanceFleetType",
+        "ClusterId"
+      ]
+    },
+    "AWS::EMR::InstanceFleetConfig.InstanceTypeConfigs": {
+      "type": "list",
+      "member": "AWS::EMR::InstanceFleetConfig/InstanceTypeConfig"
+    },
+    "AWS::EMR::InstanceFleetConfig/ApplicationConfiguration": {
+      "type": "structure",
+      "members": {
+        "ConfigurationProperties": "AWS::EMR::InstanceFleetConfig/ApplicationConfiguration.ConfigurationProperties",
+        "Configurations": "AWS::EMR::InstanceFleetConfig/ApplicationConfiguration.Configurations",
+        "Classification": "String"
+      }
+    },
+    "AWS::EMR::InstanceFleetConfig/ApplicationConfiguration.ConfigurationProperties": {
+      "type": "map",
+      "value": "String"
+    },
+    "AWS::EMR::InstanceFleetConfig/ApplicationConfiguration.Configurations": {
+      "type": "list",
+      "member": "AWS::EMR::InstanceFleetConfig/ApplicationConfiguration"
+    },
+    "AWS::EMR::InstanceFleetConfig/EbsBlockDeviceConfig": {
+      "type": "structure",
+      "members": {
+        "VolumeSpecification": "AWS::EMR::InstanceFleetConfig/VolumeSpecification",
+        "VolumesPerInstance": "Integer"
+      },
+      "required": [
+        "VolumeSpecification"
+      ]
+    },
+    "AWS::EMR::InstanceFleetConfig/EbsConfiguration": {
+      "type": "structure",
+      "members": {
+        "EbsBlockDeviceConfigs": "AWS::EMR::InstanceFleetConfig/EbsConfiguration.EbsBlockDeviceConfigs",
+        "EbsOptimized": "Boolean"
+      }
+    },
+    "AWS::EMR::InstanceFleetConfig/EbsConfiguration.EbsBlockDeviceConfigs": {
+      "type": "list",
+      "member": "AWS::EMR::InstanceFleetConfig/EbsBlockDeviceConfig"
+    },
+    "AWS::EMR::InstanceFleetConfig/InstanceFleetProvisioningSpecifications": {
+      "type": "structure",
+      "members": {
+        "SpotSpecification": "AWS::EMR::InstanceFleetConfig/SpotProvisioningSpecification",
+        "OnDemandSpecification": "AWS::EMR::InstanceFleetConfig/OnDemandProvisioningSpecification"
+      }
+    },
+    "AWS::EMR::InstanceFleetConfig/InstanceFleetResizingSpecifications": {
+      "type": "structure",
+      "members": {
+        "OnDemandResizeSpecification": "AWS::EMR::InstanceFleetConfig/OnDemandResizingSpecification",
+        "SpotResizeSpecification": "AWS::EMR::InstanceFleetConfig/SpotResizingSpecification"
+      }
+    },
+    "AWS::EMR::InstanceFleetConfig/InstanceTypeConfig": {
+      "type": "structure",
+      "members": {
+        "BidPrice": "String",
+        "WeightedCapacity": "Integer",
+        "EbsConfiguration": "AWS::EMR::InstanceFleetConfig/EbsConfiguration",
+        "BidPriceAsPercentageOfOnDemandPrice": "Double",
+        "CustomAmiId": "String",
+        "Configurations": "AWS::EMR::InstanceFleetConfig/InstanceTypeConfig.Configurations",
+        "InstanceType": "String",
+        "Priority": "Double"
+      },
+      "required": [
+        "InstanceType"
+      ]
+    },
+    "AWS::EMR::InstanceFleetConfig/InstanceTypeConfig.Configurations": {
+      "type": "list",
+      "member": "AWS::EMR::InstanceFleetConfig/ApplicationConfiguration"
+    },
+    "AWS::EMR::InstanceFleetConfig/OnDemandCapacityReservationOptions": {
+      "type": "structure",
+      "members": {
+        "UsageStrategy": "String",
+        "CapacityReservationResourceGroupArn": "String",
+        "CapacityReservationPreference": "String"
+      }
+    },
+    "AWS::EMR::InstanceFleetConfig/OnDemandProvisioningSpecification": {
+      "type": "structure",
+      "members": {
+        "CapacityReservationOptions": "AWS::EMR::InstanceFleetConfig/OnDemandCapacityReservationOptions",
+        "AllocationStrategy": "String"
+      },
+      "required": [
+        "AllocationStrategy"
+      ]
+    },
+    "AWS::EMR::InstanceFleetConfig/OnDemandResizingSpecification": {
+      "type": "structure",
+      "members": {
+        "CapacityReservationOptions": "AWS::EMR::InstanceFleetConfig/OnDemandCapacityReservationOptions",
+        "AllocationStrategy": "String",
+        "TimeoutDurationMinutes": "Integer"
+      }
+    },
+    "AWS::EMR::InstanceFleetConfig/SpotProvisioningSpecification": {
+      "type": "structure",
+      "members": {
+        "AllocationStrategy": "String",
+        "TimeoutDurationMinutes": "Integer",
+        "TimeoutAction": "String",
+        "BlockDurationMinutes": "Integer"
+      },
+      "required": [
+        "TimeoutDurationMinutes",
+        "TimeoutAction"
+      ]
+    },
+    "AWS::EMR::InstanceFleetConfig/SpotResizingSpecification": {
+      "type": "structure",
+      "members": {
+        "AllocationStrategy": "String",
+        "TimeoutDurationMinutes": "Integer"
+      }
+    },
+    "AWS::EMR::InstanceFleetConfig/VolumeSpecification": {
+      "type": "structure",
+      "members": {
+        "SizeInGB": "Integer",
+        "VolumeType": "String",
+        "Throughput": "Integer",
+        "Iops": "Integer"
+      },
+      "required": [
+        "SizeInGB",
+        "VolumeType"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig": {
+      "type": "structure",
+      "members": {
+        "JobFlowId": "String",
+        "AutoScalingPolicy": "AWS::EMR::InstanceGroupConfig/AutoScalingPolicy",
+        "BidPrice": "String",
+        "InstanceCount": "Integer",
+        "EbsConfiguration": "AWS::EMR::InstanceGroupConfig/EbsConfiguration",
+        "InstanceRole": "String",
+        "CustomAmiId": "String",
+        "InstanceGroupId": "String",
+        "Configurations": "AWS::EMR::InstanceGroupConfig.Configurations",
+        "InstanceType": "String",
+        "Market": "String",
+        "Name": "String"
+      },
+      "required": [
+        "JobFlowId",
+        "InstanceCount",
+        "InstanceRole",
+        "InstanceType"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig.Configurations": {
+      "type": "list",
+      "member": "AWS::EMR::InstanceGroupConfig/AppConfiguration"
+    },
+    "AWS::EMR::InstanceGroupConfig/AppConfiguration": {
+      "type": "structure",
+      "members": {
+        "ConfigurationProperties": "AWS::EMR::InstanceGroupConfig/AppConfiguration.ConfigurationProperties",
+        "Configurations": "AWS::EMR::InstanceGroupConfig/AppConfiguration.Configurations",
+        "Classification": "String"
+      }
+    },
+    "AWS::EMR::InstanceGroupConfig/AppConfiguration.ConfigurationProperties": {
+      "type": "map",
+      "value": "String"
+    },
+    "AWS::EMR::InstanceGroupConfig/AppConfiguration.Configurations": {
+      "type": "list",
+      "member": "AWS::EMR::InstanceGroupConfig/AppConfiguration"
+    },
+    "AWS::EMR::InstanceGroupConfig/AutoScalingPolicy": {
+      "type": "structure",
+      "members": {
+        "Rules": "AWS::EMR::InstanceGroupConfig/AutoScalingPolicy.Rules",
+        "Constraints": "AWS::EMR::InstanceGroupConfig/ScalingConstraints"
+      },
+      "required": [
+        "Constraints",
+        "Rules"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig/AutoScalingPolicy.Rules": {
+      "type": "list",
+      "member": "AWS::EMR::InstanceGroupConfig/ScalingRule"
+    },
+    "AWS::EMR::InstanceGroupConfig/CloudWatchAlarmDefinition": {
+      "type": "structure",
+      "members": {
+        "MetricName": "String",
+        "ComparisonOperator": "String",
+        "Statistic": "String",
+        "Dimensions": "AWS::EMR::InstanceGroupConfig/CloudWatchAlarmDefinition.Dimensions",
+        "Period": "Integer",
+        "EvaluationPeriods": "Integer",
+        "Unit": "String",
+        "Namespace": "String",
+        "Threshold": "Double"
+      },
+      "required": [
+        "MetricName",
+        "ComparisonOperator",
+        "Period",
+        "Threshold"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig/CloudWatchAlarmDefinition.Dimensions": {
+      "type": "list",
+      "member": "AWS::EMR::InstanceGroupConfig/MetricDimension"
+    },
+    "AWS::EMR::InstanceGroupConfig/EbsBlockDeviceConfig": {
+      "type": "structure",
+      "members": {
+        "VolumeSpecification": "AWS::EMR::InstanceGroupConfig/VolumeSpecification",
+        "VolumesPerInstance": "Integer"
+      },
+      "required": [
+        "VolumeSpecification"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig/EbsConfiguration": {
+      "type": "structure",
+      "members": {
+        "EbsBlockDeviceConfigs": "AWS::EMR::InstanceGroupConfig/EbsConfiguration.EbsBlockDeviceConfigs",
+        "EbsOptimized": "Boolean"
+      }
+    },
+    "AWS::EMR::InstanceGroupConfig/EbsConfiguration.EbsBlockDeviceConfigs": {
+      "type": "list",
+      "member": "AWS::EMR::InstanceGroupConfig/EbsBlockDeviceConfig",
+      "uniqueItems": false
+    },
+    "AWS::EMR::InstanceGroupConfig/MetricDimension": {
+      "type": "structure",
+      "members": {
+        "Value": "String",
+        "Key": "String"
+      },
+      "required": [
+        "Value",
+        "Key"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig/ScalingAction": {
+      "type": "structure",
+      "members": {
+        "Market": "String",
+        "SimpleScalingPolicyConfiguration": "AWS::EMR::InstanceGroupConfig/SimpleScalingPolicyConfiguration"
+      },
+      "required": [
+        "SimpleScalingPolicyConfiguration"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig/ScalingConstraints": {
+      "type": "structure",
+      "members": {
+        "MinCapacity": "Integer",
+        "MaxCapacity": "Integer"
+      },
+      "required": [
+        "MinCapacity",
+        "MaxCapacity"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig/ScalingRule": {
+      "type": "structure",
+      "members": {
+        "Action": "AWS::EMR::InstanceGroupConfig/ScalingAction",
+        "Description": "String",
+        "Trigger": "AWS::EMR::InstanceGroupConfig/ScalingTrigger",
+        "Name": "String"
+      },
+      "required": [
+        "Action",
+        "Trigger",
+        "Name"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig/ScalingTrigger": {
+      "type": "structure",
+      "members": {
+        "CloudWatchAlarmDefinition": "AWS::EMR::InstanceGroupConfig/CloudWatchAlarmDefinition"
+      },
+      "required": [
+        "CloudWatchAlarmDefinition"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig/SimpleScalingPolicyConfiguration": {
+      "type": "structure",
+      "members": {
+        "ScalingAdjustment": "Integer",
+        "CoolDown": "Integer",
+        "AdjustmentType": "String"
+      },
+      "required": [
+        "ScalingAdjustment"
+      ]
+    },
+    "AWS::EMR::InstanceGroupConfig/VolumeSpecification": {
+      "type": "structure",
+      "members": {
+        "SizeInGB": "Integer",
+        "Throughput": "Integer",
+        "VolumeType": "String",
+        "Iops": "Integer"
+      },
+      "required": [
+        "SizeInGB",
+        "VolumeType"
+      ]
+    },
+    "AWS::EMR::SecurityConfiguration": {
+      "type": "structure",
+      "members": {
+        "Name": "String",
+        "SecurityConfiguration": "Json"
+      },
+      "required": [
+        "SecurityConfiguration"
+      ]
+    },
+    "AWS::EMR::Step": {
+      "type": "structure",
+      "members": {
+        "Id": "String",
+        "ActionOnFailure": "String",
+        "HadoopJarStep": "AWS::EMR::Step/HadoopJarStepConfig",
+        "JobFlowId": "String",
+        "Name": "String",
+        "LogUri": "String",
+        "EncryptionKeyArn": "String"
+      },
+      "required": [
+        "JobFlowId",
+        "HadoopJarStep",
+        "ActionOnFailure",
+        "Name"
+      ]
+    },
+    "AWS::EMR::Step/HadoopJarStepConfig": {
+      "type": "structure",
+      "members": {
+        "Args": "AWS::EMR::Step/HadoopJarStepConfig.Args",
+        "Jar": "String",
+        "MainClass": "String",
+        "StepProperties": "AWS::EMR::Step/HadoopJarStepConfig.StepProperties"
+      },
+      "required": [
+        "Jar"
+      ]
+    },
+    "AWS::EMR::Step/HadoopJarStepConfig.Args": {
+      "type": "list",
+      "member": "String",
+      "uniqueItems": false
+    },
+    "AWS::EMR::Step/HadoopJarStepConfig.StepProperties": {
+      "type": "list",
+      "member": "AWS::EMR::Step/KeyValue",
+      "uniqueItems": true
+    },
+    "AWS::EMR::Step/KeyValue": {
+      "type": "structure",
+      "members": {
+        "Key": "String",
+        "Value": "String"
+      }
+    },
+    "AWS::EMR::Studio": {
+      "type": "structure",
+      "members": {
+        "Arn": "AWS::EMR::Studio/Arn",
+        "AuthMode": "String",
+        "DefaultS3Location": "AWS::EMR::Studio.DefaultS3Location",
+        "Description": "AWS::EMR::Studio.Description",
+        "EngineSecurityGroupId": "AWS::EMR::Studio.EngineSecurityGroupId",
+        "Name": "AWS::EMR::Studio.Name",
+        "ServiceRole": "AWS::EMR::Studio/Arn",
+        "StudioId": "AWS::EMR::Studio.StudioId",
+        "SubnetIds": "AWS::EMR::Studio.SubnetIds",
+        "Tags": "AWS::EMR::Studio/Tags",
+        "Url": "AWS::EMR::Studio.Url",
+        "UserRole": "AWS::EMR::Studio/Arn",
+        "VpcId": "AWS::EMR::Studio.VpcId",
+        "WorkspaceSecurityGroupId": "AWS::EMR::Studio.WorkspaceSecurityGroupId",
+        "IdpAuthUrl": "AWS::EMR::Studio.IdpAuthUrl",
+        "IdpRelayStateParameterName": "AWS::EMR::Studio.IdpRelayStateParameterName",
+        "TrustedIdentityPropagationEnabled": "Boolean",
+        "IdcUserAssignment": "String",
+        "IdcInstanceArn": "AWS::EMR::Studio.IdcInstanceArn",
+        "EncryptionKeyArn": "AWS::EMR::Studio/Arn"
+      },
+      "required": [
+        "AuthMode",
+        "EngineSecurityGroupId",
+        "Name",
+        "ServiceRole",
+        "SubnetIds",
+        "VpcId",
+        "WorkspaceSecurityGroupId",
+        "DefaultS3Location"
+      ]
+    },
+    "AWS::EMR::Studio.DefaultS3Location": {
+      "type": "string",
+      "minLength": 6,
+      "maxLength": 10280,
+      "pattern": "^s3://.*"
+    },
+    "AWS::EMR::Studio.Description": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 256
+    },
+    "AWS::EMR::Studio.EngineSecurityGroupId": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 256,
+      "pattern": "^sg-[a-zA-Z0-9\\-._]+$"
+    },
+    "AWS::EMR::Studio.IdcInstanceArn": {
+      "type": "string",
+      "minLength": 20,
+      "maxLength": 2048
+    },
+    "AWS::EMR::Studio.IdpAuthUrl": {
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^https://[0-9a-zA-Z]([-.\\w]*[0-9a-zA-Z])(:[0-9]*)*([?/#].*)?$"
+    },
+    "AWS::EMR::Studio.IdpRelayStateParameterName": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 256
+    },
+    "AWS::EMR::Studio.Name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "[a-zA-Z0-9_-]+"
+    },
+    "AWS::EMR::Studio.StudioId": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 256,
+      "pattern": "^es-[0-9A-Z]+"
+    },
+    "AWS::EMR::Studio.SubnetIds": {
+      "type": "list",
+      "member": "AWS::EMR::Studio/SubnetId",
+      "minItems": 1
+    },
+    "AWS::EMR::Studio.Url": {
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^https://[0-9a-zA-Z]([-.\\w]*[0-9a-zA-Z])(:[0-9]*)*([?/#].*)?$"
+    },
+    "AWS::EMR::Studio.VpcId": {
+      "type": "string",
+      "pattern": "^(vpc-[0-9a-f]{8}|vpc-[0-9a-f]{17})$"
+    },
+    "AWS::EMR::Studio.WorkspaceSecurityGroupId": {
+      "type": "string",
+      "pattern": "^sg-[a-zA-Z0-9\\-._]+$"
+    },
+    "AWS::EMR::Studio/Arn": {
+      "type": "string",
+      "pattern": "^arn:aws(-(cn|us-gov|iso-f|iso-e))?:[a-z-]+:(([a-z]+-)+[0-9])?:([0-9]{12})?:[^.]+$"
+    },
+    "AWS::EMR::Studio/SubnetId": {
+      "type": "string",
+      "pattern": "^(subnet-[a-f0-9]{13})|(subnet-[a-f0-9]{8})\\Z"
+    },
+    "AWS::EMR::Studio/Tag": {
+      "type": "structure",
+      "members": {
+        "Key": "AWS::EMR::Studio/Tag.Key",
+        "Value": "AWS::EMR::Studio/Tag.Value"
+      },
+      "required": [
+        "Value",
+        "Key"
+      ]
+    },
+    "AWS::EMR::Studio/Tag.Key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?!aws:)[a-zA-Z+-=._:/]+$"
+    },
+    "AWS::EMR::Studio/Tag.Value": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 256,
+      "pattern": "[a-zA-Z+-=._:/]+$"
+    },
+    "AWS::EMR::Studio/Tags": {
+      "type": "list",
+      "member": "AWS::EMR::Studio/Tag",
+      "uniqueItems": true
+    },
+    "AWS::EMR::StudioSessionMapping": {
+      "type": "structure",
+      "members": {
+        "IdentityName": "String",
+        "IdentityType": "String",
+        "SessionPolicyArn": "AWS::EMR::StudioSessionMapping/IamPolicyArn",
+        "StudioId": "AWS::EMR::StudioSessionMapping.StudioId"
+      },
+      "required": [
+        "StudioId",
+        "IdentityName",
+        "IdentityType",
+        "SessionPolicyArn"
+      ]
+    },
+    "AWS::EMR::StudioSessionMapping.StudioId": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 256,
+      "pattern": "^es-[0-9A-Z]+"
+    },
+    "AWS::EMR::StudioSessionMapping/IamPolicyArn": {
+      "type": "string",
+      "pattern": "^arn:aws(-(cn|us-gov|iso-f|iso-e))?:iam::([0-9]{12})?:policy\\/[^.]+$"
+    },
+    "AWS::EMRContainers::VirtualCluster": {
+      "type": "structure",
+      "members": {
+        "Arn": "String",
+        "ContainerProvider": "AWS::EMRContainers::VirtualCluster/ContainerProvider",
+        "Id": "AWS::EMRContainers::VirtualCluster.Id",
+        "Name": "AWS::EMRContainers::VirtualCluster.Name",
+        "Tags": "AWS::EMRContainers::VirtualCluster.Tags",
+        "SecurityConfigurationId": "AWS::EMRContainers::VirtualCluster.SecurityConfigurationId",
+        "SessionEnabled": "Boolean"
+      },
+      "required": [
+        "Name",
+        "ContainerProvider"
+      ]
+    },
+    "AWS::EMRContainers::VirtualCluster.Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "AWS::EMRContainers::VirtualCluster.Name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "[\\.\\-_/#A-Za-z0-9]+"
+    },
+    "AWS::EMRContainers::VirtualCluster.SecurityConfigurationId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "[0-9a-z]+"
+    },
+    "AWS::EMRContainers::VirtualCluster.Tags": {
+      "type": "list",
+      "member": "AWS::EMRContainers::VirtualCluster/Tag",
+      "uniqueItems": true
+    },
+    "AWS::EMRContainers::VirtualCluster/ContainerInfo": {
+      "type": "structure",
+      "members": {
+        "EksInfo": "AWS::EMRContainers::VirtualCluster/EksInfo"
+      },
+      "required": [
+        "EksInfo"
+      ]
+    },
+    "AWS::EMRContainers::VirtualCluster/ContainerProvider": {
+      "type": "structure",
+      "members": {
+        "Type": "String",
+        "Id": "AWS::EMRContainers::VirtualCluster/ContainerProvider.Id",
+        "Info": "AWS::EMRContainers::VirtualCluster/ContainerInfo"
+      },
+      "required": [
+        "Type",
+        "Id",
+        "Info"
+      ]
+    },
+    "AWS::EMRContainers::VirtualCluster/ContainerProvider.Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "pattern": "^[0-9A-Za-z][A-Za-z0-9\\-_]*"
+    },
+    "AWS::EMRContainers::VirtualCluster/EksInfo": {
+      "type": "structure",
+      "members": {
+        "Namespace": "AWS::EMRContainers::VirtualCluster/EksInfo.Namespace"
+      },
+      "required": [
+        "Namespace"
+      ]
+    },
+    "AWS::EMRContainers::VirtualCluster/EksInfo.Namespace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "[a-z0-9]([-a-z0-9]*[a-z0-9])?"
+    },
+    "AWS::EMRContainers::VirtualCluster/Tag": {
+      "type": "structure",
+      "members": {
+        "Key": "String",
+        "Value": "String"
+      },
+      "required": [
+        "Value",
+        "Key"
+      ]
+    },
+    "AWS::EMRServerless::Application": {
+      "type": "structure",
+      "members": {
+        "Architecture": "AWS::EMRServerless::Application/Architecture",
+        "Name": "AWS::EMRServerless::Application.Name",
+        "ReleaseLabel": "AWS::EMRServerless::Application.ReleaseLabel",
+        "Type": "String",
+        "InitialCapacity": "AWS::EMRServerless::Application/InitialCapacityConfigMap",
+        "MaximumCapacity": "AWS::EMRServerless::Application/MaximumAllowedResources",
+        "Tags": "AWS::EMRServerless::Application.Tags",
+        "AutoStartConfiguration": "AWS::EMRServerless::Application/AutoStartConfiguration",
+        "AutoStopConfiguration": "AWS::EMRServerless::Application/AutoStopConfiguration",
+        "ImageConfiguration": "AWS::EMRServerless::Application/ImageConfigurationInput",
+        "MonitoringConfiguration": "AWS::EMRServerless::Application/MonitoringConfiguration",
+        "RuntimeConfiguration": "AWS::EMRServerless::Application/ConfigurationList",
+        "InteractiveConfiguration": "AWS::EMRServerless::Application/InteractiveConfiguration",
+        "NetworkConfiguration": "AWS::EMRServerless::Application/NetworkConfiguration",
+        "Arn": "AWS::EMRServerless::Application.Arn",
+        "ApplicationId": "AWS::EMRServerless::Application.ApplicationId",
+        "WorkerTypeSpecifications": "AWS::EMRServerless::Application/WorkerTypeSpecificationInputMap",
+        "SchedulerConfiguration": "AWS::EMRServerless::Application/SchedulerConfiguration",
+        "IdentityCenterConfiguration": "AWS::EMRServerless::Application/IdentityCenterConfiguration"
+      },
+      "required": [
+        "ReleaseLabel",
+        "Type"
+      ]
+    },
+    "AWS::EMRServerless::Application.ApplicationId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "AWS::EMRServerless::Application.Arn": {
+      "type": "string",
+      "pattern": "^arn:(aws[a-zA-Z0-9-]*):emr-serverless:.+:(\\d{12}):\\/applications\\/[0-9a-zA-Z]+$"
+    },
+    "AWS::EMRServerless::Application.Name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9._\\/#-]+$"
+    },
+    "AWS::EMRServerless::Application.ReleaseLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9._/-]+$"
+    },
+    "AWS::EMRServerless::Application.Tags": {
+      "type": "list",
+      "member": "AWS::EMRServerless::Application/Tag",
+      "uniqueItems": true
+    },
+    "AWS::EMRServerless::Application/Architecture": {
+      "type": "string"
+    },
+    "AWS::EMRServerless::Application/AutoStartConfiguration": {
+      "type": "structure",
+      "members": {
+        "Enabled": "Boolean"
+      }
+    },
+    "AWS::EMRServerless::Application/AutoStopConfiguration": {
+      "type": "structure",
+      "members": {
+        "Enabled": "Boolean",
+        "IdleTimeoutMinutes": "Integer"
+      }
+    },
+    "AWS::EMRServerless::Application/Classification": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": ".*\\S.*"
+    },
+    "AWS::EMRServerless::Application/CloudWatchLoggingConfiguration": {
+      "type": "structure",
+      "members": {
+        "Enabled": "Boolean",
+        "LogGroupName": "AWS::EMRServerless::Application/LogGroupName",
+        "LogStreamNamePrefix": "AWS::EMRServerless::Application/LogStreamNamePrefix",
+        "EncryptionKeyArn": "AWS::EMRServerless::Application/EncryptionKeyArn",
+        "LogTypeMap": "AWS::EMRServerless::Application/CloudWatchLoggingConfiguration.LogTypeMap"
+      }
+    },
+    "AWS::EMRServerless::Application/CloudWatchLoggingConfiguration.LogTypeMap": {
+      "type": "list",
+      "member": "AWS::EMRServerless::Application/LogTypeMapKeyValuePair",
+      "uniqueItems": true
+    },
+    "AWS::EMRServerless::Application/ConfigurationList": {
+      "type": "list",
+      "member": "AWS::EMRServerless::Application/ConfigurationObject",
+      "uniqueItems": true
+    },
+    "AWS::EMRServerless::Application/ConfigurationObject": {
+      "type": "structure",
+      "members": {
+        "Classification": "AWS::EMRServerless::Application/Classification",
+        "Properties": "AWS::EMRServerless::Application/ConfigurationObject.Properties",
+        "Configurations": "AWS::EMRServerless::Application/ConfigurationObject.Configurations"
+      },
+      "required": [
+        "Classification"
+      ]
+    },
+    "AWS::EMRServerless::Application/ConfigurationObject.Configurations": {
+      "type": "list",
+      "member": "AWS::EMRServerless::Application/ConfigurationObject",
+      "uniqueItems": true
+    },
+    "AWS::EMRServerless::Application/ConfigurationObject.Properties": {
+      "type": "map",
+      "value": "AWS::EMRServerless::Application/SensitivePropertiesMap"
+    },
+    "AWS::EMRServerless::Application/CpuSize": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 15,
+      "pattern": "^[1-9][0-9]*(\\s)?(vCPU|vcpu|VCPU)?$"
+    },
+    "AWS::EMRServerless::Application/DiskSize": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 15,
+      "pattern": "^[1-9][0-9]*(\\s)?(GB|gb|gB|Gb)$"
+    },
+    "AWS::EMRServerless::Application/DiskType": {
+      "type": "string",
+      "pattern": "^(SHUFFLE_OPTIMIZED|[Ss]huffle_[Oo]ptimized|STANDARD|[Ss]tandard)$"
+    },
+    "AWS::EMRServerless::Application/EncryptionKeyArn": {
+      "type": "string",
+      "minLength": 20,
+      "maxLength": 2048,
+      "pattern": "^arn:(aws[a-zA-Z0-9-]*):kms:[a-zA-Z0-9\\-]*:(\\d{12})?:key\\/[a-zA-Z0-9-]+$"
+    },
+    "AWS::EMRServerless::Application/IdentityCenterConfiguration": {
+      "type": "structure",
+      "members": {
+        "IdentityCenterInstanceArn": "AWS::EMRServerless::Application/IdentityCenterConfiguration.IdentityCenterInstanceArn",
+        "UserBackgroundSessionsEnabled": "Boolean"
+      }
+    },
+    "AWS::EMRServerless::Application/IdentityCenterConfiguration.IdentityCenterInstanceArn": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^arn:(aws[a-zA-Z0-9-]*):sso:::instance/(sso)?ins-[a-zA-Z0-9-.]{16}$"
+    },
+    "AWS::EMRServerless::Application/ImageConfigurationInput": {
+      "type": "structure",
+      "members": {
+        "ImageUri": "AWS::EMRServerless::Application/ImageConfigurationInput.ImageUri"
+      }
+    },
+    "AWS::EMRServerless::Application/ImageConfigurationInput.ImageUri": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^([a-z0-9]+[a-z0-9-.]*)\\/((?:[a-z0-9]+(?:[._-][a-z0-9]+)*\\/)*[a-z0-9]+(?:[._-][a-z0-9]+)*)(?:\\:([a-zA-Z0-9_][a-zA-Z0-9-._]{0,299})|@(sha256:[0-9a-f]{64}))$"
+    },
+    "AWS::EMRServerless::Application/InitialCapacityConfig": {
+      "type": "structure",
+      "members": {
+        "WorkerCount": "Integer",
+        "WorkerConfiguration": "AWS::EMRServerless::Application/WorkerConfiguration"
+      },
+      "required": [
+        "WorkerCount",
+        "WorkerConfiguration"
+      ]
+    },
+    "AWS::EMRServerless::Application/InitialCapacityConfigKeyValuePair": {
+      "type": "structure",
+      "members": {
+        "Key": "AWS::EMRServerless::Application/InitialCapacityConfigKeyValuePair.Key",
+        "Value": "AWS::EMRServerless::Application/InitialCapacityConfig"
+      },
+      "required": [
+        "Key",
+        "Value"
+      ]
+    },
+    "AWS::EMRServerless::Application/InitialCapacityConfigKeyValuePair.Key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 50,
+      "pattern": "^[a-zA-Z]+[-_]*[a-zA-Z]+$"
+    },
+    "AWS::EMRServerless::Application/InitialCapacityConfigMap": {
+      "type": "list",
+      "member": "AWS::EMRServerless::Application/InitialCapacityConfigKeyValuePair",
+      "uniqueItems": true
+    },
+    "AWS::EMRServerless::Application/InteractiveConfiguration": {
+      "type": "structure",
+      "members": {
+        "LivyEndpointEnabled": "Boolean",
+        "StudioEnabled": "Boolean",
+        "SessionEnabled": "Boolean"
+      }
+    },
+    "AWS::EMRServerless::Application/LogGroupName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[\\.\\-_/#A-Za-z0-9]+$"
+    },
+    "AWS::EMRServerless::Application/LogStreamNamePrefix": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[^:*]*$"
+    },
+    "AWS::EMRServerless::Application/LogTypeList": {
+      "type": "list",
+      "member": "AWS::EMRServerless::Application/LogTypeString",
+      "minItems": 1,
+      "maxItems": 5,
+      "uniqueItems": true
+    },
+    "AWS::EMRServerless::Application/LogTypeMapKeyValuePair": {
+      "type": "structure",
+      "members": {
+        "Key": "AWS::EMRServerless::Application/WorkerTypeString",
+        "Value": "AWS::EMRServerless::Application/LogTypeList"
+      },
+      "required": [
+        "Key",
+        "Value"
+      ]
+    },
+    "AWS::EMRServerless::Application/LogTypeString": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 50,
+      "pattern": "^[a-zA-Z]+[-_]*[a-zA-Z]+$"
+    },
+    "AWS::EMRServerless::Application/ManagedPersistenceMonitoringConfiguration": {
+      "type": "structure",
+      "members": {
+        "Enabled": "Boolean",
+        "EncryptionKeyArn": "AWS::EMRServerless::Application/EncryptionKeyArn"
+      }
+    },
+    "AWS::EMRServerless::Application/MaximumAllowedResources": {
+      "type": "structure",
+      "members": {
+        "Cpu": "AWS::EMRServerless::Application/CpuSize",
+        "Memory": "AWS::EMRServerless::Application/MemorySize",
+        "Disk": "AWS::EMRServerless::Application/DiskSize"
+      },
+      "required": [
+        "Cpu",
+        "Memory"
+      ]
+    },
+    "AWS::EMRServerless::Application/MemorySize": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 15,
+      "pattern": "^[1-9][0-9]*(\\s)?(GB|gb|gB|Gb)?$"
+    },
+    "AWS::EMRServerless::Application/MonitoringConfiguration": {
+      "type": "structure",
+      "members": {
+        "S3MonitoringConfiguration": "AWS::EMRServerless::Application/S3MonitoringConfiguration",
+        "ManagedPersistenceMonitoringConfiguration": "AWS::EMRServerless::Application/ManagedPersistenceMonitoringConfiguration",
+        "CloudWatchLoggingConfiguration": "AWS::EMRServerless::Application/CloudWatchLoggingConfiguration",
+        "PrometheusMonitoringConfiguration": "AWS::EMRServerless::Application/PrometheusMonitoringConfiguration"
+      }
+    },
+    "AWS::EMRServerless::Application/NetworkConfiguration": {
+      "type": "structure",
+      "members": {
+        "SubnetIds": "AWS::EMRServerless::Application/NetworkConfiguration.SubnetIds",
+        "SecurityGroupIds": "AWS::EMRServerless::Application/NetworkConfiguration.SecurityGroupIds"
+      }
+    },
+    "AWS::EMRServerless::Application/NetworkConfiguration.SecurityGroupIds": {
+      "type": "list",
+      "member": "AWS::EMRServerless::Application/SecurityGroupId",
+      "minItems": 1,
+      "maxItems": 5,
+      "uniqueItems": true
+    },
+    "AWS::EMRServerless::Application/NetworkConfiguration.SubnetIds": {
+      "type": "list",
+      "member": "AWS::EMRServerless::Application/SubnetId",
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "AWS::EMRServerless::Application/PrometheusMonitoringConfiguration": {
+      "type": "structure",
+      "members": {
+        "RemoteWriteUrl": "AWS::EMRServerless::Application/RemoteWriteUrl"
+      }
+    },
+    "AWS::EMRServerless::Application/RemoteWriteUrl": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 10280,
+      "pattern": "^https://aps-workspaces.([a-z]{2}-[a-z-]{1,20}-[1-9]).amazonaws(.[0-9A-Za-z]{2,4})+/workspaces/[-_.0-9A-Za-z]{1,100}/api/v1/remote_write$"
+    },
+    "AWS::EMRServerless::Application/S3MonitoringConfiguration": {
+      "type": "structure",
+      "members": {
+        "LogUri": "AWS::EMRServerless::Application/UriString",
+        "EncryptionKeyArn": "AWS::EMRServerless::Application/EncryptionKeyArn"
+      }
+    },
+    "AWS::EMRServerless::Application/SchedulerConfiguration": {
+      "type": "structure",
+      "members": {
+        "QueueTimeoutMinutes": "Integer",
+        "MaxConcurrentRuns": "Integer"
+      }
+    },
+    "AWS::EMRServerless::Application/SecurityGroupId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[-0-9a-zA-Z]+"
+    },
+    "AWS::EMRServerless::Application/SensitivePropertiesMap": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": ".*\\S.*"
+    },
+    "AWS::EMRServerless::Application/SubnetId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[-0-9a-zA-Z]+"
+    },
+    "AWS::EMRServerless::Application/Tag": {
+      "type": "structure",
+      "members": {
+        "Key": "AWS::EMRServerless::Application/Tag.Key",
+        "Value": "AWS::EMRServerless::Application/Tag.Value"
+      },
+      "required": [
+        "Key",
+        "Value"
+      ]
+    },
+    "AWS::EMRServerless::Application/Tag.Key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9 /_.:=+@-]+$"
+    },
+    "AWS::EMRServerless::Application/Tag.Value": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9 /_.:=+@-]*$"
+    },
+    "AWS::EMRServerless::Application/UriString": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 10280,
+      "pattern": "[\\u0020-\\uD7FF\\uE000-\\uFFFD\\uD800\\uDBFF-\\uDC00\\uDFFF\\r\\n\\t]*"
+    },
+    "AWS::EMRServerless::Application/WorkerConfiguration": {
+      "type": "structure",
+      "members": {
+        "Cpu": "AWS::EMRServerless::Application/CpuSize",
+        "Memory": "AWS::EMRServerless::Application/MemorySize",
+        "Disk": "AWS::EMRServerless::Application/DiskSize",
+        "DiskType": "AWS::EMRServerless::Application/DiskType"
+      },
+      "required": [
+        "Cpu",
+        "Memory"
+      ]
+    },
+    "AWS::EMRServerless::Application/WorkerTypeSpecificationInput": {
+      "type": "structure",
+      "members": {
+        "ImageConfiguration": "AWS::EMRServerless::Application/ImageConfigurationInput"
+      }
+    },
+    "AWS::EMRServerless::Application/WorkerTypeSpecificationInputMap": {
+      "type": "map",
+      "value": "AWS::EMRServerless::Application/WorkerTypeSpecificationInput"
+    },
+    "AWS::EMRServerless::Application/WorkerTypeString": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 50,
+      "pattern": "^[a-zA-Z]+[-_]*[a-zA-Z]+$"
+    },
+    "AWS::Events::Connection": {
+      "type": "structure",
+      "members": {
+        "Name": "AWS::Events::Connection.Name",
+        "Arn": "AWS::Events::Connection.Arn",
+        "ArnForPolicy": "AWS::Events::Connection.ArnForPolicy",
+        "SecretArn": "AWS::Events::Connection.SecretArn",
+        "Description": "AWS::Events::Connection.Description",
+        "AuthorizationType": "String",
+        "AuthParameters": "AWS::Events::Connection/AuthParameters",
+        "InvocationConnectivityParameters": "AWS::Events::Connection.InvocationConnectivityParameters",
+        "KmsKeyIdentifier": "AWS::Events::Connection.KmsKeyIdentifier"
+      }
+    },
+    "AWS::Events::Connection.Arn": {
+      "type": "string",
+      "pattern": "^arn:aws([a-z]|\\-)*:events:([a-z]|\\d|\\-)*:([0-9]{12})?:connection\\/[\\.\\-_A-Za-z0-9]+\\/[\\-A-Za-z0-9]+$"
+    },
+    "AWS::Events::Connection.ArnForPolicy": {
+      "type": "string",
+      "pattern": "^arn:aws([a-z]|\\-)*:events:([a-z]|\\d|\\-)*:([0-9]{12})?:connection\\/[\\.\\-_A-Za-z0-9]+$"
+    },
+    "AWS::Events::Connection.Description": {
+      "type": "string",
+      "maxLength": 512
+    },
+    "AWS::Events::Connection.InvocationConnectivityParameters": {
+      "type": "structure",
+      "members": {
+        "ResourceParameters": "AWS::Events::Connection/ResourceParameters"
+      },
+      "required": [
+        "ResourceParameters"
+      ]
+    },
+    "AWS::Events::Connection.KmsKeyIdentifier": {
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^[a-zA-Z0-9_\\-/:]*$"
+    },
+    "AWS::Events::Connection.Name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "[\\.\\-_A-Za-z0-9]+"
+    },
+    "AWS::Events::Connection.SecretArn": {
+      "type": "string",
+      "pattern": "^arn:aws([a-z]|\\-)*:secretsmanager:([a-z]|\\d|\\-)*:([0-9]{12})?:secret:([a-z]|\\d|\\-)*(!)*[\\/_+=\\.@\\-A-Za-z0-9]+$"
+    },
+    "AWS::Events::Connection/ApiKeyAuthParameters": {
+      "type": "structure",
+      "members": {
+        "ApiKeyName": "AWS::Events::Connection/ApiKeyAuthParameters.ApiKeyName",
+        "ApiKeyValue": "AWS::Events::Connection/ApiKeyAuthParameters.ApiKeyValue"
+      },
+      "required": [
+        "ApiKeyName",
+        "ApiKeyValue"
+      ]
+    },
+    "AWS::Events::Connection/ApiKeyAuthParameters.ApiKeyName": {
+      "type": "string",
+      "pattern": "^[ \\t]*[^\\x00-\\x1F\\x7F]+([ \\t]+[^\\x00-\\x1F\\x7F]+)*[ \\t]*$"
+    },
+    "AWS::Events::Connection/ApiKeyAuthParameters.ApiKeyValue": {
+      "type": "string",
+      "pattern": "^[ \\t]*[^\\x00-\\x1F\\x7F]+([ \\t]+[^\\x00-\\x1F\\x7F]+)*[ \\t]*$"
+    },
+    "AWS::Events::Connection/AuthParameters": {
+      "type": "structure",
+      "members": {
+        "ApiKeyAuthParameters": "AWS::Events::Connection/ApiKeyAuthParameters",
+        "BasicAuthParameters": "AWS::Events::Connection/BasicAuthParameters",
+        "OAuthParameters": "AWS::Events::Connection/OAuthParameters",
+        "InvocationHttpParameters": "AWS::Events::Connection/ConnectionHttpParameters",
+        "ConnectivityParameters": "AWS::Events::Connection/ConnectivityParameters"
+      }
+    },
+    "AWS::Events::Connection/BasicAuthParameters": {
+      "type": "structure",
+      "members": {
+        "Username": "AWS::Events::Connection/BasicAuthParameters.Username",
+        "Password": "AWS::Events::Connection/BasicAuthParameters.Password"
+      },
+      "required": [
+        "Username",
+        "Password"
+      ]
+    },
+    "AWS::Events::Connection/BasicAuthParameters.Password": {
+      "type": "string",
+      "pattern": "^[ \\t]*[^\\x00-\\x1F\\x7F]+([ \\t]+[^\\x00-\\x1F\\x7F]+)*[ \\t]*$"
+    },
+    "AWS::Events::Connection/BasicAuthParameters.Username": {
+      "type": "string",
+      "pattern": "^[ \\t]*[^\\x00-\\x1F\\x7F]+([ \\t]+[^\\x00-\\x1F\\x7F]+)*[ \\t]*$"
+    },
+    "AWS::Events::Connection/ClientParameters": {
+      "type": "structure",
+      "members": {
+        "ClientID": "AWS::Events::Connection/ClientParameters.ClientID",
+        "ClientSecret": "AWS::Events::Connection/ClientParameters.ClientSecret"
+      },
+      "required": [
+        "ClientID",
+        "ClientSecret"
+      ]
+    },
+    "AWS::Events::Connection/ClientParameters.ClientID": {
+      "type": "string",
+      "pattern": "^[ \\t]*[^\\x00-\\x1F\\x7F]+([ \\t]+[^\\x00-\\x1F\\x7F]+)*[ \\t]*$"
+    },
+    "AWS::Events::Connection/ClientParameters.ClientSecret": {
+      "type": "string",
+      "pattern": "^[ \\t]*[^\\x00-\\x1F\\x7F]+([ \\t]+[^\\x00-\\x1F\\x7F]+)*[ \\t]*$"
+    },
+    "AWS::Events::Connection/ConnectionHttpParameters": {
+      "type": "structure",
+      "members": {
+        "HeaderParameters": "AWS::Events::Connection/ConnectionHttpParameters.HeaderParameters",
+        "QueryStringParameters": "AWS::Events::Connection/ConnectionHttpParameters.QueryStringParameters",
+        "BodyParameters": "AWS::Events::Connection/ConnectionHttpParameters.BodyParameters"
+      }
+    },
+    "AWS::Events::Connection/ConnectionHttpParameters.BodyParameters": {
+      "type": "list",
+      "member": "AWS::Events::Connection/Parameter"
+    },
+    "AWS::Events::Connection/ConnectionHttpParameters.HeaderParameters": {
+      "type": "list",
+      "member": "AWS::Events::Connection/Parameter"
+    },
+    "AWS::Events::Connection/ConnectionHttpParameters.QueryStringParameters": {
+      "type": "list",
+      "member": "AWS::Events::Connection/Parameter"
+    },
+    "AWS::Events::Connection/ConnectivityParameters": {
+      "type": "structure",
+      "members": {
+        "ResourceParameters": "AWS::Events::Connection/ResourceParameters"
+      },
+      "required": [
+        "ResourceParameters"
+      ]
+    },
+    "AWS::Events::Connection/OAuthParameters": {
+      "type": "structure",
+      "members": {
+        "ClientParameters": "AWS::Events::Connection/ClientParameters",
+        "AuthorizationEndpoint": "AWS::Events::Connection/OAuthParameters.AuthorizationEndpoint",
+        "HttpMethod": "String",
+        "OAuthHttpParameters": "AWS::Events::Connection/ConnectionHttpParameters"
+      },
+      "required": [
+        "ClientParameters",
+        "AuthorizationEndpoint",
+        "HttpMethod"
+      ]
+    },
+    "AWS::Events::Connection/OAuthParameters.AuthorizationEndpoint": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "^((%[0-9A-Fa-f]{2}|[-()_.!~*';/?:@\\x26=+$,A-Za-z0-9])+)([).!';/?:,])?$"
+    },
+    "AWS::Events::Connection/Parameter": {
+      "type": "structure",
+      "members": {
+        "Key": "String",
+        "Value": "String",
+        "IsValueSecret": "Boolean"
+      },
+      "required": [
+        "Key",
+        "Value"
+      ]
+    },
+    "AWS::Events::Connection/ResourceParameters": {
+      "type": "structure",
+      "members": {
+        "ResourceConfigurationArn": "AWS::Events::Connection/ResourceParameters.ResourceConfigurationArn",
+        "ResourceAssociationArn": "AWS::Events::Connection/ResourceParameters.ResourceAssociationArn"
+      },
+      "required": [
+        "ResourceConfigurationArn"
+      ]
+    },
+    "AWS::Events::Connection/ResourceParameters.ResourceAssociationArn": {
+      "type": "string",
+      "minLength": 20,
+      "maxLength": 2048,
+      "pattern": "^arn:[a-z0-9\\-]+:vpc-lattice:[a-zA-Z0-9\\-]+:\\d{12}:servicenetworkresourceassociation/snra-[0-9a-z]{17}$"
+    },
+    "AWS::Events::Connection/ResourceParameters.ResourceConfigurationArn": {
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^arn:[a-z0-9f\\-]+:vpc-lattice:[a-zA-Z0-9\\-]+:\\d{12}:resourceconfiguration/rcfg-[0-9a-z]{17}$"
+    },
     "AWS::Events::Rule": {
       "type": "structure",
       "members": {
@@ -1967,11 +3978,13 @@
     },
     "AWS::Events::Rule.Tags": {
       "type": "list",
-      "member": "AWS::Events::Rule/Tag"
+      "member": "AWS::Events::Rule/Tag",
+      "uniqueItems": false
     },
     "AWS::Events::Rule.Targets": {
       "type": "list",
-      "member": "AWS::Events::Rule/Target"
+      "member": "AWS::Events::Rule/Target",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/AppSyncParameters": {
       "type": "structure",
@@ -1995,11 +4008,13 @@
     },
     "AWS::Events::Rule/AwsVpcConfiguration.SecurityGroups": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/AwsVpcConfiguration.Subnets": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::Events::Rule/BatchArrayProperties": {
       "type": "structure",
@@ -2067,19 +4082,23 @@
     },
     "AWS::Events::Rule/EcsParameters.CapacityProviderStrategy": {
       "type": "list",
-      "member": "AWS::Events::Rule/CapacityProviderStrategyItem"
+      "member": "AWS::Events::Rule/CapacityProviderStrategyItem",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/EcsParameters.PlacementConstraints": {
       "type": "list",
-      "member": "AWS::Events::Rule/PlacementConstraint"
+      "member": "AWS::Events::Rule/PlacementConstraint",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/EcsParameters.PlacementStrategies": {
       "type": "list",
-      "member": "AWS::Events::Rule/PlacementStrategy"
+      "member": "AWS::Events::Rule/PlacementStrategy",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/EcsParameters.TagList": {
       "type": "list",
-      "member": "AWS::Events::Rule/Tag"
+      "member": "AWS::Events::Rule/Tag",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/HttpParameters": {
       "type": "structure",
@@ -2095,7 +4114,8 @@
     },
     "AWS::Events::Rule/HttpParameters.PathParameterValues": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/HttpParameters.QueryStringParameters": {
       "type": "map",
@@ -2161,7 +4181,8 @@
     },
     "AWS::Events::Rule/RedshiftDataParameters.Sqls": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::Events::Rule/RetryPolicy": {
       "type": "structure",
@@ -2181,7 +4202,8 @@
     },
     "AWS::Events::Rule/RunCommandParameters.RunCommandTargets": {
       "type": "list",
-      "member": "AWS::Events::Rule/RunCommandTarget"
+      "member": "AWS::Events::Rule/RunCommandTarget",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/RunCommandTarget": {
       "type": "structure",
@@ -2196,7 +4218,8 @@
     },
     "AWS::Events::Rule/RunCommandTarget.Values": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/SageMakerPipelineParameter": {
       "type": "structure",
@@ -2217,7 +4240,8 @@
     },
     "AWS::Events::Rule/SageMakerPipelineParameters.PipelineParameterList": {
       "type": "list",
-      "member": "AWS::Events::Rule/SageMakerPipelineParameter"
+      "member": "AWS::Events::Rule/SageMakerPipelineParameter",
+      "uniqueItems": true
     },
     "AWS::Events::Rule/SqsParameters": {
       "type": "structure",
@@ -2307,7 +4331,10 @@
     },
     "AWS::Lambda::Function.Architectures": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "minItems": 1,
+      "maxItems": 1,
+      "uniqueItems": true
     },
     "AWS::Lambda::Function.CodeSigningConfigArn": {
       "type": "string",
@@ -2319,7 +4346,8 @@
     },
     "AWS::Lambda::Function.FileSystemConfigs": {
       "type": "list",
-      "member": "AWS::Lambda::Function/FileSystemConfig"
+      "member": "AWS::Lambda::Function/FileSystemConfig",
+      "maxItems": 1
     },
     "AWS::Lambda::Function.FunctionName": {
       "type": "string",
@@ -2336,7 +4364,8 @@
     },
     "AWS::Lambda::Function.Layers": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::Lambda::Function.Role": {
       "type": "string",
@@ -2344,7 +4373,8 @@
     },
     "AWS::Lambda::Function.Tags": {
       "type": "list",
-      "member": "AWS::Lambda::Function/Tag"
+      "member": "AWS::Lambda::Function/Tag",
+      "uniqueItems": true
     },
     "AWS::Lambda::Function/AcceleratorConfig": {
       "type": "structure",
@@ -2479,11 +4509,15 @@
     },
     "AWS::Lambda::Function/ImageConfig.Command": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "maxItems": 1500,
+      "uniqueItems": true
     },
     "AWS::Lambda::Function/ImageConfig.EntryPoint": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "maxItems": 1500,
+      "uniqueItems": true
     },
     "AWS::Lambda::Function/LambdaManagedInstancesCapacityProviderConfig": {
       "type": "structure",
@@ -2618,11 +4652,15 @@
     },
     "AWS::Lambda::Function/VpcConfig.SecurityGroupIds": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "maxItems": 5,
+      "uniqueItems": false
     },
     "AWS::Lambda::Function/VpcConfig.SubnetIds": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "maxItems": 16,
+      "uniqueItems": false
     },
     "AWS::Lambda::LayerVersion": {
       "type": "structure",
@@ -2641,11 +4679,13 @@
     },
     "AWS::Lambda::LayerVersion.CompatibleArchitectures": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::Lambda::LayerVersion.CompatibleRuntimes": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::Lambda::LayerVersion/Content": {
       "type": "structure",
@@ -2659,6 +4699,22 @@
         "S3Bucket",
         "S3Key"
       ]
+    },
+    "AWS::ObservabilityAdmin::TelemetryEnrichment": {
+      "type": "structure",
+      "members": {
+        "Scope": "AWS::ObservabilityAdmin::TelemetryEnrichment/Scope",
+        "Status": "AWS::ObservabilityAdmin::TelemetryEnrichment/Status"
+      },
+      "required": [
+        "Scope"
+      ]
+    },
+    "AWS::ObservabilityAdmin::TelemetryEnrichment/Scope": {
+      "type": "string"
+    },
+    "AWS::ObservabilityAdmin::TelemetryEnrichment/Status": {
+      "type": "string"
     },
     "AWS::SES::ConfigurationSetEventDestination": {
       "type": "structure",
@@ -2680,7 +4736,8 @@
     },
     "AWS::SES::ConfigurationSetEventDestination/CloudWatchDestination.DimensionConfigurations": {
       "type": "list",
-      "member": "AWS::SES::ConfigurationSetEventDestination/DimensionConfiguration"
+      "member": "AWS::SES::ConfigurationSetEventDestination/DimensionConfiguration",
+      "uniqueItems": false
     },
     "AWS::SES::ConfigurationSetEventDestination/DimensionConfiguration": {
       "type": "structure",
@@ -2739,7 +4796,8 @@
     },
     "AWS::SES::ConfigurationSetEventDestination/EventDestination.MatchingEventTypes": {
       "type": "list",
-      "member": "String"
+      "member": "String",
+      "uniqueItems": false
     },
     "AWS::SES::ConfigurationSetEventDestination/EventDestination.Name": {
       "type": "string",

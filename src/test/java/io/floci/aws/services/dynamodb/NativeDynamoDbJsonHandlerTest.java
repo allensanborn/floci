@@ -1,19 +1,15 @@
 package io.floci.aws.services.dynamodb;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.AwsRegions;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.SmithyValidationErrors;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.PersistentStorage;
 import io.floci.aws.services.dynamodb.model.AttributeDefinition;
 import io.floci.aws.services.dynamodb.model.GlobalSecondaryIndex;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.PersistentStorage;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -21,9 +17,15 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -49,7 +51,7 @@ class NativeDynamoDbJsonHandlerTest {
     @BeforeEach
     void setUp() {
         service = new DynamoDbService(new InMemoryStorage<>());
-        mapper = new ObjectMapper();
+        mapper = JacksonConfig.jsonMapper();
         handler = new NativeDynamoDbJsonHandler(service, null, null, mapper);
     }
 
@@ -115,8 +117,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -135,11 +137,11 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertTrue(attr.has("changeAttr"), "Attributes should have changeAttr");
         assertTrue(attr.get("changeAttr").has("S"), "changeAttr should have S");
-        assertEquals("val2", attr.get("changeAttr").get("S").asText());
+        assertEquals("val2", attr.get("changeAttr").get("S").asString());
 
         assertTrue(attr.has("newAttr"), "Attributes should have newAttr");
         assertTrue(attr.get("newAttr").has("S"), "newAttr should have S");
-        assertEquals("newVal", attr.get("newAttr").get("S").asText());
+        assertEquals("newVal", attr.get("newAttr").get("S").asString());
 
         assertFalse(attr.has("delAttr"), "Attributes should not have delAttr");
 
@@ -178,7 +180,7 @@ class NativeDynamoDbJsonHandlerTest {
         JsonNode attr = responseData.get("Attributes");
 
         assertTrue(attr.has("counter"), "Attributes should have counter");
-        assertEquals("60000001", attr.get("counter").get("N").asText());
+        assertEquals("60000001", attr.get("counter").get("N").asString());
 
         assertFalse(attr.has("userId"), "UPDATED_NEW should not include key attributes");
     }
@@ -192,8 +194,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -212,13 +214,13 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertTrue(attr.has("changeAttr"), "Attributes should have changeAttr");
         assertTrue(attr.get("changeAttr").has("S"), "changeAttr should have S");
-        assertEquals("val1", attr.get("changeAttr").get("S").asText());
+        assertEquals("val1", attr.get("changeAttr").get("S").asString());
 
         assertFalse(attr.has("newAttr"), "Attributes should not have newAttr");
 
         assertTrue(attr.has("delAttr"), "Attributes should have delAttr");
         assertTrue(attr.get("delAttr").has("S"), "delAttr should have S");
-        assertEquals("old", attr.get("delAttr").get("S").asText());
+        assertEquals("old", attr.get("delAttr").get("S").asString());
 
         assertFalse(attr.has("sameAttr"), "Attributes should not have sameAttr");
     }
@@ -232,8 +234,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -252,17 +254,17 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertTrue(attr.has("changeAttr"), "Attributes should have changeAttr");
         assertTrue(attr.get("changeAttr").has("S"), "changeAttr should have S");
-        assertEquals("val1", attr.get("changeAttr").get("S").asText());
+        assertEquals("val1", attr.get("changeAttr").get("S").asString());
 
         assertFalse(attr.has("newAttr"), "Attributes should not have newAttr");
 
         assertTrue(attr.has("delAttr"), "Attributes should have delAttr");
         assertTrue(attr.get("delAttr").has("S"), "delAttr should have S");
-        assertEquals("old", attr.get("delAttr").get("S").asText());
+        assertEquals("old", attr.get("delAttr").get("S").asString());
 
         assertTrue(attr.has("sameAttr"), "Attributes should have sameAttr");
         assertTrue(attr.get("sameAttr").has("S"), "sameAttr should have S");
-        assertEquals("static", attr.get("sameAttr").get("S").asText());
+        assertEquals("static", attr.get("sameAttr").get("S").asString());
     }
 
     @Test
@@ -274,8 +276,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -294,17 +296,17 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertTrue(attr.has("changeAttr"), "Attributes should have changeAttr");
         assertTrue(attr.get("changeAttr").has("S"), "changeAttr should have S");
-        assertEquals("val2", attr.get("changeAttr").get("S").asText());
+        assertEquals("val2", attr.get("changeAttr").get("S").asString());
 
         assertTrue(attr.has("newAttr"), "Attributes should have newAttr");
         assertTrue(attr.get("newAttr").has("S"), "newAttr should have S");
-        assertEquals("newVal", attr.get("newAttr").get("S").asText());
+        assertEquals("newVal", attr.get("newAttr").get("S").asString());
 
         assertFalse(attr.has("delAttr"), "Attributes should not have delAttr");
 
         assertTrue(attr.has("sameAttr"), "Attributes should have sameAttr");
         assertTrue(attr.get("sameAttr").has("S"), "sameAttr should have S");
-        assertEquals("static", attr.get("sameAttr").get("S").asText());
+        assertEquals("static", attr.get("sameAttr").get("S").asString());
     }
 
     @Test
@@ -316,8 +318,8 @@ class NativeDynamoDbJsonHandlerTest {
         ObjectNode key = item("userId", "u-fallback");
 
         ObjectNode exprValues = mapper.createObjectNode();
-        exprValues.put(":changeVal", attributeValue("S", "val2"));
-        exprValues.put(":newVal", attributeValue("S", "newVal"));
+        exprValues.set(":changeVal", attributeValue("S", "val2"));
+        exprValues.set(":newVal", attributeValue("S", "newVal"));
 
         JsonNode request = createRequest("Users", key,
         "SET changeAttr = :changeVal,  newAttr = :newVal REMOVE delAttr",
@@ -365,12 +367,12 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals(400, response.getStatus());
 
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
-        assertEquals("TransactionCanceledException", body.get("__type").asText());
+        assertEquals("TransactionCanceledException", body.get("__type").asString());
 
         ArrayNode reasons = (ArrayNode) body.get("CancellationReasons");
         assertEquals(2, reasons.size());
 
-        assertEquals("None", reasons.get(0).get("Code").asText());
+        assertEquals("None", reasons.get(0).get("Code").asString());
         assertNull(reasons.get(0).get("Message"), "non failed item must not have a Message field");
     }
 
@@ -437,7 +439,7 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals(200, putResponse.getStatus());
         JsonNode putBody = mapper.convertValue(putResponse.getEntity(), JsonNode.class);
         assertTrue(putBody.has("RevisionId"), "PutResourcePolicy must return a RevisionId");
-        String revisionId = putBody.get("RevisionId").asText();
+        String revisionId = putBody.get("RevisionId").asString();
         assertFalse(revisionId.isBlank());
 
         ObjectNode getRequest = mapper.createObjectNode();
@@ -446,8 +448,8 @@ class NativeDynamoDbJsonHandlerTest {
         Response getResponse = handler.handle("GetResourcePolicy", getRequest, "eu-west-1");
         assertEquals(200, getResponse.getStatus());
         JsonNode getBody = mapper.convertValue(getResponse.getEntity(), JsonNode.class);
-        assertEquals(policy, getBody.get("Policy").asText());
-        assertEquals(revisionId, getBody.get("RevisionId").asText());
+        assertEquals(policy, getBody.get("Policy").asString());
+        assertEquals(revisionId, getBody.get("RevisionId").asString());
 
         ObjectNode deleteRequest = mapper.createObjectNode();
         deleteRequest.put("ResourceArn", tableArn);
@@ -455,7 +457,7 @@ class NativeDynamoDbJsonHandlerTest {
         Response deleteResponse = handler.handle("DeleteResourcePolicy", deleteRequest, "eu-west-1");
         assertEquals(200, deleteResponse.getStatus());
         JsonNode deleteBody = mapper.convertValue(deleteResponse.getEntity(), JsonNode.class);
-        assertEquals(revisionId, deleteBody.get("RevisionId").asText());
+        assertEquals(revisionId, deleteBody.get("RevisionId").asString());
 
         // Policy is gone: GetResourcePolicy must fail now
         AwsException ex = assertThrows(AwsException.class,
@@ -492,14 +494,14 @@ class NativeDynamoDbJsonHandlerTest {
         Response putResponse = handler.handle("PutResourcePolicy", putRequest, "eu-west-1");
         assertEquals(200, putResponse.getStatus());
         JsonNode putBody = mapper.convertValue(putResponse.getEntity(), JsonNode.class);
-        String revisionId = putBody.get("RevisionId").asText();
+        String revisionId = putBody.get("RevisionId").asString();
         assertFalse(revisionId.isBlank());
 
         ObjectNode getRequest = mapper.createObjectNode();
         getRequest.put("ResourceArn", tableArn);
         JsonNode getBody = mapper.convertValue(
                 handler.handle("GetResourcePolicy", getRequest, "eu-west-1").getEntity(), JsonNode.class);
-        assertEquals(revisionId, getBody.get("RevisionId").asText());
+        assertEquals(revisionId, getBody.get("RevisionId").asString());
     }
 
     @Test
@@ -688,7 +690,7 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertEquals(5, warmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(5, warmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", warmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", warmThroughput.get("Status").asString());
     }
 
     @Test
@@ -703,7 +705,7 @@ class NativeDynamoDbJsonHandlerTest {
         assertNotNull(warmThroughput);
         assertEquals(3, warmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(7, warmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", warmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", warmThroughput.get("Status").asString());
     }
 
     @Test
@@ -722,7 +724,7 @@ class NativeDynamoDbJsonHandlerTest {
         assertNotNull(warmThroughput);
         assertEquals(12000, warmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(4000, warmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", warmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", warmThroughput.get("Status").asString());
     }
 
     @Test
@@ -829,7 +831,7 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertEquals(12000, warmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(4000, warmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", warmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", warmThroughput.get("Status").asString());
     }
 
     @Test
@@ -866,7 +868,7 @@ class NativeDynamoDbJsonHandlerTest {
         JsonNode describedWarmThroughput = warmThroughputOf(describedGsi("gsi-warm-created", "gsi1"));
         assertEquals(2, describedWarmThroughput.get("ReadUnitsPerSecond").asLong());
         assertEquals(3, describedWarmThroughput.get("WriteUnitsPerSecond").asLong());
-        assertEquals("ACTIVE", describedWarmThroughput.get("Status").asText());
+        assertEquals("ACTIVE", describedWarmThroughput.get("Status").asString());
     }
 
     private static final String ON_DEMAND_REASON = "initial throughput for OnDemand. See: https://docs.aws.amazon.com/"
@@ -922,7 +924,7 @@ class NativeDynamoDbJsonHandlerTest {
     private static void assertWarm(JsonNode warm, long read, long write, String status) {
         assertEquals(read, warm.get("ReadUnitsPerSecond").asLong());
         assertEquals(write, warm.get("WriteUnitsPerSecond").asLong());
-        assertEquals(status, warm.get("Status").asText());
+        assertEquals(status, warm.get("Status").asString());
     }
 
     @Test
@@ -936,7 +938,7 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals(2, indexWarm.size());
         assertEquals(13000, indexWarm.get("ReadUnitsPerSecond").asLong());
         assertFalse(indexWarm.has("WriteUnitsPerSecond"));
-        assertEquals("UPDATING", indexWarm.get("Status").asText());
+        assertEquals("UPDATING", indexWarm.get("Status").asString());
         assertWarm(warmThroughputOf(describedTable("warm-create-echo")), 15000, 5000, "ACTIVE");
         assertWarm(warmThroughputOf(describedGsi("warm-create-echo", "gsi1")), 13000, 4000, "ACTIVE");
     }
@@ -947,7 +949,7 @@ class NativeDynamoDbJsonHandlerTest {
 
         JsonNode warm = description.get("WarmThroughput");
         assertEquals(2, warm.size());
-        assertEquals("UPDATING", warm.get("Status").asText());
+        assertEquals("UPDATING", warm.get("Status").asString());
         assertWarm(warmThroughputOf(describedTable("warm-create-one")), 12000, 4000, "ACTIVE");
     }
 
@@ -1139,6 +1141,51 @@ class NativeDynamoDbJsonHandlerTest {
     }
 
     @Test
+    void createTableRejectsWarmThroughputAboveThePerTableQuota() {
+        AwsException tableEx = warmFailure("CreateTable",
+                warmTableRequest("warm-quota-create", true, "{\"ReadUnitsPerSecond\": 40001}", null));
+        assertEquals("LimitExceededException", tableEx.getErrorCode());
+        assertEquals("Subscriber limit exceeded: Requested ReadUnitsPerSecond for WarmThroughput for table exceeds "
+                + "TableMaxReadCapacityUnits of the account in region eu-west-1", tableEx.getMessage());
+
+        AwsException indexEx = warmFailure("CreateTable",
+                warmTableRequest("warm-quota-create", false, null, "{\"WriteUnitsPerSecond\": 40001}"));
+        assertEquals("Subscriber limit exceeded: Requested WriteUnitsPerSecond for WarmThroughput for index gsi1 "
+                + "exceeds TableMaxWriteCapacityUnits of the account in region eu-west-1", indexEx.getMessage());
+
+        AwsException lowFirst = warmFailure("CreateTable", warmTableRequest("warm-quota-create", true,
+                "{\"ReadUnitsPerSecond\": 1, \"WriteUnitsPerSecond\": 40001}", null));
+        assertEquals("ValidationException", lowFirst.getErrorCode());
+        assertThrows(AwsException.class, () -> describedTable("warm-quota-create"));
+    }
+
+    @Test
+    void updateTableRejectsWarmThroughputAboveThePerTableQuota() throws Exception {
+        createWarmTable("warm-quota-update", true, null, null);
+
+        AwsException tableEx = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-quota-update", "WarmThroughput": {"ReadUnitsPerSecond": 40001,
+                    "WriteUnitsPerSecond": 1}}
+                """));
+        assertEquals("Subscriber limit exceeded: Requested ReadUnitsPerSecond for WarmThroughput for table exceeds "
+                + "TableMaxReadCapacityUnits of the account in region eu-west-1", tableEx.getMessage());
+
+        AwsException indexEx = warmFailure("UpdateTable", json("""
+                {"TableName": "warm-quota-update", "GlobalSecondaryIndexUpdates": [
+                    {"Update": {"IndexName": "gsi1", "WarmThroughput": {"WriteUnitsPerSecond": 40001}}}]}
+                """));
+        assertEquals("Subscriber limit exceeded: Requested WriteUnitsPerSecond for WarmThroughput for index gsi1 "
+                + "exceeds TableMaxWriteCapacityUnits of the account in region eu-west-1", indexEx.getMessage());
+
+        assertWarm(warmThroughputOf(describedTable("warm-quota-update")), 12000, 4000, "ACTIVE");
+        updateWarm("""
+                {"TableName": "warm-quota-update", "WarmThroughput": {"ReadUnitsPerSecond": 40000,
+                    "WriteUnitsPerSecond": 40000}}
+                """);
+        assertWarm(warmThroughputOf(describedTable("warm-quota-update")), 40000, 40000, "ACTIVE");
+    }
+
+    @Test
     void updateTableRejectsEmptyTableWarmThroughputWithInternalFailure() throws Exception {
         createWarmTable("warm-empty-table", true, null, null);
 
@@ -1246,7 +1293,7 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals(200, response.getStatus());
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
         for (JsonNode gsi : body.get("Table").get("GlobalSecondaryIndexes")) {
-            if (indexName.equals(gsi.get("IndexName").asText())) {
+            if (indexName.equals(gsi.get("IndexName").asString())) {
                 return gsi;
             }
         }
@@ -1824,7 +1871,7 @@ class NativeDynamoDbJsonHandlerTest {
     private List<String> sortedAttributeNames(JsonNode tableDescription) {
         List<String> names = new ArrayList<>();
         tableDescription.path("AttributeDefinitions")
-                .forEach(definition -> names.add(definition.path("AttributeName").asText()));
+                .forEach(definition -> names.add(definition.path("AttributeName").asString()));
         names.sort(Comparator.naturalOrder());
         return names;
     }
@@ -2314,7 +2361,7 @@ class NativeDynamoDbJsonHandlerTest {
             JsonNode items = entity.get("Items");
             for (JsonNode item : items) {
                 totalDeleted++;
-                String key = item.get("userId").get("S").asText();
+                String key = item.get("userId").get("S").asString();
                 service.deleteItem("Users", item("userId", key), region);
             }
         }
@@ -2357,7 +2404,7 @@ class NativeDynamoDbJsonHandlerTest {
                 JsonNode items = entity.get("Items");
                 assertTrue(items.size() <= 2, "Page size must not exceed limit");
                 for (JsonNode item : items) {
-                    String key = item.get("userId").get("S").asText();
+                    String key = item.get("userId").get("S").asString();
                     assertTrue(collectedKeys.add(key), "Item must not be returned multiple times: " + key);
                 }
                 exclusiveStartKey = entity.get("LastEvaluatedKey");
@@ -2430,7 +2477,7 @@ class NativeDynamoDbJsonHandlerTest {
             JsonNode entity = mapper.readTree(response.getEntity().toString());
             JsonNode items = entity.get("Items");
             for (JsonNode item : items) {
-                String userId = item.get("userId").get("S").asText();
+                String userId = item.get("userId").get("S").asString();
                 userSegments.get(userId).add(segment);
             }
         }
@@ -2469,7 +2516,7 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("UpdateItem", request, "eu-west-1");
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
         JsonNode attributes = body.get("Attributes");
-        assertEquals("new", attributes.get("parent").get("M").get("child").get("S").asText());
+        assertEquals("new", attributes.get("parent").get("M").get("child").get("S").asString());
         assertFalse(attributes.get("parent").get("M").has("keep"));
     }
 
@@ -2979,6 +3026,109 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals("Invalid UpdateExpression: The \"ADD\" section can only be used once in an update expression;",
                 ex.getMessage());
         assertNull(service.getItem("Users", key, "eu-west-1"));
+    }
+
+    private ObjectNode overlapRequest(String expression) {
+        ObjectNode request = updateUserRequest();
+        request.put("UpdateExpression", expression);
+        request.set("ExpressionAttributeValues", valuesFor(expression));
+        Map<String, String> aliases = Map.of("#m", "parent", "#k", "child", "#d", "parent.child");
+        ObjectNode names = mapper.createObjectNode();
+        aliases.forEach((alias, name) -> {
+            if (expression.contains(alias)) {
+                names.put(alias, name);
+            }
+        });
+        if (!names.isEmpty()) {
+            request.set("ExpressionAttributeNames", names);
+        }
+        return request;
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            SET a = :v, a = :v             | [a]         | [a]
+            SET #m = :m, #m.#k = :v        | [parent]    | [parent, child]
+            SET a = :v REMOVE a            | [a]         | [a]
+            SET l[0] = :v REMOVE l         | [l, [0]]    | [l]
+            ADD s :ss DELETE s :ss         | [s]         | [s]
+            SET l[1] = :v, l[1] = :v       | [l, [1]]    | [l, [1]]
+            """)
+    void updateItemOverlappingPaths_rejected(String expression, String pathOne, String pathTwo) throws Exception {
+        seedUpdateReturnValuesItem();
+        ObjectNode key = item("userId", "u1");
+        JsonNode before = service.getItem("Users", key, "eu-west-1").deepCopy();
+
+        AwsException ex = expectValidationException("UpdateItem", overlapRequest(expression));
+        assertEquals(400, ex.getHttpStatus());
+        assertEquals("1 validation error detected: Invalid UpdateExpression: Two document paths overlap with each "
+                + "other; must remove or rewrite one of these paths; path one: " + pathOne
+                + ", path two: " + pathTwo, ex.getMessage());
+        assertEquals(before, service.getItem("Users", key, "eu-west-1"));
+    }
+
+    @Test
+    void updateItemOverlappingPaths_rejectedBeforeTheTableLookup() {
+        ObjectNode request = overlapRequest("SET a = :v, a = :v");
+        request.put("TableName", "Missing");
+
+        AwsException ex = expectValidationException("UpdateItem", request);
+        assertTrue(ex.getMessage().contains("Two document paths overlap with each other"), ex.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SET l[0] = :v, l[1] = :v", "SET parent.a = :v, parent.b = :v", "REMOVE l[0], l[2]",
+            "SET #d = :v, a = :v", "SET #d = :v, parent.child = :v", "SET #d = :v, parent = :m"})
+    void updateItemDisjointPaths_accepted(String expression) throws Exception {
+        seedUpdateReturnValuesItem();
+
+        Response response = handler.handle("UpdateItem", overlapRequest(expression), "eu-west-1");
+        assertEquals(200, response.getStatus());
+    }
+
+    @Test
+    void updateItemAliasWithDot_isOneTopLevelAttribute() throws Exception {
+        seedUpdateReturnValuesItem();
+        ObjectNode request = overlapRequest("SET #d = :v, parent.child = :v");
+        request.put("ReturnValues", "ALL_NEW");
+
+        JsonNode body = mapper.convertValue(handler.handle("UpdateItem", request, "eu-west-1").getEntity(),
+                JsonNode.class);
+        JsonNode attributes = body.get("Attributes");
+        assertEquals("x", attributes.get("parent.child").get("S").asString());
+        assertEquals("x", attributes.get("parent").get("M").get("child").get("S").asString());
+    }
+
+    @Test
+    void transactWriteItemsOverlappingUpdatePaths_rejected() throws Exception {
+        seedUpdateReturnValuesItem();
+        ObjectNode key = item("userId", "u1");
+        JsonNode before = service.getItem("Users", key, "eu-west-1").deepCopy();
+        ObjectNode update = mapper.createObjectNode();
+        update.set("Key", key);
+        update.put("UpdateExpression", "SET parent = :m, parent.child = :v");
+        update.set("ExpressionAttributeValues", valuesFor("SET parent = :m, parent.child = :v"));
+
+        AwsException ex = expectValidationException("TransactWriteItems", transactWrite("Update", update));
+        assertEquals(400, ex.getHttpStatus());
+        assertEquals("Invalid UpdateExpression: Two document paths overlap with each other; must remove or "
+                + "rewrite one of these paths; path one: [parent], path two: [parent, child]", ex.getMessage());
+        assertEquals(before, service.getItem("Users", key, "eu-west-1"));
+    }
+
+    @Test
+    void updateItemRepeatedSection_reportsTheSectionErrorNotAnOverlap() {
+        AwsException ex = expectValidationException("UpdateItem", overlapRequest("SET a = :v SET a = :v"));
+        assertTrue(ex.getMessage().contains("The \"SET\" section can only be used once"), ex.getMessage());
+    }
+
+    @Test
+    void updateItemOutOfRangeListIndex_reportsTheRangeErrorNotAnOverlap() throws Exception {
+        seedUpdateReturnValuesItem();
+
+        AwsException ex = expectValidationException("UpdateItem",
+                overlapRequest("SET l[99999999999] = :v, l[99999999998] = :v"));
+        assertTrue(ex.getMessage().contains("List index is not within the allowable range"), ex.getMessage());
     }
 
     private ObjectNode valueAndSet() {
@@ -3752,9 +3902,9 @@ class NativeDynamoDbJsonHandlerTest {
             BatchGetItem       | {"RequestItems":{"":{"Keys":[]}}} | 2 validation errors detected: Value at 'RequestItems.' failed to satisfy constraint: Member must have length greater than or equal to 1; Value at 'RequestItems..member.Keys' failed to satisfy constraint: Member must have length greater than or equal to 1
             BatchGetItem       | {"RequestItems":{"arn:aws:dynamodb:us-east-1:123456789012:table/abc":{"Keys":[{"pk":{"S":"a"}}]}}} | 1 validation error detected: Value '{"arn:aws:dynamodb:us-east-1:123456789012:table/abc":{"Keys":[{"pk":{"S":"a"}}]}}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Valid resource name or resource arn must be given. Valid resource arn format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', where Resource name must have length less than or equal to 255, Resource name must have length greater than or equal to 3, Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]
             BatchGetItem       | {"RequestItems":{"a!b":{"Keys":[{"pk":{"S":"a"}}]},"arn:aws:dynamodb:eu-west-1:123456789012:table/a!b":{"Keys":[{"pk":{"S":"a"}}]}}} | 1 validation error detected: Value '{"a!b":{"Keys":[{"pk":{"S":"a"}}]},"arn:aws:dynamodb:eu-west-1:123456789012:table/a!b":{"Keys":[{"pk":{"S":"a"}}]}}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]
-            BatchWriteItem     | {"RequestItems":{"bad!name":[{"PutRequest":{"Item":{"pk":{"S":"x"}},"Foo":1},"DeleteRequest":{"Key":{"pk":{"S":"y"}}}},{}]},"ReturnConsumedCapacity":"BOGUS","ReturnItemCollectionMetrics":""} | 3 validation errors detected: Value '{"bad!name":[{"DeleteRequest":{"Key":{"pk":{"S":"y"}}},"PutRequest":{"Item":{"pk":{"S":"x"}}}},{}]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]; Value 'BOGUS' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]; Value '' at 'returnItemCollectionMetrics' failed to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]
-            BatchWriteItem     | {"RequestItems":{"Missing":[]},"ReturnConsumedCapacity":"BOGUS"} | 1 validation error detected: Value at 'RequestItems.Missing.member' failed to satisfy constraint: Member must have length greater than or equal to 1
-            BatchWriteItem     | {"RequestItems":{},"ReturnItemCollectionMetrics":"BOGUS2"} | 1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: Member must have length greater than or equal to 1
+            BatchWriteItem     | {"RequestItems":{"bad!name":[{"PutRequest":{"Item":{"pk":{"S":"x"}},"Foo":1},"DeleteRequest":{"Key":{"pk":{"S":"y"}}}},{}]},"ReturnConsumedCapacity":"BOGUS","ReturnItemCollectionMetrics":""} | 2 validation errors detected: Value 'BOGUS' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]; Value '' at 'returnItemCollectionMetrics' failed to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]
+            BatchWriteItem     | {"RequestItems":{"Missing":[]},"ReturnConsumedCapacity":"BOGUS"} | 2 validation errors detected: Value '{Missing=[]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]; Value 'BOGUS' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]
+            BatchWriteItem     | {"RequestItems":{},"ReturnItemCollectionMetrics":"BOGUS2"} | The requestItems parameter is required for BatchWriteItem
             TransactWriteItems | {"TransactItems":[{"Delete":{"TableName":"Tbl","Key":{},"ReturnValuesOnConditionCheckFailure":"BOGUS"}},{"Put":{"TableName":"Tbl"}}]} | 2 validation errors detected: Value 'BOGUS' at 'transactItems.1.member.delete.returnValuesOnConditionCheckFailure' failed to satisfy constraint: Member must satisfy enum value set: [ALL_OLD, NONE]; Value null at 'transactItems.2.member.put.item' failed to satisfy constraint: Member must not be null
             """)
     void aTransactionOrBatchReportsItsMemberErrorsTogether(String operation, String request, String message)
@@ -3766,13 +3916,200 @@ class NativeDynamoDbJsonHandlerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"BatchGetItem", "BatchWriteItem"})
-    void aBatchThatSkippedTheShapeCheckFindsNoTablesInAnArray(String operation) throws Exception {
+    @CsvSource(delimiter = '|', quoteCharacter = '`', textBlock = """
+            BatchGetItem       | {"RequestItems":{"tbl1":{}}} | 1 validation error detected: Value null at 'requestItems.tbl1.member.keys' failed to satisfy constraint: Member must not be null
+            BatchGetItem       | {"RequestItems":{"ab":{"Keys":null}},"ReturnConsumedCapacity":"BAD"} | 2 validation errors detected: Value null at 'requestItems.ab.member.keys' failed to satisfy constraint: Member must not be null; Value 'BAD' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]
+            BatchGetItem       | {"RequestItems":{"tbl1":{"AttributesToGet":[],"Keys":[]},"tbl2":{}}} | 3 validation errors detected: Value '[]' at 'requestItems.tbl1.member.keys' failed to satisfy constraint: Member must have length greater than or equal to 1; Value '[]' at 'requestItems.tbl1.member.attributesToGet' failed to satisfy constraint: Member must have length greater than or equal to 1; Value null at 'requestItems.tbl2.member.keys' failed to satisfy constraint: Member must not be null
+            BatchGetItem       | {"RequestItems":{"tbl1":{},"zeta":{},"alpha":{},"xyz":{}}} | 4 validation errors detected: Value null at 'requestItems.zeta.member.keys' failed to satisfy constraint: Member must not be null; Value null at 'requestItems.xyz.member.keys' failed to satisfy constraint: Member must not be null; Value null at 'requestItems.tbl1.member.keys' failed to satisfy constraint: Member must not be null; Value null at 'requestItems.alpha.member.keys' failed to satisfy constraint: Member must not be null
+            BatchGetItem       | {"RequestItems":{"tbl1":null}} | The list of keys in RequestItems for BatchGetItem is required: tbl1 has empty list
+            BatchGetItem       | {"RequestItems":{"tbl1":{"Keys":[null]}}} | The list of keys in RequestItems for BatchGetItem may not contain null or empty values: tbl1 has one or more empty keys
+            BatchGetItem       | {"RequestItems":{"tbl1":null},"ReturnConsumedCapacity":"BAD"} | 1 validation error detected: Value 'BAD' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]
+            BatchGetItem       | {"RequestItems":{"xyz":null,"alpha":null,"zeta":null,"tbl1":null}} | The list of keys in RequestItems for BatchGetItem is required: xyz has empty list
+            BatchWriteItem     | {"RequestItems":{"tbl1":[{"PutRequest":{}},{"PutRequest":{"Item":{"pk":{"S":"x"}}}},{"DeleteRequest":{}}]}} | 2 validation errors detected: Value null at 'requestItems.tbl1.member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null; Value null at 'requestItems.tbl1.member.3.member.deleteRequest.key' failed to satisfy constraint: Member must not be null
+            BatchWriteItem     | {"RequestItems":{"ab":[{"PutRequest":{"Item":null}}]}} | 1 validation error detected: Value null at 'requestItems.ab.member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null
+            BatchWriteItem     | {"RequestItems":{"tbl1":[{"PutRequest":{}}]},"ReturnConsumedCapacity":"BAD","ReturnItemCollectionMetrics":"BAD"} | 3 validation errors detected: Value null at 'requestItems.tbl1.member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null; Value 'BAD' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]; Value 'BAD' at 'returnItemCollectionMetrics' failed to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]
+            BatchWriteItem     | {"RequestItems":{"users":[{"PutRequest":{}}],"mid":[{"PutRequest":{}}],"zeta":[{"PutRequest":{}}],"tbl1":[{"PutRequest":{}}]}} | 4 validation errors detected: Value null at 'requestItems.zeta.member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null; Value null at 'requestItems.mid.member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null; Value null at 'requestItems.tbl1.member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null; Value null at 'requestItems.users.member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null
+            BatchWriteItem     | {"RequestItems":{"tbl1":null}} | The batch write request list for a table cannot be null or empty: tbl1
+            BatchWriteItem     | {"RequestItems":{"tbl1":[null,{}]}} | The batch write request list for a table cannot be null or empty
+            BatchWriteItem     | {"RequestItems":{"tbl1":[{},null]}} | Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes
+            BatchWriteItem     | {"RequestItems":{"tbl1":[{"PutRequest":null}]}} | Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes
+            BatchWriteItem     | {"RequestItems":{"tbl1":[{"PutRequest":{"Item":{"pk":{"S":"x"}}},"DeleteRequest":{"Key":{"pk":{"S":"x"}}}}]}} | Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes
+            BatchWriteItem     | {"RequestItems":{"tbl1":[{"PutRequest":null,"DeleteRequest":null}]}} | Supplied AttributeValue has more than one datatypes set, must contain exactly one of the supported datatypes
+            BatchWriteItem     | {"RequestItems":{"tbl1":[{"PutRequest":{},"DeleteRequest":null}]}} | 1 validation error detected: Value null at 'requestItems.tbl1.member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null
+            BatchWriteItem     | {"RequestItems":{"tbl1":null},"ReturnConsumedCapacity":"BAD"} | 1 validation error detected: Value 'BAD' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]
+            BatchWriteItem     | {"RequestItems":{"tbl2":[{}],"tbl1":null}} | The batch write request list for a table cannot be null or empty: tbl1
+            BatchGetItem       | {"RequestItems":null} | The requestItems parameter is required for BatchGetItem
+            BatchWriteItem     | {} | The requestItems parameter is required for BatchWriteItem
+            """)
+    void aBatchRefusesNullMembersBeforeTheTableLookup(String operation, String request, String message)
+            throws Exception {
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle(operation, mapper.readTree(request), "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals(message, ex.getMessage());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '`', textBlock = """
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"N":"1.50"}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=1.50, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"B":"YWJj"}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=null, b=java.nio.HeapByteBuffer[pos=0 lim=3 cap=3], iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"SS":["b","a"]}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=[b, a], nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"BS":["YQ==","Yg=="]}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=[java.nio.HeapByteBuffer[pos=0 lim=1 cap=1], java.nio.HeapByteBuffer[pos=0 lim=1 cap=1]], iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"M":{"x":{"S":"y"},"a":{"N":"1"}}}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m={x=AttributeValue(s=y, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null), a=AttributeValue(s=null, n=1, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"L":[{"S":"y"},{"N":"1"}]}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=[AttributeValue(s=y, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null), AttributeValue(s=null, n=1, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)], nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"NULL":true}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=true, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"BOOL":false}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=false)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"S":"x"},"zeta":{"S":"z"},"alpha":{"S":"a"},"mid":{"S":"m"}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={zeta=AttributeValue(s=z, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null), mid=AttributeValue(s=m, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null), pk=AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null), alpha=AttributeValue(s=a, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"DeleteRequest":{"Key":{"pk":{"S":"x"}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=null, deleteRequest=DeleteRequest(key={pk=AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null))]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"S":"x"}},"Foo":1},"Bar":2}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[]},"ReturnConsumedCapacity":"BAD","ReturnItemCollectionMetrics":"BAD"} | 3 validation errors detected: Value '{tbl1=[]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]; Value 'BAD' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]; Value 'BAD' at 'returnItemCollectionMetrics' failed to satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{}}]},"ReturnConsumedCapacity":"BAD"} | 3 validation errors detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item=null, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]; Value null at 'requestItems.tbl2.member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null; Value 'BAD' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]
+            {"RequestItems":{"ab":[{"PutRequest":{"Item":{"pk":{"S":"x"}}}}],"tbl2":[{"DeleteRequest":{"Key":{"pk":{"S":"x"}}}}]}} | 1 validation error detected: Value '{ab=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)], tbl2=[WriteRequest(putRequest=null, deleteRequest=DeleteRequest(key={pk=AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null))]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]
+            {"RequestItems":{}} | The requestItems parameter is required for BatchWriteItem
+            {"RequestItems":{},"ReturnConsumedCapacity":"BAD"} | The requestItems parameter is required for BatchWriteItem
+            {"RequestItems":{"":[{"PutRequest":{"Item":{"pk":{"S":"x"}}}}]},"ReturnConsumedCapacity":"BAD"} | 2 validation errors detected: Value '{=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 1024, Member must have length greater than or equal to 1]; Value 'BAD' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]
+            {"RequestItems":{"":[{"PutRequest":{"Item":{"pk":{"S":"x"}}}}],"tbl2":[]}} | 2 validation errors detected: Value '{=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)], tbl2=[]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 1024, Member must have length greater than or equal to 1]; Value '{=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)], tbl2=[]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"":[{"PutRequest":{}}]}} | 2 validation errors detected: Value '{=[WriteRequest(putRequest=PutRequest(item=null, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 1024, Member must have length greater than or equal to 1]; Value null at 'requestItems..member.1.member.putRequest.item' failed to satisfy constraint: Member must not be null
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":null}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=null}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[null]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[null]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=null, deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"S":"x"}},"WorkloadProfileName":"w"}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=x, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=w), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"M":{}}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=null, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m={}, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"N":"1e2"}}}}]}} | 1 validation error detected: Value '{tbl1=[], tbl2=[WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=null, n=1e2, b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"tbl1":null,"tbl2":[]}} | 1 validation error detected: Value '{tbl1=null, tbl2=[]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have length less than or equal to 25, Member must have length greater than or equal to 1]
+            {"RequestItems":{"ab":[{}]}} | 1 validation error detected: Value '{ab=[WriteRequest(putRequest=null, deleteRequest=null)]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]
+            {"RequestItems":{"ab":null}} | 1 validation error detected: Value '{ab=null}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]
+            {"RequestItems":{"ab":[{"PutRequest":{"Item":{"pk":{"S":"x"}}}}]},"ReturnConsumedCapacity":"BAD"} | 1 validation error detected: Value 'BAD' at 'returnConsumedCapacity' failed to satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]
+            """)
+    void aBatchWriteListsItsRequestItemsFaultsWithAJavaEcho(String request, String message) throws Exception {
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle("BatchWriteItem", mapper.readTree(request), "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals(message, ex.getMessage());
+    }
+
+    @Test
+    void aBatchWriteOfTooManyTablesListsThemInTheOrderOfAJavaHashMap() throws Exception {
+        StringBuilder request = new StringBuilder("{\"RequestItems\":{");
+        for (int i = 0; i <= 25; i++) {
+            request.append(i > 0 ? "," : "").append(String.format("\"t%02dx\"", i))
+                    .append(":[{\"PutRequest\":{\"Item\":{\"pk\":{\"S\":\"x\"}}}}]");
+        }
+        request.append("}}");
+
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle("BatchWriteItem", mapper.readTree(request.toString()), "eu-west-1"));
+
+        String message = ex.getMessage();
+        assertTrue(message.startsWith("1 validation error detected: Value '{t18x=[WriteRequest("), message);
+        assertTrue(message.endsWith("' at 'requestItems' failed to satisfy constraint: "
+                + "Member must have length less than or equal to 25"), message);
+        List<String> names = new ArrayList<>();
+        Matcher matcher = Pattern.compile("(?:\\{|, )(t\\d\\dx)=\\[WriteRequest\\(").matcher(message);
+        while (matcher.find()) {
+            names.add(matcher.group(1));
+        }
+        assertEquals(List.of("t18x", "t08x", "t16x", "t06x", "t21x", "t11x", "t03x", "t25x", "t15x", "t01x", "t23x",
+                "t13x", "t07x", "t19x", "t05x", "t17x", "t09x", "t10x", "t00x", "t22x", "t20x", "t14x", "t04x", "t12x",
+                "t02x", "t24x"), names);
+    }
+
+    private static final String JAVA_ECHO_PUT = "WriteRequest(putRequest=PutRequest(item={pk=AttributeValue(s=x, n=null, "
+            + "b=null, iNT=null, dECIMAL=null, dOUBLE=null, sS=null, nS=null, bS=null, iNTSET=null, dECIMALSET=null, "
+            + "dOUBLESET=null, m=null, l=null, nULL=null, bOOL=null)}, workloadProfileName=null), deleteRequest=null)";
+
+    @Test
+    void aBatchWriteListsAnOverlongTableNameBeforeTheNameRules() throws Exception {
+        String name = "a".repeat(1025);
+        String put = "[{\"PutRequest\":{\"Item\":{\"pk\":{\"S\":\"x\"}}}}]";
+
+        AwsException ex = assertThrows(AwsException.class, () -> handler.handle("BatchWriteItem",
+                mapper.readTree("{\"RequestItems\":{\"" + name + "\":" + put + ",\"ab\":" + put + "}}"), "eu-west-1"));
+
+        assertEquals("1 validation error detected: Value '{ab=[" + JAVA_ECHO_PUT + "], " + name + "=[" + JAVA_ECHO_PUT
+                + "]}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have "
+                + "length less than or equal to 1024, Member must have length greater than or equal to 1]", ex.getMessage());
+    }
+
+    @Test
+    void aBatchWriteListsALongListBeforeTheNameRules() throws Exception {
+        String puts = String.join(",", Collections.nCopies(26, "{\"PutRequest\":{\"Item\":{\"pk\":{\"S\":\"x\"}}}}"));
+
+        AwsException ex = assertThrows(AwsException.class, () -> handler.handle("BatchWriteItem",
+                mapper.readTree("{\"RequestItems\":{\"ab\":[" + puts + "]}}"), "eu-west-1"));
+
+        assertEquals("1 validation error detected: Value '{ab=[" + String.join(", ", Collections.nCopies(26, JAVA_ECHO_PUT))
+                + "]}' at 'requestItems' failed to satisfy constraint: Map value must satisfy constraint: [Member must have "
+                + "length less than or equal to 25, Member must have length greater than or equal to 1]", ex.getMessage());
+    }
+
+    @Test
+    void aBatchWriteEchoesAContainerWhereTextBelongsWithoutFailing() throws Exception {
+        AwsException ex = assertThrows(AwsException.class, () -> handler.handle("BatchWriteItem", mapper.readTree("""
+                {"RequestItems":{"tbl1":[],"tbl2":[{"PutRequest":{"Item":{"pk":{"S":"x","INT":{"a":1}}},
+                 "WorkloadProfileName":["w"]}}]}}
+                """), "eu-west-1"));
+
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertTrue(ex.getMessage().contains("item={pk=AttributeValue(s=x, n=null, b=null, iNT=, "), ex.getMessage());
+        assertTrue(ex.getMessage().contains("workloadProfileName=), deleteRequest=null)]}"), ex.getMessage());
+    }
+
+    @Test
+    void aBatchWriteRequestReadsANullSiblingAsAbsent() throws Exception {
+        createUsersTable("eu-west-1");
+        service.putItem("Users", item("userId", "u1"), "eu-west-1");
+
+        handler.handle("BatchWriteItem", mapper.readTree("""
+                {"RequestItems":{"Users":[{"PutRequest":null,"DeleteRequest":{"Key":{"userId":{"S":"u1"}}}},
+                 {"PutRequest":{"Item":{"userId":{"S":"u2"}}},"DeleteRequest":null}]},
+                 "ReturnConsumedCapacity":"TOTAL"}
+                """), "eu-west-1");
+
+        assertNull(service.getItem("Users", item("userId", "u1"), "eu-west-1"));
+        assertNotNull(service.getItem("Users", item("userId", "u2"), "eu-west-1"));
+    }
+
+    @Test
+    void aBatchWriteWithoutAnItemIsRefusedOnAnExistingTable() throws Exception {
+        createUsersTable("eu-west-1");
+
+        AwsException ex = assertThrows(AwsException.class, () -> handler.handle("BatchWriteItem",
+                mapper.readTree("{\"RequestItems\":{\"Users\":[{\"PutRequest\":{}}]}}"), "eu-west-1"));
+
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals("1 validation error detected: Value null at 'requestItems.Users.member.1.member.putRequest.item' "
+                + "failed to satisfy constraint: Member must not be null", ex.getMessage());
+    }
+
+    @Test
+    void aBatchGetWithoutKeysIsRefusedOnAnExistingTable() throws Exception {
+        createUsersTable("eu-west-1");
+
+        AwsException ex = assertThrows(AwsException.class, () -> handler.handle("BatchGetItem",
+                mapper.readTree("{\"RequestItems\":{\"Users\":{}}}"), "eu-west-1"));
+
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals("1 validation error detected: Value null at 'requestItems.Users.member.keys' failed to satisfy "
+                + "constraint: Member must not be null", ex.getMessage());
+    }
+
+    @Test
+    void aBatchGetThatSkippedTheShapeCheckFindsNoTablesInAnArray() throws Exception {
         JsonNode request = mapper.readTree("{\"RequestItems\":[{}]}");
 
-        AwsException ex = assertThrows(AwsException.class, () -> handler.handle(operation, request, "eu-west-1"));
+        AwsException ex = assertThrows(AwsException.class, () -> handler.handle("BatchGetItem", request, "eu-west-1"));
         assertEquals("1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: "
                 + "Member must have length greater than or equal to 1", ex.getMessage());
+    }
+
+    @Test
+    void aBatchWriteWithAnArrayAsRequestItemsIsMissingItsTables() throws Exception {
+        JsonNode request = mapper.readTree("{\"RequestItems\":[{}]}");
+
+        AwsException ex = assertThrows(AwsException.class, () -> handler.handle("BatchWriteItem", request, "eu-west-1"));
+        assertEquals("The requestItems parameter is required for BatchWriteItem", ex.getMessage());
     }
 
     @ParameterizedTest
@@ -3789,6 +4126,43 @@ class NativeDynamoDbJsonHandlerTest {
                 () -> handler.handle("ListTables", mapper.readTree(request), "eu-west-1"));
         assertEquals("ValidationException", ex.getErrorCode());
         assertEquals(message, ex.getMessage());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '`', textBlock = """
+            GetItem      | {"TableName":"Users","Key":{"userId":{"S":"a"}},"ProjectionExpression":""} | Invalid ProjectionExpression: The expression can not be empty;
+            Query        | {"TableName":"Users","KeyConditionExpression":"userId = :u","ExpressionAttributeValues":{":u":{"S":"a"}},"FilterExpression":""} | Invalid FilterExpression: The expression can not be empty;
+            Query        | {"TableName":"Users","KeyConditionExpression":"userId = :u","ExpressionAttributeValues":{":u":{"S":"a"}},"ProjectionExpression":""} | Invalid ProjectionExpression: The expression can not be empty;
+            Scan         | {"TableName":"Users","FilterExpression":""} | Invalid FilterExpression: The expression can not be empty;
+            Scan         | {"TableName":"Users","ProjectionExpression":""} | Invalid ProjectionExpression: The expression can not be empty;
+            BatchGetItem | {"RequestItems":{"Users":{"Keys":[{"userId":{"S":"a"}}],"ProjectionExpression":""}}} | Invalid ProjectionExpression: The expression can not be empty;
+            BatchGetItem | {"RequestItems":{"Users":{"Keys":[{"userId":{"S":"a"}},{"userId":{"S":"a"}}],"ProjectionExpression":""}}} | Invalid ProjectionExpression: The expression can not be empty;
+            """)
+    void aReadRefusesAnEmptyFilterOrProjectionExpression(String operation, String request, String message)
+            throws Exception {
+        createUsersTable("eu-west-1");
+        service.putItem("Users", item("userId", "a"), "eu-west-1");
+
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle(operation, mapper.readTree(request), "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals(message, ex.getMessage());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '`', textBlock = """
+            Query | {"TableName":"Users","KeyConditionExpression":"userId = :u","ExpressionAttributeValues":{":u":{"S":"a"}},"FilterExpression":"a = :missing","ProjectionExpression":""} | Invalid FilterExpression:
+            Query | {"TableName":"Users","KeyConditionExpression":"userId = :missing","ProjectionExpression":""} | Invalid KeyConditionExpression:
+            Scan  | {"TableName":"Users","FilterExpression":"a = :missing","ProjectionExpression":""} | Invalid FilterExpression:
+            """)
+    void anEmptyProjectionIsReportedAfterTheOtherExpressions(String operation, String request, String prefix)
+            throws Exception {
+        createUsersTable("eu-west-1");
+
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle(operation, mapper.readTree(request), "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertTrue(ex.getMessage().startsWith(prefix), ex.getMessage());
     }
 
     @ParameterizedTest
@@ -4081,8 +4455,8 @@ class NativeDynamoDbJsonHandlerTest {
         values.set(":v", mapper.createObjectNode().set("M", parent));
 
         JsonNode attributes = updateAttributes("SET parent = :v", values, "UPDATED_NEW");
-        assertEquals("k", attributes.get("parent").get("M").get("keep").get("S").asText());
-        assertEquals("new", attributes.get("parent").get("M").get("child").get("S").asText());
+        assertEquals("k", attributes.get("parent").get("M").get("keep").get("S").asString());
+        assertEquals("new", attributes.get("parent").get("M").get("child").get("S").asString());
     }
 
     @Test
@@ -4092,8 +4466,8 @@ class NativeDynamoDbJsonHandlerTest {
         values.set(":v", mapper.createObjectNode().set("M", mapper.createObjectNode().set("child", attributeValue("S", "new"))));
 
         JsonNode attributes = updateAttributes("SET parent = :v", values, "UPDATED_OLD");
-        assertEquals("k", attributes.get("parent").get("M").get("keep").get("S").asText());
-        assertEquals("old", attributes.get("parent").get("M").get("child").get("S").asText());
+        assertEquals("k", attributes.get("parent").get("M").get("keep").get("S").asString());
+        assertEquals("old", attributes.get("parent").get("M").get("child").get("S").asString());
     }
 
     @Test
@@ -4101,7 +4475,7 @@ class NativeDynamoDbJsonHandlerTest {
         seedUpdateReturnValuesItem();
 
         JsonNode attributes = updateAttributes("SET parent.child = :v", singleValueOf("old"), "UPDATED_NEW");
-        assertEquals("old", attributes.get("parent").get("M").get("child").get("S").asText());
+        assertEquals("old", attributes.get("parent").get("M").get("child").get("S").asString());
         assertFalse(attributes.get("parent").get("M").has("keep"));
     }
 
@@ -4115,8 +4489,8 @@ class NativeDynamoDbJsonHandlerTest {
         JsonNode attributes = updateAttributes("SET l[2] = :v, l[0] = :w", values, "UPDATED_NEW");
         JsonNode packed = attributes.get("l").get("L");
         assertEquals(2, packed.size());
-        assertEquals("L0", packed.get(0).get("S").asText());
-        assertEquals("L2", packed.get(1).get("S").asText());
+        assertEquals("L0", packed.get(0).get("S").asString());
+        assertEquals("L2", packed.get(1).get("S").asString());
     }
 
     @Test
@@ -4125,7 +4499,7 @@ class NativeDynamoDbJsonHandlerTest {
 
         JsonNode attributes = updateAttributes("REMOVE l[1]", null, "UPDATED_NEW");
         assertEquals(1, attributes.get("l").get("L").size());
-        assertEquals("l2", attributes.get("l").get("L").get(0).get("S").asText());
+        assertEquals("l2", attributes.get("l").get("L").get(0).get("S").asString());
     }
 
     @Test
@@ -4170,7 +4544,7 @@ class NativeDynamoDbJsonHandlerTest {
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
         JsonNode returned = body.get("Responses").get(0).get("Item");
         assertEquals(1, returned.size());
-        assertEquals("stay", returned.get("keep").get("S").asText());
+        assertEquals("stay", returned.get("keep").get("S").asString());
     }
 
     @Test
@@ -4254,7 +4628,7 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         assertEquals(400, response.getStatus());
         JsonNode reason = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons").get(0);
-        assertEquals("ConditionalCheckFailed", reason.get("Code").asText());
+        assertEquals("ConditionalCheckFailed", reason.get("Code").asString());
     }
 
     @Test
@@ -4271,7 +4645,7 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         JsonNode reasons = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons");
         assertEquals(1, reasons.size());
-        assertEquals("ConditionalCheckFailed", reasons.get(0).get("Code").asText());
+        assertEquals("ConditionalCheckFailed", reasons.get(0).get("Code").asString());
     }
 
     @Test
@@ -4291,9 +4665,9 @@ class NativeDynamoDbJsonHandlerTest {
 
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         JsonNode reasons = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons");
-        assertEquals("ConditionalCheckFailed", reasons.get(0).get("Code").asText());
-        assertEquals("ValidationError", reasons.get(1).get("Code").asText());
-        assertEquals("Nesting Levels have exceeded supported limits", reasons.get(1).get("Message").asText());
+        assertEquals("ConditionalCheckFailed", reasons.get(0).get("Code").asString());
+        assertEquals("ValidationError", reasons.get(1).get("Code").asString());
+        assertEquals("Nesting Levels have exceeded supported limits", reasons.get(1).get("Message").asString());
     }
 
     @Test
@@ -4312,9 +4686,9 @@ class NativeDynamoDbJsonHandlerTest {
                 transactWriteOf(deepeningUpdate("u2"), failing, deepeningUpdate("u3")), "eu-west-1");
         assertEquals(400, response.getStatus());
         JsonNode reasons = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons");
-        assertEquals("ValidationError", reasons.get(0).get("Code").asText());
-        assertEquals("ConditionalCheckFailed", reasons.get(1).get("Code").asText());
-        assertEquals("ValidationError", reasons.get(2).get("Code").asText());
+        assertEquals("ValidationError", reasons.get(0).get("Code").asString());
+        assertEquals("ConditionalCheckFailed", reasons.get(1).get("Code").asString());
+        assertEquals("ValidationError", reasons.get(2).get("Code").asString());
     }
 
     private ObjectNode deepeningUpdate(String userId) {
@@ -4341,11 +4715,11 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         assertEquals(400, response.getStatus());
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
-        assertEquals("TransactionCanceledException", body.get("__type").asText());
+        assertEquals("TransactionCanceledException", body.get("__type").asString());
         JsonNode reasons = body.get("CancellationReasons");
-        assertEquals("None", reasons.get(0).get("Code").asText());
-        assertEquals("ValidationError", reasons.get(1).get("Code").asText());
-        assertEquals("Nesting Levels have exceeded supported limits", reasons.get(1).get("Message").asText());
+        assertEquals("None", reasons.get(0).get("Code").asString());
+        assertEquals("ValidationError", reasons.get(1).get("Code").asString());
+        assertEquals("Nesting Levels have exceeded supported limits", reasons.get(1).get("Message").asString());
         assertNull(service.getItem("Users", item("userId", "u2"), "eu-west-1"));
     }
 
@@ -4371,12 +4745,12 @@ class NativeDynamoDbJsonHandlerTest {
     private String onlyValidationErrorMessage(Response response) {
         assertEquals(400, response.getStatus());
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
-        assertEquals("TransactionCanceledException", body.get("__type").asText());
+        assertEquals("TransactionCanceledException", body.get("__type").asString());
         assertEquals("Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
-                body.get("message").asText());
+                body.get("message").asString());
         JsonNode reason = body.get("CancellationReasons").get(0);
-        assertEquals("ValidationError", reason.get("Code").asText());
-        return reason.get("Message").asText();
+        assertEquals("ValidationError", reason.get("Code").asString());
+        return reason.get("Message").asString();
     }
 
     @Test
@@ -4447,9 +4821,9 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals(400, response.getStatus());
         JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
         assertEquals("Transaction cancelled, please refer cancellation reasons for specific reasons "
-                + "[None, None, None, ValidationError, None]", body.get("message").asText());
+                + "[None, None, None, ValidationError, None]", body.get("message").asString());
         assertEquals("One or more parameter values were invalid: Type mismatch for key userId expected: S actual: N",
-                body.get("CancellationReasons").get(3).get("Message").asText());
+                body.get("CancellationReasons").get(3).get("Message").asString());
         assertNull(service.getItem("Users", item("userId", "u1"), "eu-west-1"));
     }
 
@@ -4496,8 +4870,8 @@ class NativeDynamoDbJsonHandlerTest {
         Response response = handler.handle("ExecuteTransaction", request, "eu-west-1");
         assertEquals(400, response.getStatus());
         JsonNode reason = mapper.convertValue(response.getEntity(), JsonNode.class).get("CancellationReasons").get(0);
-        assertEquals("ResourceNotFound", reason.get("Code").asText());
-        assertEquals("Requested resource not found", reason.get("Message").asText());
+        assertEquals("ResourceNotFound", reason.get("Code").asString());
+        assertEquals("Requested resource not found", reason.get("Message").asString());
     }
 
     @Test
@@ -4514,6 +4888,150 @@ class NativeDynamoDbJsonHandlerTest {
         assertEquals("ValidationException", ex.getErrorCode());
         assertEquals("One or more parameter values are not valid. The AttributeValue for a key attribute "
                 + "cannot contain an empty string value. Key: userId", ex.getMessage());
+    }
+
+    private static final String UPDATE_SIZE_MESSAGE = "Item size to update has exceeded the maximum allowed size";
+    private static final String PUT_SIZE_MESSAGE = "Item size has exceeded the maximum allowed size";
+    private static final int ITEM_LIMIT = 400 * 1024;
+
+    private ObjectNode transactStatementUpdate(String table, String userId, int valueLength) {
+        ObjectNode member = transactMember("Update", table, "Key", item("userId", userId));
+        ObjectNode update = (ObjectNode) member.get("Update");
+        update.put("UpdateExpression", "SET c = if_not_exists(c, :v)");
+        update.set("ExpressionAttributeValues",
+                mapper.createObjectNode().set(":v", attributeValue("S", "v".repeat(valueLength))));
+        return member;
+    }
+
+    private ObjectNode transactOversizedPut(String userId) {
+        return transactMember("Put", "Users", "Item", item("userId", userId, "b", "b".repeat(ITEM_LIMIT)));
+    }
+
+    private ObjectNode transactWrongTypeDelete() {
+        ObjectNode key = mapper.createObjectNode();
+        key.set("userId", attributeValue("N", "5"));
+        return transactMember("Delete", "Users", "Key", key);
+    }
+
+    private void seedUserWithC(String userId) {
+        service.putItem("Users", item("userId", userId, "c", "x"), "eu-west-1");
+    }
+
+    private void assertTransactWriteRefused(String code, String message, ObjectNode... members) {
+        ObjectNode request = transactWriteOf(members);
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle("TransactWriteItems", request, "eu-west-1"));
+        assertEquals(code, ex.getErrorCode());
+        assertEquals(message, ex.getMessage());
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedStatementBeforeAFailingConditionAndLeavesItemsAlone() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+        ObjectNode check = transactMember("ConditionCheck", "Users", "Key", item("userId", "u9"));
+        ((ObjectNode) check.get("ConditionCheck")).put("ConditionExpression", "attribute_exists(userId)");
+
+        assertTransactWriteRefused("ValidationException", UPDATE_SIZE_MESSAGE,
+                check, transactStatementUpdate("Users", "u1", ITEM_LIMIT));
+        assertEquals(item("userId", "u1", "c", "x"), service.getItem("Users", item("userId", "u1"), "eu-west-1"));
+    }
+
+    @Test
+    void transactWriteItemsAcceptsAStatementOfExactlyTheLimit() throws Exception {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        Response response = handler.handle("TransactWriteItems",
+                transactWriteOf(transactStatementUpdate("Users", "u1", ITEM_LIMIT - 1)), "eu-west-1");
+
+        assertEquals(200, response.getStatus());
+    }
+
+    @Test
+    void transactWriteItemsAnswersResourceNotFoundForALaterMissingTableBeforeAnOversizedStatement() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        assertTransactWriteRefused("ResourceNotFoundException", "Requested resource not found",
+                transactStatementUpdate("Users", "u1", ITEM_LIMIT), transactStatementUpdate("Nope", "u1", 1));
+    }
+
+    @Test
+    void transactWriteItemsAnswersResourceNotFoundForALaterMissingTableBeforeAKeyMismatch() {
+        createUsersTable("eu-west-1");
+
+        assertTransactWriteRefused("ResourceNotFoundException", "Requested resource not found",
+                transactWrongTypeDelete(), transactStatementUpdate("Nope", "u1", 1));
+    }
+
+    @Test
+    void transactWriteItemsCancelsOnAKeyMismatchBeforeALaterOversizedStatement() throws Exception {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        Response response = handler.handle("TransactWriteItems",
+                transactWriteOf(transactWrongTypeDelete(), transactStatementUpdate("Users", "u1", ITEM_LIMIT)),
+                "eu-west-1");
+
+        assertEquals(400, response.getStatus());
+        JsonNode body = mapper.convertValue(response.getEntity(), JsonNode.class);
+        assertEquals("Transaction cancelled, please refer cancellation reasons for specific reasons "
+                + "[ValidationError, None]", body.get("message").asString());
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedStatementBeforeALaterKeyMismatch() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        assertTransactWriteRefused("ValidationException", UPDATE_SIZE_MESSAGE,
+                transactStatementUpdate("Users", "u1", ITEM_LIMIT), transactWrongTypeDelete());
+    }
+
+    @Test
+    void transactWriteItemsReportsTheFirstOversizedMemberWhenAPutAndAnUpdateBothOverflow() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+
+        assertTransactWriteRefused("ValidationException", PUT_SIZE_MESSAGE,
+                transactOversizedPut("u2"), transactStatementUpdate("Users", "u1", ITEM_LIMIT));
+        assertTransactWriteRefused("ValidationException", UPDATE_SIZE_MESSAGE,
+                transactStatementUpdate("Users", "u1", ITEM_LIMIT), transactOversizedPut("u2"));
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedPutBeforeItsFailingCondition() {
+        createUsersTable("eu-west-1");
+        ObjectNode put = transactOversizedPut("u1");
+        ((ObjectNode) put.get("Put")).put("ConditionExpression", "attribute_exists(userId)");
+
+        assertTransactWriteRefused("ValidationException", PUT_SIZE_MESSAGE, put);
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedPutBeforeItsMissingKey() {
+        createUsersTable("eu-west-1");
+
+        assertTransactWriteRefused("ValidationException", PUT_SIZE_MESSAGE,
+                transactMember("Put", "Users", "Item", item("b", "b".repeat(ITEM_LIMIT))));
+    }
+
+    @Test
+    void transactWriteItemsRefusesAnOversizedMemberBeforeTheDuplicateItemCheck() {
+        createUsersTable("eu-west-1");
+        seedUserWithC("u1");
+        ObjectNode check = transactMember("ConditionCheck", "Users", "Key", item("userId", "u1"));
+        ((ObjectNode) check.get("ConditionCheck")).put("ConditionExpression", "attribute_exists(userId)");
+        ObjectNode update = transactMember("Update", "Users", "Key", item("userId", "u1"));
+        ((ObjectNode) update.get("Update")).put("UpdateExpression", "SET c = :v");
+        ((ObjectNode) update.get("Update")).set("ExpressionAttributeValues",
+                mapper.createObjectNode().set(":v", attributeValue("S", "v")));
+
+        assertTransactWriteRefused("ValidationException", PUT_SIZE_MESSAGE,
+                transactOversizedPut("u1"), update, check);
+        assertTransactWriteRefused("ValidationException", UPDATE_SIZE_MESSAGE,
+                transactStatementUpdate("Users", "u1", ITEM_LIMIT), check);
     }
 
     @Test
@@ -4562,7 +5080,7 @@ class NativeDynamoDbJsonHandlerTest {
 
         assertEquals("One or more parameter values were invalid: Type mismatch for Index Key title "
                 + "Expected: S Actual: N IndexName: TitleIndex", onlyValidationErrorMessage(response));
-        assertEquals("Old", service.getItem("Movies", item("id", "m1"), "eu-west-1").get("title").get("S").asText());
+        assertEquals("Old", service.getItem("Movies", item("id", "m1"), "eu-west-1").get("title").get("S").asString());
     }
 
     @ParameterizedTest
@@ -4576,5 +5094,55 @@ class NativeDynamoDbJsonHandlerTest {
         AwsException ex = assertThrows(AwsException.class, () -> handler.handle("SearchVectors", json(body), "eu-west-1"));
         assertEquals(type, ex.getErrorCode());
         assertEquals(message, ex.getMessage());
+    }
+
+    @Test
+    void getItem_keyWithNonKeyAttribute_rejected() {
+        createUsersTable("eu-west-1");
+        ObjectNode request = mapper.createObjectNode();
+        request.put("TableName", "Users");
+        request.set("Key", item("userId", "u1", "name", "Alice"));
+
+        AwsException ex = assertThrows(AwsException.class, () -> handler.handle("GetItem", request, "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals("The provided key element does not match the schema", ex.getMessage());
+    }
+
+    @Test
+    void batchGetItem_keyWithNonKeyAttribute_rejected() {
+        createUsersTable("eu-west-1");
+        ObjectNode request = mapper.createObjectNode();
+        request.set("RequestItems", mapper.createObjectNode().set("Users", mapper.createObjectNode()
+                .set("Keys", mapper.createArrayNode().add(item("userId", "u1", "name", "Alice")))));
+
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle("BatchGetItem", request, "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals("The provided key element does not match the schema", ex.getMessage());
+    }
+
+    @Test
+    void batchWriteItem_deleteRequestKeyWithNonKeyAttribute_rejected() {
+        createUsersTable("eu-west-1");
+        ObjectNode deleteRequest = mapper.createObjectNode();
+        deleteRequest.set("DeleteRequest", mapper.createObjectNode().set("Key", item("userId", "u1", "name", "Alice")));
+        ObjectNode request = mapper.createObjectNode();
+        request.set("RequestItems", mapper.createObjectNode().set("Users", mapper.createArrayNode().add(deleteRequest)));
+
+        AwsException ex = assertThrows(AwsException.class,
+                () -> handler.handle("BatchWriteItem", request, "eu-west-1"));
+        assertEquals("ValidationException", ex.getErrorCode());
+        assertEquals("The provided key element does not match the schema", ex.getMessage());
+    }
+
+    @Test
+    void batchWriteItem_putRequestFullItem_stillAccepted() {
+        createUsersTable("eu-west-1");
+        ObjectNode putRequest = mapper.createObjectNode();
+        putRequest.set("PutRequest", mapper.createObjectNode().set("Item", item("userId", "u1", "name", "Alice")));
+        ObjectNode request = mapper.createObjectNode();
+        request.set("RequestItems", mapper.createObjectNode().set("Users", mapper.createArrayNode().add(putRequest)));
+
+        assertDoesNotThrow(() -> handler.handle("BatchWriteItem", request, "eu-west-1"));
     }
 }

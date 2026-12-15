@@ -1,8 +1,8 @@
 package io.floci.aws.services.eventbridgev2.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import com.fasterxml.jackson.databind.JsonNode;
 import io.quarkus.runtime.annotations.RegisterForReflection;
+import tools.jackson.databind.JsonNode;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -35,6 +35,9 @@ public class SubscriberV2 {
     private Map<String, String> tags = new LinkedHashMap<>();
     private String clientToken;
     private String createRequest;
+    private boolean revoked;
+    private String resumeSequenceNumber;
+    private boolean replayPending;
 
     public SubscriberV2() {
     }
@@ -197,5 +200,29 @@ public class SubscriberV2 {
 
     public void setCreateRequest(String createRequest) {
         this.createRequest = createRequest;
+    }
+
+    public boolean isRevoked() {
+        return revoked;
+    }
+
+    public void setRevoked(boolean revoked) {
+        this.revoked = revoked;
+    }
+
+    public String getResumeSequenceNumber() {
+        return resumeSequenceNumber;
+    }
+
+    public void setResumeSequenceNumber(String resumeSequenceNumber) {
+        this.resumeSequenceNumber = resumeSequenceNumber;
+    }
+
+    public boolean isReplayPending() {
+        return replayPending;
+    }
+
+    public void setReplayPending(boolean replayPending) {
+        this.replayPending = replayPending;
     }
 }

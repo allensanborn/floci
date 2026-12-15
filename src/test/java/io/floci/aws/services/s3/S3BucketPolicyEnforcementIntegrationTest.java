@@ -1,8 +1,11 @@
 package io.floci.aws.services.s3;
 
 import io.floci.aws.core.common.AwsCanonicalUserId;
+import io.floci.aws.services.cloudtrail.CloudTrailLogWriter;
+import io.floci.aws.testing.CloudTrailLogFiles;
 import io.floci.aws.testing.EnforcementFixtures;
 import io.floci.aws.testing.PartitionCleanup;
+import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.floci.aws.testing.S3IamEnforcementProfile;
 import io.floci.aws.testutil.S3RequestSigner;
 import io.quarkus.test.common.http.TestHTTPResource;
@@ -11,15 +14,21 @@ import io.quarkus.test.junit.TestProfile;
 import io.restassured.response.ExtractableResponse;
 import io.restassured.response.Response;
 import io.restassured.specification.RequestSpecification;
+import jakarta.inject.Inject;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import tools.jackson.databind.JsonNode;
 
+import java.io.IOException;
 import java.net.URI;
 import java.util.UUID;
 
+import static io.floci.aws.testing.CloudTrailRequests.invokeCloudTrail;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 @QuarkusTest
@@ -33,6 +42,14 @@ class S3BucketPolicyEnforcementIntegrationTest {
 
     @TestHTTPResource("/")
     URI endpoint;
+
+    @Inject
+    CloudTrailLogWriter writer;
+
+    @BeforeAll
+    static void configureRestAssured() {
+        RestAssuredJsonUtils.configureAwsContentTypes();
+    }
 
     @RegisterExtension
     final PartitionCleanup cleanup = new PartitionCleanup();
@@ -75,6 +92,163 @@ class S3BucketPolicyEnforcementIntegrationTest {
         }
     }
 
+    /** S3 offers {@code aws:ResourceAccount}, the bucket owner's account, to the bucket policy it evaluates. */
+    @Test
+    void aCrossAccountGrantConditionedOnTheResourceAccountMatches() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        Credentials owner = adminOf("resource-owner-" + suffix, ACCOUNT_A);
+        Credentials reader = adminOf("resource-reader-" + suffix, ACCOUNT_B);
+        String bucket = bucketWithObject("resource-account-" + suffix, owner);
+        given().filter(owner.signer()).body("""
+                {"Version":"2012-10-17","Statement":[{
+                  "Effect":"Allow","Principal":{"AWS":"%s"},"Action":"s3:GetObject",
+                  "Resource":"arn:aws:s3:::%s/*","Condition":{"StringEquals":{"aws:ResourceAccount":"%s"}}}]}
+                """.formatted(reader.userArn(), bucket, ACCOUNT_A))
+                .put("/" + bucket + "?policy").then().statusCode(200);
+
+        given().filter(reader.signer()).get("/" + bucket + "/object.txt").then().statusCode(200);
+    }
+
+    /**
+     * A signed request offers the keys of the connection it arrived on to the bucket policy as to the caller's own:
+     * {@code aws:SourceIp}, here the test's loopback client, which a Deny on another range leaves alone, and
+     * {@code aws:SecureTransport}, false over the test's plain HTTP.
+     */
+    @Test
+    void aBucketPolicyDenyReadsTheConnectionASignedRequestArrivedOn() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        Credentials owner = adminOf("source-ip-owner-" + suffix, ACCOUNT_A);
+        String bucket = bucketWithObject("source-ip-" + suffix, owner);
+        String policy = """
+                {"Version":"2012-10-17","Statement":[{
+                  "Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/*",
+                  "Condition":{"IpAddress":{"aws:SourceIp":%s}}}]}
+                """;
+        given().filter(owner.signer()).body(policy.formatted(bucket, "[\"203.0.113.0/24\"]"))
+                .put("/" + bucket + "?policy").then().statusCode(200);
+        given().filter(owner.signer()).get("/" + bucket + "/object.txt").then().statusCode(200);
+
+        given().filter(owner.signer()).body(policy.formatted(bucket, "[\"127.0.0.0/8\",\"::1/128\"]"))
+                .put("/" + bucket + "?policy").then().statusCode(200);
+        given().filter(owner.signer()).get("/" + bucket + "/object.txt").then().statusCode(403);
+
+        given().filter(owner.signer()).body("""
+                {"Version":"2012-10-17","Statement":[{
+                  "Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/*",
+                  "Condition":{"Bool":{"aws:SecureTransport":"false"}}}]}
+                """.formatted(bucket)).put("/" + bucket + "?policy").then().statusCode(200);
+        given().filter(owner.signer()).get("/" + bucket + "/object.txt").then().statusCode(403);
+    }
+
+    /**
+     * Within the bucket's account S3 refuses with the caller, the resource and the policy that refused it, and
+     * CloudTrail records the message S3 answered.
+     */
+    @Test
+    void aRefusalNamesTheCallerTheResourceAndThePolicyThatRefusedIt() throws IOException {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        Credentials owner = adminOf("message-owner-" + suffix, ACCOUNT_A);
+        Credentials reader = userOf("message-reader-" + suffix, ACCOUNT_A);
+        String bucket = bucketWithObject("denied-message-" + suffix, owner);
+        String logs = "denied-message-logs-" + suffix;
+        cleanup.register(() -> EnforcementFixtures.removeBucket(endpoint.getPort(), owner.signer(), logs));
+        createBucketAs(logs, owner.signer());
+        String trail = "denied-message-" + suffix;
+        cloudTrail("CreateTrail", "{\"Name\":\"" + trail + "\",\"S3BucketName\":\"" + logs + "\"}");
+        cleanup.register(() -> cloudTrail("DeleteTrail", "{\"Name\":\"" + trail + "\"}"));
+        cloudTrail("PutEventSelectors", "{\"TrailName\":\"" + trail + "\",\"EventSelectors\":[{\"ReadWriteType\":"
+                + "\"All\",\"IncludeManagementEvents\":false,\"DataResources\":[{\"Type\":\"AWS::S3::Object\","
+                + "\"Values\":[\"arn:aws:s3:::" + bucket + "/\"]}]}]}");
+        cloudTrail("StartLogging", "{\"Name\":\"" + trail + "\"}");
+
+        String message = deniedMessage(reader, bucket);
+
+        assertEquals("User: " + reader.userArn() + " is not authorized to perform: s3:GetObject on resource: "
+                + "\"arn:aws:s3:::" + bucket + "/object.txt\" because no identity-based policy allows the s3:GetObject "
+                + "action", message);
+        writer.flushNow();
+        JsonNode record = CloudTrailLogFiles.records(logs, owner.signer()).stream()
+                .filter(r -> "GetObject".equals(r.path("eventName").asString()))
+                .filter(r -> "AccessDenied".equals(r.path("errorCode").asString()))
+                .findFirst().orElseThrow();
+        assertEquals(message, record.path("errorMessage").asString());
+    }
+
+    @Test
+    void aBucketPolicysExplicitDenyIsNamedAsAResourceBasedPolicys() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        Credentials owner = adminOf("deny-owner-" + suffix, ACCOUNT_A);
+        String bucket = bucketWithObject("bucket-deny-" + suffix, owner);
+        putBucketPolicyAs(bucket, """
+                {"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":"%s"},
+                  "Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/*"}]}
+                """.formatted(owner.userArn(), bucket), owner.signer());
+
+        assertEquals("User: " + owner.userArn() + " is not authorized to perform: s3:GetObject on resource: "
+                + "\"arn:aws:s3:::" + bucket + "/object.txt\" with an explicit deny in a resource-based policy",
+                deniedMessage(owner, bucket));
+    }
+
+    @Test
+    void anIdentityPolicysExplicitDenyIsNamedAsAnIdentityBasedPolicys() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        Credentials owner = adminOf("identity-owner-" + suffix, ACCOUNT_A);
+        String callerName = "identity-denied-" + suffix;
+        Credentials caller = adminOf(callerName, ACCOUNT_A);
+        putUserPolicy(callerName, "DenyRead", """
+                {"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"*"}]}""",
+                ACCOUNT_A);
+        String bucket = bucketWithObject("identity-deny-" + suffix, owner);
+        String refusal = "User: " + caller.userArn() + " is not authorized to perform: s3:GetObject on resource: "
+                + "\"arn:aws:s3:::" + bucket + "/object.txt\" with an explicit deny in an identity-based policy";
+
+        assertEquals(refusal, deniedMessage(caller, bucket));
+        // A copy's source is checked apart from the request, and refused with the same message.
+        assertEquals(refusal, given().filter(caller.signer()).header("x-amz-copy-source", "/" + bucket + "/object.txt")
+                .put("/" + bucket + "/copy.txt").then().statusCode(403).extract().xmlPath().getString("Error.Message"));
+    }
+
+    /** "Cross-account requests outside of the same organization return a generic Access Denied message." */
+    @Test
+    void aCallerFromAnotherAccountIsToldAccessDeniedAlone() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        Credentials owner = adminOf("cross-owner-" + suffix, ACCOUNT_A);
+        Credentials reader = adminOf("cross-reader-" + suffix, ACCOUNT_B);
+        String bucket = bucketWithObject("cross-denied-" + suffix, owner);
+
+        assertEquals("Access Denied", deniedMessage(reader, bucket));
+    }
+
+    /** An account administrator for S3, removed after the test. */
+    private Credentials adminOf(String userName, String accountId) {
+        cleanup.register(() -> EnforcementFixtures.removeUser(endpoint.getPort(), auth(accountId, "iam"), userName));
+        return createAccountAdmin(userName, accountId);
+    }
+
+    /** A user with no policy, removed after the test. */
+    private Credentials userOf(String userName, String accountId) {
+        cleanup.register(() -> EnforcementFixtures.removeUser(endpoint.getPort(), auth(accountId, "iam"), userName));
+        return createUser(userName, accountId);
+    }
+
+    /** {@code bucket}, owned by {@code owner} and holding {@code object.txt}, removed after the test. */
+    private String bucketWithObject(String bucket, Credentials owner) {
+        cleanup.register(() -> EnforcementFixtures.removeBucket(endpoint.getPort(), owner.signer(), bucket));
+        createBucketAs(bucket, owner.signer());
+        putObjectAs(bucket, "object.txt", "data", owner.signer());
+        return bucket;
+    }
+
+    /** The message S3 refuses {@code caller}'s read of {@code object.txt} with. */
+    private static String deniedMessage(Credentials caller, String bucket) {
+        return given().filter(caller.signer()).get("/" + bucket + "/object.txt")
+                .then().statusCode(403).extract().xmlPath().getString("Error.Message");
+    }
+
+    private static void cloudTrail(String action, String body) {
+        invokeCloudTrail(auth(ACCOUNT_A, "cloudtrail"), action, body).then().statusCode(200);
+    }
+
     record Credentials(String accessKeyId, String secretAccessKey, String userArn) {
         S3RequestSigner signer() {
             return S3RequestSigner.signedAs(accessKeyId, secretAccessKey);
@@ -82,7 +256,11 @@ class S3BucketPolicyEnforcementIntegrationTest {
     }
 
     private static String auth(String accessKeyId, String service) {
-        return "AWS4-HMAC-SHA256 Credential=" + accessKeyId + "/20260629/" + REGION + "/" + service
+        return auth(accessKeyId, REGION, service);
+    }
+
+    private static String auth(String accessKeyId, String region, String service) {
+        return "AWS4-HMAC-SHA256 Credential=" + accessKeyId + "/20260629/" + region + "/" + service
                 + "/aws4_request, SignedHeaders=host, Signature=abc";
     }
 
@@ -935,12 +1113,160 @@ class S3BucketPolicyEnforcementIntegrationTest {
     }
 
     /**
+     * The S3 user guide: "the AWS KMS key ID that Amazon S3 uses for object encryption must match the AWS KMS key ID
+     * in the policy", which names the key by its ARN. A bucket policy denying a put under any key but one, by its ARN,
+     * spares one naming that key by its ID, an alias or the alias's ARN, and the part and completion of an upload so
+     * named.
+     */
+    @Test
+    void aDenyOfAnyOtherKmsKeySparesAPutNamingTheKeyByItsIdOrAnAlias() {
+        String keyArn = kms("CreateKey", "{}").path("KeyMetadata.Arn");
+        String keyId = keyArn.substring(keyArn.lastIndexOf('/') + 1);
+        String alias = "alias/named-" + suffix();
+        kms("CreateAlias", "{\"AliasName\":\"" + alias + "\",\"TargetKeyId\":\"" + keyId + "\"}");
+        String aliasArn = keyArn.substring(0, keyArn.indexOf(":key/")) + ":" + alias;
+        String suffix = suffix();
+        EncryptionFixture fixture = encryptionBucket("named-key-" + suffix,
+                encryptionUser("named-key-user-" + suffix, ALLOW_S3_AND_KMS), suffix, false);
+        putBucketPolicyAs(fixture.bucket(), """
+                {"Version":"2012-10-17","Statement":[
+                  {"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*",
+                   "Condition":{"StringNotEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"%s"}}}]}
+                """.formatted(fixture.bucket(), keyArn), fixture.owner());
+
+        assertEncryptedPut(fixture, "arn.txt", "aws:kms", keyArn, 200);
+        assertEncryptedPut(fixture, "id.txt", "aws:kms", keyId, 200);
+        assertEncryptedPut(fixture, "alias.txt", "aws:kms", alias, 200);
+        assertEncryptedPut(fixture, "alias-arn.txt", "aws:kms", aliasArn, 200);
+        assertEncryptedPut(fixture, "other-key.txt", "aws:kms", OTHER_KEY, 403);
+
+        S3RequestSigner user = fixture.user().signer();
+        String uploadId = given().filter(user).header(SSE, "aws:kms").header(SSE_KEY, alias)
+                .post("/" + fixture.bucket() + "/large.bin?uploads")
+                .then().statusCode(200)
+                .extract().xmlPath().getString("InitiateMultipartUploadResult.UploadId");
+        String etag = uploadPart(user, fixture, "large.bin", uploadId)
+                .then().statusCode(200).extract().header("ETag");
+        given().filter(user).contentType("application/xml")
+                .body("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>" + etag
+                        + "</ETag></Part></CompleteMultipartUpload>")
+                .post("/" + fixture.bucket() + "/large.bin?uploadId=" + uploadId)
+                .then().statusCode(200);
+    }
+
+    /**
+     * S3 reads the KMS key a write names in its bucket's Region: a presigned write signed for another Region, which S3
+     * serves rather than redirecting, is checked on the key its alias names in the bucket's Region, though the alias
+     * names another key in the Region it was signed for, and so is a part of an upload created naming it.
+     */
+    @Test
+    void aWriteSignedForAnotherRegionIsCheckedOnTheKeyItsAliasNamesInTheBucketsRegion() throws Exception {
+        String suffix = suffix();
+        String bucket = "named-key-region-" + suffix;
+        String alias = "alias/regional-" + suffix;
+        String keyArn = kms(ACCOUNT_A, "eu-west-1", "CreateKey", "{}").path("KeyMetadata.Arn");
+        kms(ACCOUNT_A, "eu-west-1", "CreateAlias", "{\"AliasName\":\"" + alias + "\",\"TargetKeyId\":\""
+                + keyArn.substring(keyArn.lastIndexOf('/') + 1) + "\"}");
+        String elsewhere = kms("CreateKey", "{}").path("KeyMetadata.KeyId");
+        kms("CreateAlias", "{\"AliasName\":\"" + alias + "\",\"TargetKeyId\":\"" + elsewhere + "\"}");
+
+        String ownerName = "region-owner-" + suffix;
+        cleanup.register(() -> EnforcementFixtures.removeUser(endpoint.getPort(), auth(ACCOUNT_A, "iam"), ownerName));
+        Credentials owner = createUser(ownerName, ACCOUNT_A);
+        putUserPolicy(ownerName, "S3AndKms", ALLOW_S3_AND_KMS, ACCOUNT_A);
+        S3RequestSigner inBucketRegion = owner.signer().inRegion("eu-west-1");
+        cleanup.register(() -> EnforcementFixtures.removeBucket(endpoint.getPort(), inBucketRegion, bucket));
+        given().filter(inBucketRegion).body("<CreateBucketConfiguration><LocationConstraint>eu-west-1"
+                        + "</LocationConstraint></CreateBucketConfiguration>")
+                .put("/" + bucket).then().statusCode(200);
+        putBucketPolicyAs(bucket, """
+                {"Version":"2012-10-17","Statement":[
+                  {"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*",
+                   "Condition":{"StringNotEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"%s"}}}]}
+                """.formatted(bucket, keyArn), inBucketRegion);
+
+        String path = "/" + bucket + "/presigned.txt";
+        given().urlEncodingEnabled(false).header(SSE, "aws:kms").header(SSE_KEY, alias).body("presigned")
+                .put(path + "?" + owner.signer().presignedQuery("PUT", endpoint.resolve(path), 60))
+                .then().statusCode(200);
+
+        String uploadId = given().filter(inBucketRegion).header(SSE, "aws:kms").header(SSE_KEY, alias)
+                .post("/" + bucket + "/large.bin?uploads")
+                .then().statusCode(200)
+                .extract().xmlPath().getString("InitiateMultipartUploadResult.UploadId");
+        URI part = endpoint.resolve("/" + bucket + "/large.bin?partNumber=1&uploadId=" + uploadId);
+        String etag = given().urlEncodingEnabled(false).contentType("application/octet-stream")
+                .body("a part".getBytes()).put(part.getRawPath() + "?" + owner.signer().presignedQuery("PUT", part, 60))
+                .then().statusCode(200).extract().header("ETag");
+        given().filter(inBucketRegion).contentType("application/xml")
+                .body("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>" + etag
+                        + "</ETag></Part></CompleteMultipartUpload>")
+                .post("/" + bucket + "/large.bin?uploadId=" + uploadId)
+                .then().statusCode(200);
+    }
+
+    /**
+     * A part or a completion carries the KMS key its upload named, which S3 reads in the account of the upload's
+     * initiator: another account sending them is checked on the initiator's key, though an alias of the same name in
+     * its own account names another key.
+     */
+    @Test
+    void aPartFromAnotherAccountIsCheckedOnTheKeyItsUploadNamedInTheInitiatorsAccount() {
+        String suffix = suffix();
+        String bucket = "named-key-upload-" + suffix;
+        String keyArn = kms("CreateKey", "{}").path("KeyMetadata.Arn");
+        String keyId = keyArn.substring(keyArn.lastIndexOf('/') + 1);
+        String alias = "alias/upload-" + suffix;
+        kms("CreateAlias", "{\"AliasName\":\"" + alias + "\",\"TargetKeyId\":\"" + keyId + "\"}");
+        String keyPolicy = ("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":"
+                + "\"arn:aws:iam::%s:root\"},\"Action\":\"kms:*\",\"Resource\":\"*\"},{\"Effect\":\"Allow\","
+                + "\"Principal\":{\"AWS\":\"arn:aws:iam::%s:root\"},\"Action\":[\"kms:GenerateDataKey\","
+                + "\"kms:Decrypt\"],\"Resource\":\"*\"}]}").formatted(ACCOUNT_A, ACCOUNT_B);
+        kms("PutKeyPolicy", "{\"KeyId\":\"" + keyId + "\",\"PolicyName\":\"default\",\"Policy\":\""
+                + keyPolicy.replace("\"", "\\\"") + "\"}");
+        String writersKey = kms(ACCOUNT_B, "CreateKey", "{}").path("KeyMetadata.KeyId");
+        kms(ACCOUNT_B, "CreateAlias", "{\"AliasName\":\"" + alias + "\",\"TargetKeyId\":\"" + writersKey + "\"}");
+
+        String ownerName = "upload-owner-" + suffix;
+        cleanup.register(() -> EnforcementFixtures.removeUser(endpoint.getPort(), auth(ACCOUNT_A, "iam"), ownerName));
+        Credentials owner = createUser(ownerName, ACCOUNT_A);
+        putUserPolicy(ownerName, "S3AndKms", ALLOW_S3_AND_KMS, ACCOUNT_A);
+        cleanup.register(() -> EnforcementFixtures.removeBucket(endpoint.getPort(), owner.signer(), bucket));
+        createBucketAs(bucket, owner.signer());
+        String writerName = "upload-writer-" + suffix;
+        cleanup.register(() -> EnforcementFixtures.removeUser(endpoint.getPort(), auth(ACCOUNT_B, "iam"), writerName));
+        Credentials writer = createUser(writerName, ACCOUNT_B);
+        putUserPolicy(writerName, "WriteEncrypted", """
+                {"Version":"2012-10-17","Statement":[
+                  {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/*"},
+                  {"Effect":"Allow","Action":["kms:GenerateDataKey","kms:Decrypt"],"Resource":"*"}]}
+                """.formatted(bucket), ACCOUNT_B);
+        putBucketPolicyAs(bucket, """
+                {"Version":"2012-10-17","Statement":[
+                  {"Effect":"Allow","Principal":{"AWS":"%1$s"},"Action":"s3:PutObject",
+                   "Resource":"arn:aws:s3:::%2$s/*"},
+                  {"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::%2$s/*",
+                   "Condition":{"StringNotEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"%3$s"}}}]}
+                """.formatted(writer.userArn(), bucket, keyArn), owner.signer());
+
+        String uploadId = given().filter(owner.signer()).header(SSE, "aws:kms").header(SSE_KEY, alias)
+                .post("/" + bucket + "/large.bin?uploads")
+                .then().statusCode(200)
+                .extract().xmlPath().getString("InitiateMultipartUploadResult.UploadId");
+        String etag = given().filter(writer.signer()).contentType("application/octet-stream")
+                .body("a part".getBytes()).put("/" + bucket + "/large.bin?partNumber=1&uploadId=" + uploadId)
+                .then().statusCode(200).extract().header("ETag");
+        given().filter(writer.signer()).contentType("application/xml")
+                .body("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>" + etag
+                        + "</ETag></Part></CompleteMultipartUpload>")
+                .post("/" + bucket + "/large.bin?uploadId=" + uploadId)
+                .then().statusCode(200);
+    }
+
+    /**
      * A multipart upload under the same two statements. A part sends neither header, so it is judged
-     * by what its upload recorded. AWS does not document this; it was measured on S3 on 2026-10-30,
-     * each case here as S3 answered it. A case whose upload is opened before the policy stands uses a
-     * bucket with no default encryption: S3 records the bucket's default on an upload that asks for
-     * none, where Floci records only what the request asks for, so on a bucket defaulting to
-     * {@code aws:kms} such a part is admitted on S3 and refused here.
+     * by what its upload recorded, the bucket's default included for an upload that asked for none.
+     * AWS does not document this; it was measured on S3 on 2026-10-30, each case here as S3 answered it.
      */
     @Test
     void anUploadOpenedWithTheBucketsKeyHasItsPartsAdmittedAndStandsUnderThatKey() {
@@ -976,7 +1302,7 @@ class S3BucketPolicyEnforcementIntegrationTest {
     }
 
     @Test
-    void aPartOfAnUploadThatRecordedNoEncryptionIsRefusedAndNoObjectStands() {
+    void aPartOfAnUploadThatRecordedTheSseS3DefaultIsRefusedAndNoObjectStands() {
         EncryptionFixture fixture = bucketWithoutDefaultEncryption();
         String uploadId = given().filter(fixture.user().signer()).post("/" + fixture.bucket() + "/plain.bin?uploads")
                 .then().statusCode(200)
@@ -988,6 +1314,22 @@ class S3BucketPolicyEnforcementIntegrationTest {
 
         given().filter(fixture.owner()).head("/" + fixture.bucket() + "/plain.bin").then().statusCode(404);
         given().filter(fixture.owner()).delete("/" + fixture.bucket() + "/plain.bin?uploadId=" + uploadId)
+                .then().statusCode(204);
+    }
+
+    @Test
+    void aPartOfAnUploadOpenedWithNoEncryptionIsJudgedByTheDefaultItRecorded() {
+        String suffix = suffix();
+        EncryptionFixture fixture = encryptionBucket("kms-default-" + suffix,
+                encryptionUser("kms-default-user-" + suffix, ALLOW_S3_AND_KMS), suffix, true);
+        String uploadId = given().filter(fixture.user().signer()).post("/" + fixture.bucket() + "/default.bin?uploads")
+                .then().statusCode(200)
+                .extract().xmlPath().getString("InitiateMultipartUploadResult.UploadId");
+        putKmsOnlyPolicy(fixture);
+
+        uploadPart(fixture.user().signer(), fixture, "default.bin", uploadId).then().statusCode(200);
+
+        given().filter(fixture.owner()).delete("/" + fixture.bucket() + "/default.bin?uploadId=" + uploadId)
                 .then().statusCode(204);
     }
 
@@ -1064,6 +1406,23 @@ class S3BucketPolicyEnforcementIntegrationTest {
     private static final String SSE_KEY = "x-amz-server-side-encryption-aws-kms-key-id";
     private static final String ALLOW_S3_AND_KMS = """
             {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","kms:*"],"Resource":"*"}]}""";
+
+    /** A KMS request of account A's root, answered 200. */
+    private static ExtractableResponse<Response> kms(String action, String body) {
+        return kms(ACCOUNT_A, action, body);
+    }
+
+    /** A KMS request of {@code account}'s root, answered 200. */
+    private static ExtractableResponse<Response> kms(String account, String action, String body) {
+        return kms(account, REGION, action, body);
+    }
+
+    /** A KMS request of {@code account}'s root in {@code region}, answered 200. */
+    private static ExtractableResponse<Response> kms(String account, String region, String action, String body) {
+        return given().header("Authorization", auth(account, region, "kms"))
+                .header("X-Amz-Target", "TrentService." + action).contentType("application/x-amz-json-1.1").body(body)
+                .post("/").then().statusCode(200).extract();
+    }
 
     private static void assertEncryptedPut(EncryptionFixture fixture, String key, String encryption, String kmsKeyId,
                                            int status) {

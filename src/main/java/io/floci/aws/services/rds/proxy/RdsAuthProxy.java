@@ -1,7 +1,10 @@
 package io.floci.aws.services.rds.proxy;
 
 import io.floci.aws.core.common.ListenBacklog;
+import io.floci.aws.core.common.jdbc.JdbcConnections;
+import io.floci.aws.services.rds.container.RdsBackendConnector;
 import io.floci.aws.services.rds.container.RdsBackendGate;
+import io.floci.aws.services.rds.container.RdsContainerManager;
 import io.floci.aws.services.rds.model.DatabaseEngine;
 import org.jboss.logging.Logger;
 
@@ -9,7 +12,10 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Duration;
+import java.util.Properties;
 import java.util.concurrent.Semaphore;
 import java.util.function.BooleanSupplier;
 
@@ -47,6 +53,9 @@ public class RdsAuthProxy {
     private final Semaphore connectionPermits;
     private final RdsBackendGate backendGate;
     private final BooleanSupplier forceSsl;
+    private final HandoverLoginResolver handoverLoginResolver;
+    private final PostgresProtocolHandler.RoleLogins roleLogins;
+    private final RdsMysqlIamLogins mysqlIamLogins;
 
     private volatile boolean running;
     private ServerSocket serverSocket;
@@ -143,6 +152,68 @@ public class RdsAuthProxy {
                         MySqlProtocolHandler.IamUserChecker iamUserChecker,
                         RdsBackendGate backendGate, EndpointKind endpointKind,
                         BooleanSupplier forceSsl) {
+        this(instanceId, backendHost, backendPort, backendEndpointResolver, backendRuntimeId,
+                engine, iamEnabled, masterUsername, masterPassword, dbName, sigV4,
+                tlsCertificates, passwordValidator, handshakeTimeoutMillis,
+                backendConnectTimeoutMillis, maxConnections, binding, iamUserChecker,
+                backendGate, endpointKind, forceSsl, () -> null, null);
+    }
+
+    public RdsAuthProxy(String instanceId, String backendHost, int backendPort,
+                        BackendEndpointResolver backendEndpointResolver, String backendRuntimeId,
+                        DatabaseEngine engine, boolean iamEnabled,
+                        String masterUsername, String masterPassword, String dbName,
+                        RdsSigV4Validator sigV4, RdsProxyTlsCertificates tlsCertificates,
+                        MasterPasswordCheck passwordValidator,
+                        int handshakeTimeoutMillis, int backendConnectTimeoutMillis,
+                        int maxConnections, RdsProxyBinding binding,
+                        MySqlProtocolHandler.IamUserChecker iamUserChecker,
+                        RdsBackendGate backendGate, EndpointKind endpointKind,
+                        BooleanSupplier forceSsl, HandoverLoginResolver handoverLoginResolver) {
+        this(instanceId, backendHost, backendPort, backendEndpointResolver, backendRuntimeId,
+                engine, iamEnabled, masterUsername, masterPassword, dbName, sigV4,
+                tlsCertificates, passwordValidator, handshakeTimeoutMillis,
+                backendConnectTimeoutMillis, maxConnections, binding, iamUserChecker,
+                backendGate, endpointKind, forceSsl, handoverLoginResolver, null);
+    }
+
+    /**
+     * {@code roleLogins} lends a PostgreSQL IAM session for a role other than the master a login as that role;
+     * null refuses such a session.
+     */
+    public RdsAuthProxy(String instanceId, String backendHost, int backendPort,
+                        BackendEndpointResolver backendEndpointResolver, String backendRuntimeId,
+                        DatabaseEngine engine, boolean iamEnabled,
+                        String masterUsername, String masterPassword, String dbName,
+                        RdsSigV4Validator sigV4, RdsProxyTlsCertificates tlsCertificates,
+                        MasterPasswordCheck passwordValidator,
+                        int handshakeTimeoutMillis, int backendConnectTimeoutMillis,
+                        int maxConnections, RdsProxyBinding binding,
+                        MySqlProtocolHandler.IamUserChecker iamUserChecker,
+                        RdsBackendGate backendGate, EndpointKind endpointKind,
+                        BooleanSupplier forceSsl, HandoverLoginResolver handoverLoginResolver,
+                        PostgresProtocolHandler.RoleLogins roleLogins) {
+        this(instanceId, backendHost, backendPort, backendEndpointResolver, backendRuntimeId,
+                engine, iamEnabled, masterUsername, masterPassword, dbName, sigV4,
+                tlsCertificates, passwordValidator, handshakeTimeoutMillis,
+                backendConnectTimeoutMillis, maxConnections, binding, iamUserChecker,
+                backendGate, endpointKind, forceSsl, handoverLoginResolver, roleLogins,
+                RdsMysqlIamLogins.inMemory());
+    }
+
+    /** {@code mysqlIamLogins} gives a MySQL or MariaDB IAM session the password it logs in to the backend with. */
+    public RdsAuthProxy(String instanceId, String backendHost, int backendPort,
+                        BackendEndpointResolver backendEndpointResolver, String backendRuntimeId,
+                        DatabaseEngine engine, boolean iamEnabled,
+                        String masterUsername, String masterPassword, String dbName,
+                        RdsSigV4Validator sigV4, RdsProxyTlsCertificates tlsCertificates,
+                        MasterPasswordCheck passwordValidator,
+                        int handshakeTimeoutMillis, int backendConnectTimeoutMillis,
+                        int maxConnections, RdsProxyBinding binding,
+                        MySqlProtocolHandler.IamUserChecker iamUserChecker,
+                        RdsBackendGate backendGate, EndpointKind endpointKind,
+                        BooleanSupplier forceSsl, HandoverLoginResolver handoverLoginResolver,
+                        PostgresProtocolHandler.RoleLogins roleLogins, RdsMysqlIamLogins mysqlIamLogins) {
         if (backendRuntimeId == null || backendRuntimeId.isBlank()) {
             throw new IllegalArgumentException("RDS backend runtime ID is required");
         }
@@ -167,6 +238,9 @@ public class RdsAuthProxy {
         this.connectionPermits = new Semaphore(Math.max(1, maxConnections));
         this.backendGate = backendGate;
         this.forceSsl = forceSsl;
+        this.handoverLoginResolver = handoverLoginResolver;
+        this.roleLogins = roleLogins;
+        this.mysqlIamLogins = mysqlIamLogins;
     }
 
     public void start(int proxyPort) throws IOException {
@@ -184,6 +258,44 @@ public class RdsAuthProxy {
      */
     ServerSocket listenSocket(int proxyPort, int backlog) throws IOException {
         return ListenBacklog.acceptSocket(proxyPort, backlog);
+    }
+
+    /**
+     * The IAM user logins of one MySQL or MariaDB connection. An account still holding the hash the proxy creates an
+     * IAM user with gets the IAM password over a connection of the master user, as the master password is now, which
+     * waits for the server no longer than the handshake does.
+     */
+    private MySqlProtocolHandler.IamUserLogins iamUserLogins() {
+        String master = masterUsername;
+        String password = masterPassword;
+        return new MySqlProtocolHandler.IamUserLogins() {
+            @Override
+            public String password() {
+                return mysqlIamLogins.password();
+            }
+
+            @Override
+            public boolean settle(String user) {
+                try {
+                    BackendEndpoint endpoint = backendEndpointResolver.resolve();
+                    Properties properties = RdsBackendConnector.connectionProperties(engine, master, password);
+                    properties.setProperty("socketTimeout", Integer.toString(handshakeTimeoutMillis));
+                    try (Connection connection = JdbcConnections.open(
+                            RdsBackendConnector.jdbcUrl(engine, endpoint.host(), endpoint.port(), ""), properties)) {
+                        if (mysqlIamLogins.settle(connection, engine, user)) {
+                            return true;
+                        }
+                    }
+                    LOG.infov("IAM login of {0} to RDS instance {1} refused: no account of the user holds the IAM "
+                            + "password, or the hash an IAM user is created with", user, instanceId);
+                    return false;
+                } catch (IOException | SQLException e) {
+                    LOG.warnv(e, "Could not give the IAM user {0} of RDS instance {1} the IAM password",
+                            user, instanceId);
+                    return false;
+                }
+            }
+        };
     }
 
     /** Swap the master-password snapshot after a rotation; new connections authenticate against it. */
@@ -290,7 +402,9 @@ public class RdsAuthProxy {
                                     client, connector, masterUsername, masterPassword, dbName,
                                     iamEnabled, sigV4, binding, tlsCertificates, authAdapter,
                                     handshakeTimeoutMillis, true, endpointKind == EndpointKind.DATABASE,
-                                    (user, database, parameters) -> { }, null, forceSsl.getAsBoolean());
+                                    (user, database, parameters) -> { }, null, forceSsl.getAsBoolean(),
+                                    handoverLoginResolver.resolve(),
+                                    RdsContainerManager.postgresDatabaseFunctionsSql(), roleLogins);
                     if (session != null) {
                         PostgresProtocolHandler.bridge(session);
                     }
@@ -301,7 +415,7 @@ public class RdsAuthProxy {
                             client, backend, connector, masterUsername, masterPassword,
                             iamEnabled, sigV4, tlsCertificates, authAdapter,
                             handshakeTimeoutMillis,
-                            iamUserChecker, binding);
+                            iamUserChecker, binding, iamUserLogins());
                 }
                 case SQLSERVER -> {
                     backend = connector.connect();
@@ -358,5 +472,14 @@ public class RdsAuthProxy {
     @FunctionalInterface
     public interface MasterPasswordCheck {
         boolean validate(String username, String password);
+    }
+
+    /**
+     * The instance's PostgreSQL superuser, which checks the role of an IAM session and lends it a login, read for
+     * each connection since the backend may have restarted since; null to use the master user's.
+     */
+    @FunctionalInterface
+    public interface HandoverLoginResolver {
+        PostgresProtocolHandler.BackendLogin resolve();
     }
 }

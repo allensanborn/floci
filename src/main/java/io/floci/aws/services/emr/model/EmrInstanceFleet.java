@@ -2,6 +2,7 @@ package io.floci.aws.services.emr.model;
 
 import io.quarkus.runtime.annotations.RegisterForReflection;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -19,6 +20,14 @@ public class EmrInstanceFleet {
     private int provisionedOnDemandCapacity;
     private int provisionedSpotCapacity;
     private String state;
+    // When the fleet's current resize started, kept while it is RESIZING and null otherwise. Floci's own, for its
+    // events.
+    private Instant resizeStartDateTime;
+    /** The LaunchSpecifications as given, raw JSON; null when none. */
+    private String launchSpecifications;
+    /** The ResizeSpecifications as given, or as ModifyInstanceFleet last set them, raw JSON; null when none. */
+    private String resizeSpecifications;
+    private String context;
 
     public EmrInstanceFleet() {}
 
@@ -59,4 +68,20 @@ public class EmrInstanceFleet {
 
     public String getState() { return state; }
     public void setState(String state) { this.state = state; }
+
+    public Instant getResizeStartDateTime() { return resizeStartDateTime; }
+    public void setResizeStartDateTime(Instant resizeStartDateTime) { this.resizeStartDateTime = resizeStartDateTime; }
+
+    public String getLaunchSpecifications() { return launchSpecifications; }
+    public void setLaunchSpecifications(String launchSpecifications) {
+        this.launchSpecifications = launchSpecifications;
+    }
+
+    public String getResizeSpecifications() { return resizeSpecifications; }
+    public void setResizeSpecifications(String resizeSpecifications) {
+        this.resizeSpecifications = resizeSpecifications;
+    }
+
+    public String getContext() { return context; }
+    public void setContext(String context) { this.context = context; }
 }

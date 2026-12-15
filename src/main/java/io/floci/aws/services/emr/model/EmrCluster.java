@@ -5,8 +5,10 @@ import io.quarkus.runtime.annotations.RegisterForReflection;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * An EMR cluster (job flow). State machine:
@@ -47,6 +49,18 @@ public class EmrCluster {
     private int normalizedInstanceHours;
     private int stepConcurrencyLevel = 1;
     private int ebsRootVolumeSize;
+    // RunJobFlow's root volume IOPS and throughput; null when not given.
+    private Integer ebsRootVolumeIops;
+    private Integer ebsRootVolumeThroughput;
+    // The Amazon Linux release asked for, else the release's latest; null when neither is known.
+    private String osReleaseLabel;
+    private String logEncryptionKmsKeyId;
+    private String repoUpgradeOnBoot;
+    // The realm of the cluster's KerberosAttributes, and nothing else of them: their passwords are never kept.
+    private String kerberosRealm;
+    // Its PlacementGroupConfigs and MonitoringConfiguration as given, raw JSON; null when none.
+    private String placementGroups;
+    private String monitoringConfiguration;
     private String ec2Attributes;
     private String applications;
     private String configurations;
@@ -58,6 +72,10 @@ public class EmrCluster {
     private String bootstrapImage;
     // Whether that image holds what a node needs to run YARN, which an image from an earlier Floci may not; Floci's own.
     private boolean bootstrapImageRunsYarn;
+    // Whether that image holds EMR's Flink, which one made while Floci had it off does not; Floci's own.
+    private boolean bootstrapImageHasFlink;
+    // Whether that image holds Floci's Sqoop, which one made while Floci had it off does not; Floci's own.
+    private boolean bootstrapImageHasSqoop;
     // The image each core or task node's own bootstrap left, which it runs from, by node id, and those of the nodes the
     // cluster no longer has, which one being decommissioned may still run from, until the cluster ends; Floci's own.
     private Map<String, String> nodeBootstrapImages = new LinkedHashMap<>();
@@ -71,6 +89,13 @@ public class EmrCluster {
     // The cluster's ManagedScalingPolicy and AutoTerminationPolicy as given, raw JSON; null when none.
     private String managedScalingPolicy;
     private String autoTerminationPolicy;
+    // Floci's own, for the idle time its AutoTerminationPolicy counts: when its policy was last put, null while it has
+    // none; when the last of its notebook executions that no longer run ended; those that run by time, by id, with
+    // when each ends; and the runs on it, by id, that run until they end.
+    private Instant autoTerminationSince;
+    private Instant workEndedAt;
+    private Map<String, Instant> workUntil = new LinkedHashMap<>();
+    private Set<String> workRunning = new LinkedHashSet<>();
     private String region;
     private Instant creationDateTime;
     private Instant readyDateTime;
@@ -176,6 +201,36 @@ public class EmrCluster {
     public int getEbsRootVolumeSize() { return ebsRootVolumeSize; }
     public void setEbsRootVolumeSize(int ebsRootVolumeSize) { this.ebsRootVolumeSize = ebsRootVolumeSize; }
 
+    public Integer getEbsRootVolumeIops() { return ebsRootVolumeIops; }
+    public void setEbsRootVolumeIops(Integer ebsRootVolumeIops) { this.ebsRootVolumeIops = ebsRootVolumeIops; }
+
+    public Integer getEbsRootVolumeThroughput() { return ebsRootVolumeThroughput; }
+    public void setEbsRootVolumeThroughput(Integer ebsRootVolumeThroughput) {
+        this.ebsRootVolumeThroughput = ebsRootVolumeThroughput;
+    }
+
+    public String getOsReleaseLabel() { return osReleaseLabel; }
+    public void setOsReleaseLabel(String osReleaseLabel) { this.osReleaseLabel = osReleaseLabel; }
+
+    public String getLogEncryptionKmsKeyId() { return logEncryptionKmsKeyId; }
+    public void setLogEncryptionKmsKeyId(String logEncryptionKmsKeyId) {
+        this.logEncryptionKmsKeyId = logEncryptionKmsKeyId;
+    }
+
+    public String getRepoUpgradeOnBoot() { return repoUpgradeOnBoot; }
+    public void setRepoUpgradeOnBoot(String repoUpgradeOnBoot) { this.repoUpgradeOnBoot = repoUpgradeOnBoot; }
+
+    public String getKerberosRealm() { return kerberosRealm; }
+    public void setKerberosRealm(String kerberosRealm) { this.kerberosRealm = kerberosRealm; }
+
+    public String getPlacementGroups() { return placementGroups; }
+    public void setPlacementGroups(String placementGroups) { this.placementGroups = placementGroups; }
+
+    public String getMonitoringConfiguration() { return monitoringConfiguration; }
+    public void setMonitoringConfiguration(String monitoringConfiguration) {
+        this.monitoringConfiguration = monitoringConfiguration;
+    }
+
     public String getEc2Attributes() { return ec2Attributes; }
     public void setEc2Attributes(String ec2Attributes) { this.ec2Attributes = ec2Attributes; }
 
@@ -211,6 +266,16 @@ public class EmrCluster {
         this.bootstrapImageRunsYarn = bootstrapImageRunsYarn;
     }
 
+    public boolean isBootstrapImageHasFlink() { return bootstrapImageHasFlink; }
+    public void setBootstrapImageHasFlink(boolean bootstrapImageHasFlink) {
+        this.bootstrapImageHasFlink = bootstrapImageHasFlink;
+    }
+
+    public boolean isBootstrapImageHasSqoop() { return bootstrapImageHasSqoop; }
+    public void setBootstrapImageHasSqoop(boolean bootstrapImageHasSqoop) {
+        this.bootstrapImageHasSqoop = bootstrapImageHasSqoop;
+    }
+
     public boolean isStorageCreated() { return storageCreated; }
     public void setStorageCreated(boolean storageCreated) { this.storageCreated = storageCreated; }
 
@@ -222,6 +287,24 @@ public class EmrCluster {
 
     public String getAutoTerminationPolicy() { return autoTerminationPolicy; }
     public void setAutoTerminationPolicy(String autoTerminationPolicy) { this.autoTerminationPolicy = autoTerminationPolicy; }
+
+    public Instant getAutoTerminationSince() { return autoTerminationSince; }
+    public void setAutoTerminationSince(Instant autoTerminationSince) {
+        this.autoTerminationSince = autoTerminationSince;
+    }
+
+    public Instant getWorkEndedAt() { return workEndedAt; }
+    public void setWorkEndedAt(Instant workEndedAt) { this.workEndedAt = workEndedAt; }
+
+    public Map<String, Instant> getWorkUntil() { return workUntil; }
+    public void setWorkUntil(Map<String, Instant> workUntil) {
+        this.workUntil = workUntil != null ? workUntil : new LinkedHashMap<>();
+    }
+
+    public Set<String> getWorkRunning() { return workRunning; }
+    public void setWorkRunning(Set<String> workRunning) {
+        this.workRunning = workRunning != null ? workRunning : new LinkedHashSet<>();
+    }
 
     public String getRegion() { return region; }
     public void setRegion(String region) { this.region = region; }

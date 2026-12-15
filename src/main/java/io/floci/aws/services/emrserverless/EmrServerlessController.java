@@ -1,5 +1,6 @@
 package io.floci.aws.services.emrserverless;
 
+import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.SparkConnectEndpoint;
@@ -51,7 +52,7 @@ import java.util.List;
 
 @Path("/_emrserverless/applications")
 @ApplicationScoped
-@Produces(MediaType.APPLICATION_JSON)
+@Produces(MediaTypes.APPLICATION_JSON_UTF8)
 @Consumes(MediaType.APPLICATION_JSON)
 public class EmrServerlessController {
 
@@ -112,7 +113,7 @@ public class EmrServerlessController {
     public UpdateApplicationResponse updateApplication(@PathParam("applicationId") String applicationId,
                                                      UpdateApplicationRequest request) {
         UpdateApplicationResponse response = new UpdateApplicationResponse();
-        response.setApplication(service.updateApplication(applicationId, request));
+        response.setApplication(jobRuns.updateApplication(applicationId, request));
         return response;
     }
 
@@ -216,8 +217,10 @@ public class EmrServerlessController {
     @DELETE
     @Path("/{applicationId}/jobruns/{jobRunId}")
     public CancelJobRunResponse cancelJobRun(@PathParam("applicationId") String applicationId,
-                                             @PathParam("jobRunId") String jobRunId) {
-        JobRun run = jobRuns.cancelJobRun(applicationId, jobRunId);
+                                             @PathParam("jobRunId") String jobRunId,
+                                             @QueryParam("shutdownGracePeriodInSeconds") String gracePeriod) {
+        JobRun run = jobRuns.cancelJobRun(applicationId, jobRunId,
+                EmrServerlessJobRunService.queryInteger(gracePeriod, "shutdownGracePeriodInSeconds"));
         CancelJobRunResponse response = new CancelJobRunResponse();
         response.setApplicationId(run.getApplicationId());
         response.setJobRunId(run.getJobRunId());

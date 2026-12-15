@@ -27,10 +27,12 @@ import io.floci.aws.services.codeartifact.model.CodeArtifactPackageVersion;
 import io.floci.aws.services.codeartifact.model.CodeArtifactRepository;
 import io.floci.aws.services.codeartifact.model.PackageGroup;
 import io.floci.aws.services.codeartifact.model.PackageOriginConfig;
+import io.floci.aws.testing.ParallelLocks;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
@@ -100,6 +102,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(ParallelLocks.PORTS)
 class CodeArtifactServiceTest {
     private static final String REGION = "us-east-1";
     private static final String OTHER_REGION = "us-west-2";
@@ -695,7 +698,8 @@ class CodeArtifactServiceTest {
         });
         CodeArtifactNuGetController controller = new CodeArtifactNuGetController(service, bagetterClient,
                 mock(CodeArtifactNuGetExternalConnectionImporter.class),
-                mock(CodeArtifactNuGetUpstreamRepositoryImporter.class), http);
+                mock(CodeArtifactNuGetUpstreamRepositoryImporter.class), http,
+                mock(CodeArtifactPackageAuthorizer.class));
 
         byte[] packageBytes;
         try (ByteArrayOutputStream output = new ByteArrayOutputStream(); ZipOutputStream zip =
@@ -6308,6 +6312,39 @@ class CodeArtifactServiceTest {
                 service.containerBackedOverriddenVersionStatusesByRepository(REGION, "dom", null, "repo", "pypi"));
         assertEquals(Map.of(),
                 service.containerBackedOverriddenVersionStatusesByRepository(REGION, "dom", null, "repo", "npm"));
+    }
+
+    /**
+     * The user guide's packages overview leaves an Unlisted, Archived or Disposed version out of the version list a
+     * package manager reads, and a version set back to Published is in it again.
+     */
+    @Test
+    void containerBackedVersionsLeftOffPackageListsAreTheUnlistedArchivedAndDisposedOnes() {
+        service.createDomain(REGION, "dom", null, Map.of());
+        CodeArtifactRepository created = service.createRepository(REGION, "dom", null, "repo", null, null, Map.of());
+        String repoId = created.getSidecarContainerIds().get("pypi");
+        when(pypiserverClient.listPackageVersions(eq(repoId), eq("dom"), eq("repo"), isNull(), eq("my-pkg")))
+                .thenReturn(List.of("1.0.0", "2.0.0", "3.0.0", "4.0.0").stream()
+                        .map(v -> new RepositorySidecarManager.PackageVersionTimestamp(v, Instant.ofEpochSecond(1000)))
+                        .toList());
+
+        service.updatePackageVersionsStatus(REGION, "dom", null, "repo", "pypi", null, "my-pkg", List.of("1.0.0"),
+                null, null, "Unlisted");
+        service.updatePackageVersionsStatus(REGION, "dom", null, "repo", "pypi", null, "my-pkg", List.of("1.0.0"),
+                null, null, "Published");
+        service.updatePackageVersionsStatus(REGION, "dom", null, "repo", "pypi", null, "my-pkg", List.of("2.0.0"),
+                null, null, "Unlisted");
+        service.updatePackageVersionsStatus(REGION, "dom", null, "repo", "pypi", null, "my-pkg", List.of("3.0.0"),
+                null, null, "Archived");
+        service.disposePackageVersions(REGION, "dom", null, "repo", "pypi", null, "my-pkg", List.of("4.0.0"), null,
+                null);
+
+        assertEquals("Published", service.containerBackedOverriddenVersionStatusesByRepository(REGION, "dom", null,
+                "repo", "pypi").get("my-pkg").get("1.0.0"));
+        assertEquals(Set.of("2.0.0", "3.0.0", "4.0.0"), service.containerBackedVersionsLeftOffPackageLists(ACCOUNT_ID,
+                REGION, "dom", "repo", "pypi", null, "my-pkg"));
+        assertEquals(Set.of(), service.containerBackedVersionsLeftOffPackageLists(ACCOUNT_ID, REGION, "dom", "repo",
+                "pypi", null, "other-pkg"));
     }
 
     @Test

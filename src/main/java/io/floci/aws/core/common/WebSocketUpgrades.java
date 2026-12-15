@@ -9,6 +9,9 @@ import io.vertx.core.http.HttpVersion;
 import io.vertx.core.net.NetSocket;
 import org.jboss.logging.Logger;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntConsumer;
+
 /**
  * The parts of proxying a WebSocket handshake that the proxies Floci emulates share. An ALB and a
  * CloudFront distribution both forward a WebSocket upgrade to their origin with its upgrade headers
@@ -60,13 +63,31 @@ public final class WebSocketUpgrades {
     }
 
     /**
-     * Copies everything {@code source} reads to {@code destination}, pausing the source while the
-     * destination's write queue is full. {@code onData} runs for each buffer, and {@code close} when
-     * the source ends, closes or fails.
+     * Joins two connections into a byte tunnel, as an upgraded WebSocket's two ends: each reads into the other until
+     * either ends, closes or fails, which closes both, and then {@code closed} runs, once.
      */
-    public static void relay(NetSocket source, NetSocket destination, Runnable onData, Runnable close) {
+    public static void splice(NetSocket one, NetSocket other, Runnable closed) {
+        AtomicBoolean over = new AtomicBoolean();
+        Runnable close = () -> {
+            if (over.compareAndSet(false, true)) {
+                one.close();
+                other.close();
+                closed.run();
+            }
+        };
+        IntConsumer onData = ignored -> { };
+        relay(one, other, onData, close);
+        relay(other, one, onData, close);
+    }
+
+    /**
+     * Copies everything {@code source} reads to {@code destination}, pausing the source while the
+     * destination's write queue is full. {@code onData} takes each buffer's length, and {@code close}
+     * runs when the source ends, closes or fails.
+     */
+    public static void relay(NetSocket source, NetSocket destination, IntConsumer onData, Runnable close) {
         source.handler(buffer -> {
-            onData.run();
+            onData.accept(buffer.length());
             destination.write(buffer);
             if (destination.writeQueueFull()) {
                 source.pause();

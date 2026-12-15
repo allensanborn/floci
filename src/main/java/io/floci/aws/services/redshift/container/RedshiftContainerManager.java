@@ -13,6 +13,7 @@ import io.floci.aws.core.common.docker.ContainerLifecycleManager.EndpointInfo;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
+import io.floci.aws.core.common.docker.ExecInput;
 import io.floci.aws.core.common.docker.RetryingTarCopier;
 import io.floci.aws.services.redshift.model.Cluster;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -38,6 +39,8 @@ public class RedshiftContainerManager {
     private static final String DEFAULT_DATABASE = "dev";
     static final int DEFAULT_MAX_CONNECTIONS = 500;
     static final int LARGE_CLUSTER_MAX_CONNECTIONS = 2000;
+    private static final long READINESS_TIMEOUT_SECONDS = 60;
+    private static final long READINESS_POLL_MILLIS = 200;
 
     private final ContainerBuilder containerBuilder;
     private final ContainerLifecycleManager lifecycleManager;
@@ -101,7 +104,9 @@ public class RedshiftContainerManager {
                 .withEnv(envVars)
                 .withCmd(List.of("postgres", "-c", "allow_system_table_mods=on", "-c", "max_connections=" + maxConnections))
                 .withDockerNetwork(config.services().redshift().dockerNetwork())
-                .withLogRotation();
+                .withLogRotation()
+                .withPushedLogs()
+                .withLabels(ContainerStorageHelper.resourceIdentityLabels("redshift", clusterIdentifier, accountId, null));
 
         int enginePort = 5432; // Default postgres port
         if (!containerDetector.isRunningInContainer()) {
@@ -220,7 +225,7 @@ public class RedshiftContainerManager {
                 info.containerId(), clusterIdentifier, endpoint.host(), endpoint.port());
 
         try {
-            Closeable stream = logStreamer.attach(
+            Closeable stream = logStreamer.attachPolled(
                     info.containerId(),
                     "/floci/redshift",
                     clusterIdentifier,
@@ -250,6 +255,9 @@ public class RedshiftContainerManager {
         String adoptedId = adoptedContainers.get(key);
         String containerId = handle == null
                 ? adoptedContainers.getOrDefault(key, containerName(accountId, clusterIdentifier)) : handle.getContainerId();
+        if (handle != null) {
+            lifecycleManager.readLogBeforeRemoval(handle.getLogStream());
+        }
         lifecycleManager.removeIfExistsStrict(containerId, true);
         releaseHandle(key, handle);
         if (containerId.equals(adoptedId)) {
@@ -370,15 +378,15 @@ public class RedshiftContainerManager {
         RedshiftContainerHandle handle = requireHandle(accountId, clusterIdentifier);
         String effectiveUser = userOrDefault(username);
         // Validate effectiveUser against safe SQL identifier pattern to prevent SQL injection.
-        // psql -c sends the query string to Postgres, which allows multiple ;-separated statements,
-        // so even argv-escaping doesn't protect against a username like "postgres; DROP TABLE ..."
+        // psql runs every ;-separated statement of the script it reads, so a username like
+        // "postgres; DROP TABLE ..." would run its own.
         if (!effectiveUser.matches("^[A-Za-z_][A-Za-z0-9_]*$")) {
             throw new AwsException("InvalidParameterValue", "Username must be a valid SQL identifier", 400);
         }
         // AWS ModifyCluster rejects ', ", \, / and @ in MasterUserPassword and enforces an
         // 8-64 length plus at least one uppercase, one lowercase and one digit, and we enforce
         // the same set for parity. The single-quote rejection is doubly load-bearing: the
-        // password is spliced into a psql -c SQL literal here, so ' would also break that
+        // password is spliced into a SQL literal here, so ' would also break that
         // literal, but it is AWS-correct regardless, so do not "fix" it away by escaping.
         if (newPassword != null) {
             for (char forbidden : new char[]{'\'', '"', '\\', '/', '@'}) {
@@ -397,10 +405,14 @@ public class RedshiftContainerManager {
                         "MasterUserPassword must contain at least one uppercase letter, one lowercase letter and one number", 400);
             }
         }
-        String sql = "ALTER USER " + effectiveUser + " PASSWORD '" + newPassword + "'";
-        String[] cmd = new String[]{"psql", "-U", effectiveUser, "-d", databaseName, "-c", sql};
+        // The statement reaches psql through the exec's environment, which Docker does not record,
+        // unlike the exec's command line.
+        String sql = "ALTER USER " + effectiveUser + " PASSWORD '" + newPassword + "';";
+        String[] cmd = ExecInput.command("psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
+                "-U", effectiveUser, "-d", databaseName, "-f", "-");
         try {
-            ContainerExec.Result result = execInContainer(handle.getContainerId(), cmd, 15);
+            ContainerExec.Result result = execInContainer(handle.getContainerId(), cmd,
+                    List.of(ExecInput.environment(sql)), 15);
             if (result.exitCode() != 0) {
                 // Deliberately omit result.stderr() from the log and the exception: psql echoes
                 // the failing ALTER USER statement, which contains the password literal.
@@ -548,7 +560,12 @@ public class RedshiftContainerManager {
     }
 
     private ContainerExec.Result execInContainer(String containerId, String[] cmd, int timeoutSeconds) {
-        return ContainerExec.run(lifecycleManager.getDockerClient(), containerId, cmd, timeoutSeconds);
+        return execInContainer(containerId, cmd, List.of(), timeoutSeconds);
+    }
+
+    private ContainerExec.Result execInContainer(String containerId, String[] cmd, List<String> env,
+                                                 int timeoutSeconds) {
+        return ContainerExec.run(lifecycleManager.getDockerClient(), containerId, cmd, env, timeoutSeconds);
     }
 
     private void waitForReady(String containerName, String containerId, String username, String dbName) {
@@ -566,7 +583,8 @@ public class RedshiftContainerManager {
 
     private void execUntilSuccess(String containerName, String containerId, String[] cmd, String description) {
         String lastOutput = "";
-        for (int attempt = 1; attempt <= 60; attempt++) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(READINESS_TIMEOUT_SECONDS);
+        do {
             try {
                 ContainerExec.Result result = execInContainer(containerId, cmd, 5);
                 lastOutput = result.stderr();
@@ -578,12 +596,12 @@ public class RedshiftContainerManager {
                 lastOutput = e.getMessage();
             }
             try {
-                TimeUnit.SECONDS.sleep(1);
+                TimeUnit.MILLISECONDS.sleep(READINESS_POLL_MILLIS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("Interrupted initializing " + description + " in " + containerName, e);
             }
-        }
+        } while (System.nanoTime() < deadline);
         throw new IllegalStateException("Timed out initializing " + description + " in " + containerName + ": " + lastOutput);
     }
 

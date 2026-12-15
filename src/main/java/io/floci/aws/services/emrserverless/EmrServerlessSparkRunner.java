@@ -2,11 +2,12 @@ package io.floci.aws.services.emrserverless;
 
 import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.InspectContainerResponse;
+import com.github.dockerjava.api.exception.ConflictException;
+import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.Container;
 import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.StreamType;
 import io.floci.aws.config.EmulatorConfig;
-import io.floci.aws.config.EmulatorConfig.EcsServiceConfig.ImagePullBehavior;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.ContainerTeardown;
 import io.floci.aws.core.common.RequestScopes;
@@ -20,25 +21,29 @@ import io.floci.aws.core.common.docker.ContainerLiveness;
 import io.floci.aws.core.common.docker.ContainerLogStreamer;
 import io.floci.aws.core.common.docker.ContainerSpec;
 import io.floci.aws.core.common.docker.ContainerStorageHelper;
-import io.floci.aws.core.common.docker.LaunchedContainerAwsEnv;
+import io.floci.aws.core.common.docker.ImagePullPolicy;
+import io.floci.aws.core.common.docker.LaunchImage;
 import io.floci.aws.core.common.docker.RetryingTarCopier;
+import io.floci.aws.services.common.container.LaunchedContainerAwsEnv;
 import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.iam.model.SessionCreds;
-import io.floci.aws.services.lambda.launcher.ImageCacheService.LaunchImage;
 import io.floci.aws.services.lambda.launcher.LambdaExecutionRoleCredentials;
 import io.floci.aws.services.s3.S3Service;
+import io.floci.core.docker.LabelAliases;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.jboss.logging.Logger;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
@@ -52,6 +57,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -106,9 +112,11 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
     // The folder of a step's image holding the Hadoop its cluster's nodes run from, which its hadoop command runs from
     // on YARN, as the MapReduce home the local job runner uses has no YARN client to speak of.
     private static final String HADOOP_ROOT_VARIABLE = "FLOCI_HADOOP_ROOT";
-    // S3A's AWS SDK, in the folder a release keeps it in or in the jar the others keep it in, each harmless where it is
-    // not.
-    private static final List<String> AWS_SDK_JARS = List.of("/usr/share/aws/aws-java-sdk-v2/*",
+    /**
+     * S3A's AWS SDK, in the folder a release keeps it in or in the jar the others keep it in, each harmless where it is
+     * not.
+     */
+    public static final List<String> AWS_SDK_JARS = List.of("/usr/share/aws/aws-java-sdk-v2/*",
             "/usr/share/aws/emr/serverless-goodies/lib/emr-serverless-spark-goodies.jar");
     // The java.base packages Hadoop 3.4's JVMs reach into, which Java 17 opens only when told, through
     // JDK_JAVA_OPTIONS, which Java 9 on reads and Java 8, on which a release may run and which refuses the options
@@ -187,8 +195,50 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             "  esac",
             "done",
             "exec env \"$@\"");
-    /** Writes {@link #SUDO} to /tmp/floci-bin/sudo, a folder that is there already. */
-    public static final String SUDO_FILE = String.join("\n", "cat > /tmp/floci-bin/sudo <<'SUDO'", SUDO, "SUDO");
+    /** Where {@link #AWS} keeps each AWS CLI's version, under {@code TMPDIR}, {@code /tmp} by default. */
+    public static final String AWS_VERSIONS = "floci-aws-cli-";
+    /**
+     * The {@code aws} a cluster's bootstrap actions and steps find first on their PATH, which runs the next
+     * {@code aws} on it, the image's or one an action installed, giving one older than versions 1.29.0 and 2.13.0,
+     * the first that "Configure the endpoint URL ... via an environment variable", {@code AWS_ENDPOINT_URL} as its
+     * {@code --endpoint-url}, ahead of the command's own, which wins. The {@code emr-6.x} images' AWS CLI is 1.18; the
+     * {@code emr-7.x} images' 2.38 reads the variable, so it runs as it is, a service's own endpoint winning there.
+     * Each CLI's version is asked once and kept by the file's identity.
+     */
+    public static final String AWS = String.join("\n",
+            "#!/bin/bash",
+            "mapfile -t found < <(type -aP aws)",
+            "for aws in \"${found[@]}\"; do",
+            "  if [ ! \"$aws\" -ef \"$0\" ]; then",
+            "    endpoint=()",
+            "    if [ -n \"${AWS_ENDPOINT_URL:-}\" ]; then",
+            "      id=$(stat -Lc %d-%i-%Y \"$aws\" 2>/dev/null)",
+            "      kept=\"${TMPDIR:-/tmp}/" + AWS_VERSIONS + "$id\"",
+            "      version=$([ -n \"$id\" ] && cat \"$kept\" 2>/dev/null)",
+            "      if [ -z \"$version\" ]; then",
+            "        version=$(\"$aws\" --version 2>&1)",
+            "        if [ -n \"$id\" ]; then",
+            "          printf '%s\\n' \"$version\" > \"$kept.$$\" 2>/dev/null && mv -f \"$kept.$$\" \"$kept\"",
+            "        fi",
+            "      fi",
+            "      case \"$version\" in",
+            "        aws-cli/1.[0-9].*|aws-cli/1.1[0-9].*|aws-cli/1.2[0-8].*|aws-cli/2.[0-9].*|aws-cli/2.1[0-2].*)",
+            "          endpoint=(--endpoint-url \"$AWS_ENDPOINT_URL\") ;;",
+            "      esac",
+            "    fi",
+            "    exec \"$aws\" \"${endpoint[@]}\" \"$@\"",
+            "  fi",
+            "done",
+            "echo \"aws: command not found\" >&2",
+            "exit 127");
+    /**
+     * Writes {@link #SUDO} and {@link #AWS} to /tmp/floci-bin, a folder that is there already, runnable by anyone:
+     * a bootstrap action runs them as root, a step as the image's user.
+     */
+    public static final String WRAPPERS = String.join("\n",
+            "cat > /tmp/floci-bin/sudo <<'SUDO'", SUDO, "SUDO",
+            "cat > /tmp/floci-bin/aws <<'AWS'", AWS, "AWS",
+            "chmod 755 /tmp/floci-bin/sudo /tmp/floci-bin/aws");
     /** The variable naming the instance role of an EMR cluster's container, MASTER, CORE or TASK (see NODE_INFO). */
     public static final String INSTANCE_ROLE_VARIABLE = "FLOCI_INSTANCE_ROLE";
     /** The file an EMR node's {@code isMaster} is in, which the EMR Management Guide's bootstrap action reads. */
@@ -243,7 +293,8 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
     // alone, without MapReduce, so the MapReduce home is Floci's (see MAPRED_HOME). The image's hdfs command cannot
     // run, so hdfs dfs runs as hadoop fs, and its hadoop-streaming names a jar it does not have, so the one it has
     // runs. A step's command can run sudo, as on EMR, which the image does not have, so it finds Floci's first (see
-    // SUDO).
+    // SUDO), and aws, which on the emr-6.x images does not read AWS_ENDPOINT_URL, so it finds Floci's first too (see
+    // AWS).
     private static final List<String> HADOOP_CONF_SETUP = List.of(
             "if [ -n \"${" + HADOOP_SITE_VARIABLE + ":-}\" ]; then",
             "  hadoop_conf=/tmp/floci-hadoop-conf source_conf=\"${HADOOP_CONF_DIR:-/etc/hadoop/conf}\"",
@@ -284,8 +335,8 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
                     + " 'echo \"hdfs $1: only hdfs dfs runs here, as hadoop fs\" >&2' 'exit 1' > /tmp/floci-bin/hdfs",
             "  printf '%s\\n' '#!/bin/bash' 'exec hadoop jar /usr/lib/hadoop/hadoop-streaming.jar \"$@\"'"
                     + " > /tmp/floci-bin/hadoop-streaming",
-            "  " + SUDO_FILE,
-            "  chmod +x /tmp/floci-bin/hdfs /tmp/floci-bin/hadoop-streaming /tmp/floci-bin/sudo",
+            "  " + WRAPPERS,
+            "  chmod +x /tmp/floci-bin/hdfs /tmp/floci-bin/hadoop-streaming",
             "  for jar in " + String.join(" ", MAPRED_JARS) + "; do",
             "    if [ -f \"$jar\" ]; then ln -sf \"$jar\" " + MAPRED_HOME + "/;",
             "    else echo \"" + MISSING_JAR + "\" >&2; fi",
@@ -342,6 +393,50 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             "  fi",
             "  export PIG_CONF_DIR=" + PIG_CONF,
             "fi");
+    /**
+     * The properties of the {@code hbase-site.xml} a step's command reads on a cluster with HBase, as XML lines: the
+     * cluster's, its HBase's ZooKeeper on its primary node. Floci's {@code hbase} reads them (see EmrHbase), and a
+     * command's other HBase clients, Phoenix's {@code sqlline.py} say, find them in {@link #HBASE_CONF}.
+     */
+    public static final String HBASE_SITE_VARIABLE = "FLOCI_HBASE_SITE";
+    /** Where a step's command has the {@code hbase-site.xml} of its cluster's HBase, which HBASE_CONF_DIR names. */
+    public static final String HBASE_CONF = "/tmp/floci-hbase-client-conf";
+    // On a cluster with HBase, a command's HBase clients find its hbase-site.xml in the folder HBASE_CONF_DIR names, as
+    // EMR's find it on the primary node.
+    private static final List<String> HBASE_CONF_SETUP = List.of(
+            "if [ -n \"${" + HBASE_SITE_VARIABLE + ":-}\" ]; then",
+            "  mkdir -p " + HBASE_CONF,
+            "  printf '%s\\n' '<configuration>' \"$" + HBASE_SITE_VARIABLE + "\" '</configuration>' > " + HBASE_CONF
+                    + "/hbase-site.xml",
+            "  export HBASE_CONF_DIR=" + HBASE_CONF,
+            "fi");
+    /** Set in the environment of a step whose image has EMR's Flink, added by Floci, which then gets FLINK_SITE. */
+    public static final String FLINK_VARIABLE = "FLOCI_FLINK";
+    /**
+     * Floci's lines for a Flink configuration on a cluster's YARN, which a step's command gets ({@link #flinkSite}),
+     * set for a command on YARN whose environment has {@link #FLINK_VARIABLE}, so a Flink a bootstrap action installs
+     * on a cluster without Floci's keeps its own configuration.
+     */
+    public static final String FLINK_SITE_VARIABLE = "FLOCI_FLINK_SITE";
+    /** The lines of the cluster's {@code flink-conf}, which follow Floci's in that configuration's flink-conf.yaml. */
+    public static final String FLINK_CONF_VARIABLE = "FLOCI_FLINK_CONF";
+    /** The lines of the cluster's {@code flink-log4j}, which follow those of its {@code log4j.properties}. */
+    public static final String FLINK_LOG4J_VARIABLE = "FLOCI_FLINK_LOG4J";
+    /** The lines of the cluster's {@code flink-log4j-session}, after those of its {@code log4j-session.properties}. */
+    public static final String FLINK_LOG4J_SESSION_VARIABLE = "FLOCI_FLINK_LOG4J_SESSION";
+    /** The lines of the cluster's {@code flink-log4j-cli}, after those of its {@code log4j-cli.properties}. */
+    public static final String FLINK_LOG4J_CLI_VARIABLE = "FLOCI_FLINK_LOG4J_CLI";
+    /** Where a step's command has its Flink configuration. */
+    public static final String FLINK_CONF = "/tmp/floci-flink-conf";
+    /**
+     * The folder of a cluster's HDFS its Flink JobManagers archive their completed jobs to, which the primary node's
+     * Flink history server reads, as Flink's documentation has it: "hdfs:///completed-jobs/".
+     */
+    public static final String FLINK_COMPLETED_JOBS = "/completed-jobs/";
+    // On a cluster with Flink, a command's Flink reads a configuration of its own (flinkConfCopy), whose
+    // flink-conf.yaml gets Floci's lines first, so Flink's clients, its JobManager and its TaskManagers, which the
+    // client ships it to, all run with it.
+    private static final List<String> FLINK_CONF_SETUP = flinkConfSetup();
     // A step on a cluster, or one whose job has log4j2.properties lines, runs spark-submit after this.
     private static final String SPARK_CONF_WRAPPER = wrapper(SPARK_CONF_COPY, HADOOP_CONF_SETUP);
     // A command runs after this sets up a Spark configuration of its own, so a spark-submit it starts runs
@@ -353,7 +448,7 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             "sed -i -e '/^spark\\.master[[:space:]]/d' -e '/^spark\\.submit\\.deployMode[[:space:]]/d'"
                     + " -e '/^spark\\.submit\\.customResourceManager/d' \"$conf/spark-defaults.conf\"",
             "printf '\\n%s\\n' \"$" + SPARK_DEFAULTS_VARIABLE + "\" >> \"$conf/spark-defaults.conf\""),
-            HADOOP_CONF_SETUP, PIG_CONF_SETUP);
+            HADOOP_CONF_SETUP, PIG_CONF_SETUP, HBASE_CONF_SETUP, FLINK_CONF_SETUP);
     // The archives a driver needs in its working directory are put in this folder of its container, each in a
     // numbered folder of its own, which the copy creates.
     private static final String ARCHIVES_FOLDER = "/tmp/floci-archives";
@@ -443,8 +538,8 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
     // the root of the container for one; so the container starts as root, makes that path its user's, then runs hive
     // as that user, in that user's home, as a Spark image's working directory is: Tez in local mode puts each task's
     // files in the working directory, and the Hive image names none, which leaves the root. In an EMR cluster's image
-    // with Hive, Hive reads its own Hadoop configuration (HIVE_HADOOP_CONF), and a step on a cluster finds SUDO first on
-    // its PATH, as a Spark step does.
+    // with Hive, Hive reads its own Hadoop configuration (HIVE_HADOOP_CONF), and a step on a cluster finds SUDO and AWS
+    // first on its PATH, as a Spark step does.
     private static final String HIVE_WRAPPER = String.join("\n",
             "host=$(hostname)",
             "export CLIENT_AM_BIND_ADDRESS=0.0.0.0 TASK_AM_BIND_ADDRESS=0.0.0.0 SHUFFLE_BIND_ADDRESS=0.0.0.0",
@@ -456,8 +551,7 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             "if [ -d " + HIVE_HADOOP_CONF + " ]; then export HADOOP_CONF_DIR=" + HIVE_HADOOP_CONF + "; fi",
             "if [ -n \"${" + CLUSTER_STEP_VARIABLE + ":-}\" ]; then",
             "  mkdir -p /tmp/floci-bin || exit",
-            "  " + SUDO_FILE,
-            "  chmod 755 /tmp/floci-bin/sudo",
+            "  " + WRAPPERS,
             "  export PATH=\"/tmp/floci-bin:$PATH\"",
             "fi",
             NODE_INFO,
@@ -482,6 +576,8 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
     private final Map<String, SparkExecutors.Capacity> capacities = new ConcurrentHashMap<>();
     // Where Floci reaches the Spark UI of each EMR Serverless Spark run's driver, by run, while its container runs.
     private final Map<String, ContainerLifecycleManager.EndpointInfo> driverUis = new ConcurrentHashMap<>();
+    // The runs asked to interrupt their driver, which the thread watching each sends it SIGTERM for.
+    private final Set<String> interrupts = ConcurrentHashMap.newKeySet();
 
     private final ContainerBuilder containerBuilder;
     private final ContainerLifecycleManager lifecycleManager;
@@ -535,7 +631,8 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             if (progress.cancelled()) {
                 return Outcome.halted();
             }
-            credentials = roleCredentials.forRole(job.executionRole(), job.accountId(), job.runId());
+            credentials = roleCredentials.forRole(job.executionRole(), job.accountId(), job.runId(),
+                    progress.sessionPolicy());
             Map<String, String> labels = new LinkedHashMap<>(ContainerStorageHelper.resourceIdentityLabels(
                     job.service(), job.runId(), job.accountId(), job.region()));
             // The deployment that started the driver, which removeLeftoverDrivers() goes by.
@@ -556,6 +653,9 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             ContainerBuilder.Builder container = containerBuilder.newContainer(launchImage(job, progress))
                     .withName(ContainerStorageHelper.dockerName(config, job.service() + "-" + job.runId()))
                     .withEnv(environment(awsEnvironment, job.environment()));
+            if (job.interruptible()) {
+                container.withInit();
+            }
             // bash -c's script gets "floci" as its $0, and what runs after it as its arguments, "$@".
             if (job.engine() == Engine.HIVE) {
                 List<String> hive = hiveArguments(job, endpoint, executorEnvironment);
@@ -600,6 +700,7 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
                 // A step runs on its cluster's primary node, whose files say so.
                 container.withNamedVolume(job.storage().home(), "/home/hadoop")
                         .withNamedVolume(job.storage().mnt(), "/mnt")
+                        .withNamedVolume(job.storage().metricsCollector(), Storage.METRICS_COLLECTOR)
                         .withEnv(INSTANCE_ROLE_VARIABLE, "MASTER");
                 // The primary node's name leads to its HDFS, as the cluster's DNS resolves it.
                 if (job.storage().hdfsHost() != null) {
@@ -617,6 +718,12 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
                 }
                 if (job.command() != null) {
                     container.withEnv(TEZ_SITE_VARIABLE, tezSite(job, executorEnvironment));
+                    if (onYarn && job.environment().containsKey(FLINK_VARIABLE)) {
+                        SessionCreds instance = job.storage().instanceSession();
+                        container.withEnv(FLINK_SITE_VARIABLE, flinkSite(job, endpoint, instance == null
+                                ? executorEnvironment : awsEnv.sdkBaselineEnv(job.region(), Optional.empty(), endpoint,
+                                        Optional.of(instance), job.accountId())));
+                    }
                 }
                 if (job.storage() != null && job.storage().replication() > 0) {
                     container.withEnv(HDFS_SITE_VARIABLE, siteProperty("dfs.replication",
@@ -659,7 +766,8 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             launch.started(containerId);
             // A cluster's HDFS is on a network of its own, which only its steps join; on YARN the executors there reach
             // the driver at the name its container has on it.
-            // With an address there, the cluster's instance metadata relay answers it as the cluster's primary node.
+            // With an address there, the cluster's instance metadata relay answers it as the cluster's primary node; a
+            // cluster that runs no HDFS still has that network, for its metadata.
             if (onYarn) {
                 lifecycleManager.ensureConnected(containerId, job.storage().hdfsNetwork(), driverHost(job),
                         job.storage().metadataAddress());
@@ -712,16 +820,19 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             return Outcome.couldNotStart(e.getMessage());
         } finally {
             driverUis.remove(job.runId());
+            interrupts.remove(job.runId());
             // The executors go with their driver, however the run ended, and their workers' share of the
             // application's capacity with them.
             if (executors != null) {
                 executors.removeAll();
+                progress.executorsRan(executors.lifetimes());
             }
             if (capacity != null) {
                 leaveCapacity(job.executors().application(), capacity);
             }
             String unclaimed = launches.end(job.runId(), launch);
             if (unclaimed != null) {
+                killInterruptible(job, unclaimed);
                 lifecycleManager.stopAndRemove(unclaimed, logHandle, STOP_TIMEOUT_SECONDS);
             } else if (logHandle != null) {
                 // Floci's teardown claimed the driver, but the log stream is still this run's to close.
@@ -764,6 +875,50 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
     }
 
     /**
+     * Asks the thread watching the run's running driver to send its container SIGTERM, which the container's init
+     * process passes on to the driver ({@link Job#asInterruptible}), and to let the run end as the driver does. Like
+     * {@link #stop}, it makes no Docker call, so the caller is never held up by Docker. A run whose driver has not
+     * started yet is not interrupted here: its caller reports it cancelled until then.
+     */
+    @Override
+    public void interrupt(String runId) {
+        if (launches.get(runId) != null) {
+            interrupts.add(runId);
+        }
+    }
+
+    // Sends the driver's container SIGTERM; one Docker cannot send it to is stopped instead, so the run still ends.
+    private void sendSigterm(String containerId, Job job, ContainerLaunches.Launch launch) {
+        try {
+            lifecycleManager.getDockerClient().killContainerCmd(containerId).withSignal("SIGTERM").exec();
+        } catch (NotFoundException | ConflictException e) {
+            // Gone, or no longer running: the next look finds it ended.
+        } catch (RuntimeException e) {
+            LOG.warnv(e, "Could not send SIGTERM to the driver of Spark run {0}; stopping it", job.runId());
+            launch.requestStop();
+        }
+    }
+
+    /**
+     * Sends an interruptible job's driver container SIGKILL, where it still runs, before it is stopped: Docker's stop
+     * sends SIGTERM first, which the container's init process passes on to the driver, so a driver stopped at once
+     * would get a SIGTERM to handle ({@link Job#asInterruptible}).
+     */
+    private void killInterruptible(Job job, String containerId) {
+        if (!job.interruptible()) {
+            return;
+        }
+        try {
+            lifecycleManager.getDockerClient().killContainerCmd(containerId).exec();
+        } catch (NotFoundException | ConflictException e) {
+            // Gone, or no longer running: nothing to kill.
+        } catch (RuntimeException e) {
+            // Docker's stop that follows sends SIGKILL at its end anyway.
+            LOG.warnv(e, "Could not kill the driver of Spark run {0}", job.runId());
+        }
+    }
+
+    /**
      * Stops every run inside {@link #run}, so a reset or a shutdown orphans none: a running driver is
      * stopped and removed now, and one whose image is still being pulled as soon as its container is up.
      */
@@ -781,7 +936,7 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
     @Override
     public void removeLeftoverDrivers(String service) {
         String owner = ContainerStorageHelper.ownerIdentity(config);
-        ContainerStorageHelper.LabelAliases aliases = ContainerStorageHelper.CONTAINER_LABEL_ALIASES;
+        LabelAliases aliases = ContainerStorageHelper.CONTAINER_LABEL_ALIASES;
         try {
             List<Container> containers = aliases.listByLabels(
                     Map.of(ContainerStorageHelper.SERVICE_LABEL, service, ContainerStorageHelper.OWNER_LABEL, owner),
@@ -1014,7 +1169,7 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
     private String executorImage(Job job, Progress progress) {
         if (job.executors().image() == null) {
             return lifecycleManager.resolveImageForLaunch(image(job.imageTemplate(), job.releaseLabel(), Engine.SPARK),
-                    ImagePullBehavior.PREFER_CACHED, job.platform()).imageId();
+                    ImagePullPolicy.PREFER_CACHED, job.platform()).imageId();
         }
         return customImageForLaunch(job, WorkerType.EXECUTOR, job.executors().image(), progress);
     }
@@ -1100,7 +1255,7 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
      */
     private String customImageForLaunch(Job job, WorkerType workerType, String customImage, Progress progress) {
         String image = containerBuilder.resolveImage(ecrRegistryManager.rewriteImageUri(customImage));
-        LaunchImage launched = lifecycleManager.resolveImageForLaunch(image, ImagePullBehavior.DEFAULT, job.platform());
+        LaunchImage launched = lifecycleManager.resolveImageForLaunch(image, ImagePullPolicy.DEFAULT, job.platform());
         if (launched.manifestDigest() != null) {
             progress.imageResolved(workerType, launched.manifestDigest());
         }
@@ -1455,6 +1610,69 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
         return settings;
     }
 
+    /**
+     * Shell commands that make {@code folder} a copy of Flink's configuration, the one {@code FLINK_CONF_DIR} names or
+     * EMR's, links followed, whose {@code flink-conf.yaml} gets the lines {@code printf} prints from
+     * {@code siteArguments}, then the cluster's {@code flink-conf}, a later key winning, and whose Log4j files get the
+     * cluster's {@code flink-log4j}, {@code flink-log4j-session} and {@code flink-log4j-cli} lines, from the variables
+     * {@code EmrSparkSteps.flinkEnvironment} sets: as a step's command and the primary node's Flink history server read
+     * it. Each is a whole command, so they may be joined by newlines or by semicolons, and none has a single quote, so
+     * they may sit in a single-quoted {@code bash -c}, as the primary node's daemons do.
+     */
+    public static List<String> flinkConfCopy(String folder, String siteArguments) {
+        return List.of(
+                "mkdir -p " + folder,
+                "cp -rL \"${FLINK_CONF_DIR:-/etc/flink/conf}/.\" " + folder + " 2>/dev/null",
+                "printf \"\\n%s\\n\" " + siteArguments + " >> " + folder + "/flink-conf.yaml",
+                "flink_lines() { if [ -n \"$2\" ]; then printf \"\\n%s\\n\" \"$2\" >> " + folder + "/\"$1\"; fi; }",
+                "flink_lines flink-conf.yaml \"${" + FLINK_CONF_VARIABLE + ":-}\"",
+                "flink_lines log4j.properties \"${" + FLINK_LOG4J_VARIABLE + ":-}\"",
+                "flink_lines log4j-session.properties \"${" + FLINK_LOG4J_SESSION_VARIABLE + ":-}\"",
+                "flink_lines log4j-cli.properties \"${" + FLINK_LOG4J_CLI_VARIABLE + ":-}\"");
+    }
+
+    // A step's command's Flink configuration, made where FLINK_SITE_VARIABLE gives it Floci's lines and the image has
+    // Flink's, then named by FLINK_CONF_DIR.
+    private static List<String> flinkConfSetup() {
+        List<String> lines = new ArrayList<>();
+        lines.add("if [ -n \"${" + FLINK_SITE_VARIABLE + ":-}\" ]"
+                + " && [ -d \"${FLINK_CONF_DIR:-/etc/flink/conf}\" ]; then");
+        flinkConfCopy(FLINK_CONF, "\"$" + FLINK_SITE_VARIABLE + "\"").forEach(line -> lines.add("  " + line));
+        lines.add("  export FLINK_CONF_DIR=" + FLINK_CONF);
+        lines.add("fi");
+        return List.copyOf(lines);
+    }
+
+    /**
+     * The lines Floci gives a step's Flink configuration on its cluster's YARN, as Flink's {@code flink-conf.yaml}
+     * reads them: YARN's containers find Hadoop in the nodes' layout, which the default of
+     * {@code yarn.application.classpath} does not name, through Flink's {@code flink.yarn.} prefix, which passes a
+     * setting on to YARN; its JobManagers archive their completed jobs in the cluster's HDFS, at
+     * {@link #FLINK_COMPLETED_JOBS}, where the primary node's history server reads them; Flink's S3 file system, which
+     * takes Hadoop's S3A settings from it, reaches Floci at
+     * {@code endpoint}, as the step's Hadoop does; and its JobManager and TaskManagers get {@code awsEnvironment}:
+     * that of the cluster's {@link Storage#instanceSession} for a step that runs as its instance profile's role, as a
+     * detached session keeps them past the step, whose credentials end with it, and EMR's runtime roles are for "Spark
+     * and Hive jobs", other processes on its nodes having its instance profile's credentials; else the step's own, as
+     * a runtime role's jobs "can't ... use the EC2 instance profile of the cluster".
+     */
+    static String flinkSite(Job job, String endpoint, List<String> awsEnvironment) {
+        List<String> classPath = new ArrayList<>(List.of("$HADOOP_CONF_DIR"));
+        classPath.addAll(hadoopLayout(hadoopRoot(job)));
+        List<String> lines = new ArrayList<>();
+        lines.add("flink.yarn.application.classpath: " + String.join(",", classPath));
+        lines.add("jobmanager.archive.fs.dir: hdfs://" + FLINK_COMPLETED_JOBS);
+        s3Settings(job.region(), endpoint).forEach((key, value) -> lines.add(key + ": " + value));
+        for (String variable : awsEnvironment) {
+            int equals = variable.indexOf('=');
+            String name = variable.substring(0, equals);
+            String value = variable.substring(equals + 1);
+            lines.add("containerized.master.env." + name + ": " + value);
+            lines.add("containerized.taskmanager.env." + name + ": " + value);
+        }
+        return String.join("\n", lines);
+    }
+
     // The folders holding Hadoop on a cluster's nodes, as a class path's entries; the LZO codec's beside them.
     private static List<String> hadoopLayout(String root) {
         return List.of(root + "/hadoop-mapreduce/*", root + "/hadoop-mapreduce/lib/*", root + "/hadoop/*",
@@ -1479,7 +1697,12 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
 
     /** The JVM options that open to Hadoop's classes the packages it reaches into, which Java 8 ignores. */
     public static String yarnJavaOptions() {
-        return YARN_OPENED_PACKAGES.stream().map(name -> "--add-opens=java.base/" + name + "=ALL-UNNAMED")
+        return javaBaseOpens(YARN_OPENED_PACKAGES);
+    }
+
+    /** The JVM options that open these {@code java.base} packages to the classes on the class path. */
+    public static String javaBaseOpens(List<String> packages) {
+        return packages.stream().map(name -> "--add-opens=java.base/" + name + "=ALL-UNNAMED")
                 .collect(Collectors.joining(" "));
     }
 
@@ -1519,7 +1742,8 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
         return String.join("\n", lines);
     }
 
-    private static String siteProperty(String name, String value) {
+    /** A property of a Hadoop {@code *-site.xml}, its name and value escaped for XML. */
+    public static String siteProperty(String name, String value) {
         return "<property><name>" + XmlBuilder.escape(name) + "</name><value>" + XmlBuilder.escape(value)
                 + "</value></property>";
     }
@@ -1575,16 +1799,27 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
     }
 
     private static List<SparkSetting> hadoopSettings(String region, String accountId, String flociEndpoint) {
-        return List.of(
-                new SparkSetting("fs.s3a.endpoint", flociEndpoint),
-                new SparkSetting("fs.s3a.endpoint.region", region),
-                new SparkSetting("fs.s3a.path.style.access", "true"),
-                new SparkSetting("fs.s3a.committer.magic.track.commits.in.memory.enabled", "true"),
-                new SparkSetting("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem"),
-                new SparkSetting("fs.AbstractFileSystem.s3.impl", "org.apache.hadoop.fs.s3a.S3A"),
-                new SparkSetting("aws.glue.endpoint", flociEndpoint),
-                new SparkSetting("hive.metastore.glue.catalogid", accountId),
-                new SparkSetting("aws.region", region));
+        List<SparkSetting> settings = new ArrayList<>();
+        s3Settings(region, flociEndpoint).forEach((key, value) -> settings.add(new SparkSetting(key, value)));
+        settings.add(new SparkSetting("aws.glue.endpoint", flociEndpoint));
+        settings.add(new SparkSetting("hive.metastore.glue.catalogid", accountId));
+        settings.add(new SparkSetting("aws.region", region));
+        return settings;
+    }
+
+    /**
+     * The Hadoop settings of a client in a cluster that reaches Floci's S3 at {@code flociEndpoint} in {@code region}:
+     * S3A, for {@code s3://} paths too, as the steps reach it.
+     */
+    public static Map<String, String> s3Settings(String region, String flociEndpoint) {
+        Map<String, String> settings = new LinkedHashMap<>();
+        settings.put("fs.s3a.endpoint", flociEndpoint);
+        settings.put("fs.s3a.endpoint.region", region);
+        settings.put("fs.s3a.path.style.access", "true");
+        settings.put("fs.s3a.committer.magic.track.commits.in.memory.enabled", "true");
+        settings.put("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
+        settings.put("fs.AbstractFileSystem.s3.impl", "org.apache.hadoop.fs.s3a.S3A");
+        return settings;
     }
 
     // A cluster's HDFS, as Hadoop settings: its NameNode, on the cluster's primary node, which hdfs:// paths without a
@@ -1689,7 +1924,15 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
 
     // The name a step's container has on its cluster's network, which a client-mode driver is reached at.
     static String driverHost(Job job) {
-        return job.runId().toLowerCase(Locale.ROOT);
+        return driverHost(job.runId());
+    }
+
+    /**
+     * The name the container of the run {@code runId} has on its cluster's network, which a client-mode driver in it
+     * is reached at.
+     */
+    public static String driverHost(String runId) {
+        return runId.toLowerCase(Locale.ROOT);
     }
 
     // A step's Spark on its cluster's YARN: the ResourceManager on the primary node; Spark's jars from the node's image,
@@ -1808,6 +2051,9 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
                              SparkExecutors executors) throws InterruptedException {
         Instant deadline = job.timeout().isZero() ? null : clock.instant().plus(job.timeout());
         while (!launch.stopRequested() && !progress.cancelled()) {
+            if (interrupts.remove(job.runId())) {
+                sendSigterm(containerId, job, launch);
+            }
             if (executors != null) {
                 executors.follow();
             }
@@ -1843,8 +2089,12 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
         if (job.logFolder() == null || containerId == null) {
             return;
         }
-        // Closed however the read ends, which ends Docker's stream and the compressors.
-        try (DriverOutput output = new DriverOutput()) {
+        // Closed however the read ends, which ends Docker's stream and the compressors, and its files deleted after:
+        // Docker closes the callback as its stream completes, before the files are read.
+        DriverOutput output = null;
+        try {
+            output = new DriverOutput();
+            killInterruptible(job, containerId);
             lifecycleManager.stop(containerId, STOP_TIMEOUT_SECONDS);
             lifecycleManager.getDockerClient().logContainerCmd(containerId)
                     .withStdOut(true)
@@ -1855,14 +2105,20 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             if (!output.awaitCompletion(LOG_READ_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
                 throw new IOException("reading the driver's output took longer than " + LOG_READ_TIMEOUT);
             }
-            putLogs(s3Service, job.accountId(), job.region(), job.logFolder(), output.gzipped(StreamType.STDOUT),
-                    output.gzipped(StreamType.STDERR));
+            try (InputStream stdout = output.gzipped(StreamType.STDOUT);
+                 InputStream stderr = output.gzipped(StreamType.STDERR)) {
+                putLogs(s3Service, job.accountId(), job.region(), job.logFolder(), stdout, stderr);
+            }
         } catch (InterruptedException e) {
             // Floci is shutting down: the run ends as its driver did, without its logs.
             Thread.currentThread().interrupt();
         } catch (IOException | RuntimeException e) {
             LOG.warnv("Could not write the logs of Spark run {0} of {1} to {2}: {3}", job.runId(), job.service(),
                     job.logFolder(), e.getMessage());
+        } finally {
+            if (output != null) {
+                output.discard();
+            }
         }
     }
 
@@ -1873,16 +2129,35 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
      * the compressors, and a frame that still comes after is dropped.
      */
     private static final class DriverOutput extends ResultCallback.Adapter<Frame> {
-        private final ByteArrayOutputStream stdout = new ByteArrayOutputStream();
-        private final ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+        // Each stream gzipped into a file of its own, which a long run's output never holds in memory.
+        private final Path stdout;
+        private final Path stderr;
         private final GZIPOutputStream stdoutGzip;
         private final GZIPOutputStream stderrGzip;
         // Guarded by this.
         private boolean compressorsClosed;
 
         DriverOutput() throws IOException {
-            stdoutGzip = new GZIPOutputStream(stdout);
-            stderrGzip = new GZIPOutputStream(stderr);
+            Path out = Files.createTempFile("floci-driver-", ".stdout.gz");
+            try {
+                stderr = Files.createTempFile("floci-driver-", ".stderr.gz");
+            } catch (IOException e) {
+                Files.deleteIfExists(out);
+                throw e;
+            }
+            stdout = out;
+            GZIPOutputStream stdoutCompressor = null;
+            try {
+                stdoutCompressor = new GZIPOutputStream(new BufferedOutputStream(Files.newOutputStream(stdout)));
+                stderrGzip = new GZIPOutputStream(new BufferedOutputStream(Files.newOutputStream(stderr)));
+            } catch (IOException e) {
+                if (stdoutCompressor != null) {
+                    stdoutCompressor.close();
+                }
+                deleteFiles();
+                throw e;
+            }
+            stdoutGzip = stdoutCompressor;
         }
 
         @Override
@@ -1897,10 +2172,10 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             }
         }
 
-        // A stream's whole gzipped output, once Docker has sent everything.
-        synchronized byte[] gzipped(StreamType stream) throws IOException {
+        // A stream's whole gzipped output, once Docker has sent everything, read from its file.
+        synchronized InputStream gzipped(StreamType stream) throws IOException {
             closeCompressors();
-            return (stream == StreamType.STDERR ? stderr : stdout).toByteArray();
+            return Files.newInputStream(stream == StreamType.STDERR ? stderr : stdout);
         }
 
         @Override
@@ -1910,6 +2185,27 @@ public class EmrServerlessSparkRunner implements SparkJobRunner, ContainerTeardo
             } finally {
                 synchronized (this) {
                     closeCompressors();
+                }
+            }
+        }
+
+        // Closes it, if Docker has not, and deletes its files, once they have been read or the read has failed.
+        void discard() {
+            try {
+                close();
+            } catch (IOException e) {
+                LOG.debugv("Could not close the driver's output: {0}", e.getMessage());
+            } finally {
+                deleteFiles();
+            }
+        }
+
+        private void deleteFiles() {
+            for (Path file : List.of(stdout, stderr)) {
+                try {
+                    Files.deleteIfExists(file);
+                } catch (IOException e) {
+                    LOG.warnv("Could not delete the driver output file {0}: {1}", file, e.getMessage());
                 }
             }
         }

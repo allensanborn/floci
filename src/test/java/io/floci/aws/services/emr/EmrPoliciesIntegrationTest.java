@@ -11,6 +11,7 @@ import org.junit.jupiter.api.TestMethodOrder;
 
 import static io.floci.aws.testing.EmrRequests.emr;
 import static org.hamcrest.Matchers.anEmptyMap;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.notNullValue;
@@ -41,6 +42,9 @@ class EmrPoliciesIntegrationTest {
         RestAssuredJsonUtils.configureAwsContentTypes();
     }
 
+    private static final String IDLE_TIMEOUT_OUT_OF_RANGE = "Auto-termination policy IdleTimeout must be within a"
+            + " minimum of 60 seconds, and a maximum of 604800 seconds.";
+
     private static String cluster() {
         return "{\"ClusterId\":\"" + clusterId + "\"";
     }
@@ -50,6 +54,7 @@ class EmrPoliciesIntegrationTest {
     void runJobFlowStoresPolicies() {
         Response resp = emr("RunJobFlow",
                 "{\"Name\":\"policies\",\"ReleaseLabel\":\"emr-7.5.0\","
+                        + "\"AutoScalingRole\":\"EMR_AutoScaling_DefaultRole\","
                         + "\"ManagedScalingPolicy\":" + MANAGED_SCALING + ","
                         + "\"AutoTerminationPolicy\":{\"IdleTimeout\":3600},"
                         + "\"Instances\":{\"KeepJobFlowAliveWhenNoSteps\":true,"
@@ -79,10 +84,11 @@ class EmrPoliciesIntegrationTest {
     void managedScalingPolicyPutGetRemove() {
         emr("PutManagedScalingPolicy", cluster() + ",\"ManagedScalingPolicy\":{\"ComputeLimits\":"
                 + "{\"UnitType\":\"VCPU\",\"MinimumCapacityUnits\":4,\"MaximumCapacityUnits\":32},"
-                + "\"ScalingStrategy\":\"ADVANCED\"}}").then().statusCode(200);
+                + "\"ScalingStrategy\":\"ADVANCED\",\"UtilizationPerformanceIndex\":25}}").then().statusCode(200);
         emr("GetManagedScalingPolicy", cluster() + "}").then().statusCode(200)
                 .body("ManagedScalingPolicy.ComputeLimits.UnitType", equalTo("VCPU"))
-                .body("ManagedScalingPolicy.ScalingStrategy", equalTo("ADVANCED"));
+                .body("ManagedScalingPolicy.ScalingStrategy", equalTo("ADVANCED"))
+                .body("ManagedScalingPolicy.UtilizationPerformanceIndex", equalTo(25));
         emr("RemoveManagedScalingPolicy", cluster() + "}").then().statusCode(200);
         emr("GetManagedScalingPolicy", cluster() + "}").then().statusCode(200)
                 .body("$", anEmptyMap());
@@ -102,6 +108,18 @@ class EmrPoliciesIntegrationTest {
                 .then().statusCode(400).body("__type", equalTo("InvalidRequestException"));
         emr("PutManagedScalingPolicy", "{\"ClusterId\":\"j-MISSING\",\"ManagedScalingPolicy\":" + MANAGED_SCALING + "}")
                 .then().statusCode(400).body("__type", equalTo("InvalidRequestException"));
+        // "Possible values are 1, 25, 50, 75 and 100": the model's range first, then the guide's values.
+        String indexed = cluster() + ",\"ManagedScalingPolicy\":{\"ComputeLimits\":{\"UnitType\":\"VCPU\","
+                + "\"MinimumCapacityUnits\":4,\"MaximumCapacityUnits\":32},\"ScalingStrategy\":\"ADVANCED\","
+                + "\"UtilizationPerformanceIndex\":%s}}";
+        emr("PutManagedScalingPolicy", indexed.formatted("0")).then().statusCode(400)
+                .body("__type", equalTo("ValidationException"))
+                .body("message", containsString("'managedScalingPolicy.utilizationPerformanceIndex'"));
+        emr("PutManagedScalingPolicy", indexed.formatted("30")).then().statusCode(400)
+                .body("__type", equalTo("ValidationException"))
+                .body("message", containsString("1, 25, 50, 75, 100"));
+        emr("GetManagedScalingPolicy", cluster() + "}").then().statusCode(200)
+                .body("$", anEmptyMap());
     }
 
     @Test
@@ -112,9 +130,21 @@ class EmrPoliciesIntegrationTest {
         emr("GetAutoTerminationPolicy", cluster() + "}").then().statusCode(200)
                 .body("AutoTerminationPolicy.IdleTimeout", equalTo(120));
         emr("PutAutoTerminationPolicy", cluster() + ",\"AutoTerminationPolicy\":{\"IdleTimeout\":59}}")
-                .then().statusCode(400).body("__type", equalTo("InvalidRequestException"));
+                .then().statusCode(400).body("__type", equalTo("ValidationException"))
+                .body("message", equalTo(IDLE_TIMEOUT_OUT_OF_RANGE));
         emr("PutAutoTerminationPolicy", cluster() + ",\"AutoTerminationPolicy\":{\"IdleTimeout\":604801}}")
-                .then().statusCode(400).body("__type", equalTo("InvalidRequestException"));
+                .then().statusCode(400).body("__type", equalTo("ValidationException"))
+                .body("message", equalTo(IDLE_TIMEOUT_OUT_OF_RANGE));
+        emr("PutAutoTerminationPolicy", cluster() + ",\"AutoTerminationPolicy\":{\"IdleTimeout\":60.5}}")
+                .then().statusCode(400).body("__type", equalTo("SerializationException"))
+                .body("message", equalTo("IdleTimeout must be an integer"));
+        emr("RunJobFlow", "{\"Name\":\"too-short\",\"AutoTerminationPolicy\":{\"IdleTimeout\":59},"
+                + "\"Instances\":{\"KeepJobFlowAliveWhenNoSteps\":true}}")
+                .then().statusCode(400).body("__type", equalTo("ValidationException"))
+                .body("message", equalTo(IDLE_TIMEOUT_OUT_OF_RANGE));
+        emr("GetAutoTerminationPolicy", "{\"ClusterId\":\"j-ZZZZZZZZZZZZZ\"}")
+                .then().statusCode(400).body("__type", equalTo("ValidationException"))
+                .body("message", equalTo("Cluster id 'j-ZZZZZZZZZZZZZ' is not valid."));
         emr("RemoveAutoTerminationPolicy", cluster() + "}").then().statusCode(200);
         emr("GetAutoTerminationPolicy", cluster() + "}").then().statusCode(200)
                 .body("$", anEmptyMap());
@@ -150,7 +180,8 @@ class EmrPoliciesIntegrationTest {
         emr("PutAutoScalingPolicy", cluster() + ",\"InstanceGroupId\":\"ig-MISSING\","
                 + "\"AutoScalingPolicy\":" + AUTO_SCALING + "}")
                 .then().statusCode(400).body("__type", equalTo("InvalidRequestException"));
-        emr("RunJobFlow", "{\"Name\":\"bad\",\"Instances\":{\"InstanceGroups\":[{\"InstanceRole\":\"MASTER\","
+        emr("RunJobFlow", "{\"Name\":\"bad\",\"AutoScalingRole\":\"EMR_AutoScaling_DefaultRole\","
+                + "\"Instances\":{\"InstanceGroups\":[{\"InstanceRole\":\"MASTER\","
                 + "\"InstanceType\":\"m5.xlarge\",\"InstanceCount\":1,\"AutoScalingPolicy\":" + AUTO_SCALING + "}]}}")
                 .then().statusCode(400).body("__type", equalTo("InvalidRequestException"));
     }
@@ -202,6 +233,36 @@ class EmrPoliciesIntegrationTest {
         emr("ListInstanceGroups", cluster() + "}").then().statusCode(200)
                 .body("InstanceGroups.find { it.Id == '" + coreGroupId + "' }.AutoScalingPolicy.Constraints.MaxCapacity",
                         equalTo(4));
+    }
+
+    @Test
+    @Order(9)
+    void aClusterWithoutAnAutoScalingRoleTakesNoPolicy() {
+        String noRole = emr("RunJobFlow", "{\"Name\":\"no-role\","
+                + "\"Instances\":{\"KeepJobFlowAliveWhenNoSteps\":true,\"InstanceGroups\":["
+                + "{\"InstanceRole\":\"MASTER\",\"InstanceType\":\"m5.xlarge\",\"InstanceCount\":1},"
+                + "{\"InstanceRole\":\"CORE\",\"InstanceType\":\"m5.xlarge\",\"InstanceCount\":2}]}}")
+                .then().statusCode(200).extract().path("JobFlowId");
+        try {
+            String core = emr("ListInstanceGroups", "{\"ClusterId\":\"" + noRole + "\"}").jsonPath()
+                    .getString("InstanceGroups.find { it.InstanceGroupType == 'CORE' }.Id");
+            emr("PutAutoScalingPolicy", "{\"ClusterId\":\"" + noRole + "\","
+                    + "\"InstanceGroupId\":\"" + core + "\",\"AutoScalingPolicy\":" + AUTO_SCALING + "}")
+                    .then().statusCode(400)
+                    .body("__type", equalTo("ValidationException"))
+                    .body("message", equalTo("Auto Scaling Role should be specified for the cluster"));
+            emr("ListInstanceGroups", "{\"ClusterId\":\"" + noRole + "\"}").then().statusCode(200)
+                    .body("InstanceGroups.find { it.Id == '" + core + "' }.AutoScalingPolicy", nullValue());
+            // Created with a policy, even on its primary group, the role is what is refused first.
+            emr("RunJobFlow", "{\"Name\":\"no-role-primary\",\"Instances\":{\"InstanceGroups\":["
+                    + "{\"InstanceRole\":\"MASTER\",\"InstanceType\":\"m5.xlarge\",\"InstanceCount\":1,"
+                    + "\"AutoScalingPolicy\":" + AUTO_SCALING + "}]}}")
+                    .then().statusCode(400)
+                    .body("__type", equalTo("ValidationException"))
+                    .body("message", equalTo("Auto Scaling Role should be specified for the cluster"));
+        } finally {
+            emr("TerminateJobFlows", "{\"JobFlowIds\":[\"" + noRole + "\"]}").then().statusCode(200);
+        }
     }
 
     private static void assertShutDown(String action, String body) {

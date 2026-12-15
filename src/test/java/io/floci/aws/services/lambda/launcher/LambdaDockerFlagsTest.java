@@ -1,6 +1,9 @@
 package io.floci.aws.services.lambda.launcher;
 
+import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.util.List;
 import java.util.Map;
@@ -9,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class LambdaDockerFlagsTest {
 
     @Test
@@ -30,6 +34,21 @@ class LambdaDockerFlagsTest {
         assertEquals("1000:1000", flags.user());
         assertTrue(flags.privileged());
         assertEquals("linux/amd64", flags.platform());
+    }
+
+    @Test
+    void parsesRepeatedTmpfsMountsAndStorageOptions() {
+        LambdaDockerFlags flags = LambdaDockerFlags.parse(
+                "--tmpfs /tmp:rw,exec,size=512m --tmpfs /scratch --storage-opt size=1g --storage-opt key=value");
+
+        assertEquals(List.of("/tmp:rw,exec,size=512m", "/scratch"), flags.tmpfs());
+        assertEquals(Map.of("size", "1g", "key", "value"), flags.storageOpts());
+    }
+
+    @Test
+    void rejectsStorageOptionWithoutKeyValuePair() {
+        assertThrows(IllegalArgumentException.class, () -> LambdaDockerFlags.parse("--storage-opt size"));
+        assertThrows(IllegalArgumentException.class, () -> LambdaDockerFlags.parse("--storage-opt =1g"));
     }
 
     @Test

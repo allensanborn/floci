@@ -106,7 +106,7 @@ class ApiGatewayOpenApiParameterRefImportIntegrationTest {
                 .body("message", containsString("#/components/parameters/Missing"));
 
         given()
-                .when().get("/restapis")
+                .when().get("/restapis?limit=500")
                 .then()
                 .statusCode(200)
                 .body("item.name", not(hasItem("MissingParameterRefAPI")));
@@ -180,6 +180,57 @@ class ApiGatewayOpenApiParameterRefImportIntegrationTest {
     }
 
     @Test
+    void importSkipsSwagger2BodyAndFormDataParameterReferencesSharedByAPath() {
+        String spec = """
+                swagger: "2.0"
+                info:
+                  title: Swagger2PathBodyParameterRefAPI
+                  version: "1.0"
+                paths:
+                  /items:
+                    parameters:
+                      - $ref: '#/parameters/Body'
+                      - $ref: '#/parameters/Form'
+                      - $ref: '#/parameters/Limit'
+                    get:
+                      responses:
+                        "200": { description: ok }
+                    post:
+                      responses:
+                        "200": { description: ok }
+                parameters:
+                  Body: { name: body, in: body, schema: { type: object } }
+                  Form: { name: note, in: formData, type: string }
+                  Limit: { name: limit, in: query, type: integer }
+                """;
+
+        assertImportedRequestParameters(spec, "/items", "GET", Map.of("method.request.querystring.limit", false));
+        assertImportedRequestParameters(spec, "/items", "POST", Map.of("method.request.querystring.limit", false));
+    }
+
+    @Test
+    void importDeclaresNoVariableForALoneGreedyMarkerOrAGreedyPartBeforeTheEnd() {
+        String spec = """
+                openapi: 3.0.0
+                info:
+                  title: UnnamedGreedyAPI
+                  version: "1.0"
+                paths:
+                  /items/{+}:
+                    get:
+                      responses:
+                        "200": { description: ok }
+                  /files/{rest+}/{id}:
+                    get:
+                      responses:
+                        "200": { description: ok }
+                """;
+
+        assertImportedRequestParameters(spec, "/items/{+}", "GET", null);
+        assertImportedRequestParameters(spec, "/files/{rest+}/{id}", "GET", Map.of("method.request.path.id", true));
+    }
+
+    @Test
     void importFollowsAComponentParameterThatIsItselfAReference() {
         String spec = """
                 openapi: "3.0.1"
@@ -232,7 +283,7 @@ class ApiGatewayOpenApiParameterRefImportIntegrationTest {
                 .body("message", containsString("#/components/parameters/Loop"));
 
         given()
-                .when().get("/restapis")
+                .when().get("/restapis?limit=500")
                 .then()
                 .statusCode(200)
                 .body("item.name", not(hasItem("CyclicParameterRefAPI")));

@@ -87,8 +87,9 @@ jobs:
   aws-data:
     name: Vendored AWS data in sync
     runs-on: ubuntu-latest
-    # The IAM request-resources check alone takes about four and a half minutes.
-    timeout-minutes: 10
+    # Nearly all of the job's time is the IAM request-resources check, which grows with each namespace
+    # the generated table reads; the limit leaves room for that growth.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -108,7 +109,7 @@ jobs:
 
       - name: Check IAM condition key request members
         run: make iam-condition-keys-check
-      - name: Check S3 Control tag condition request members
+      - name: Check the S3 s3:ResourceAccount action table
         run: make s3control-tag-condition-keys-check
 
       - name: Check request condition key members
@@ -140,12 +141,12 @@ jobs:
         run: make cfn-property-types-check
 
       # Also offline: the service-linked role table is checked against the vendored managed
-      # policy documents in the repository, never against AWS. The half that comes from a
-      # recorded create cannot be re-derived without the snapshot, which is why every row in
-      # the table carries the source it rests on.
+      # policy documents and documentation pages in the repository, never against AWS. The half
+      # that comes from a recorded create cannot be re-derived without the snapshot, which is why
+      # every row in the table carries the source it rests on.
       - name: Run the service-linked role generator tests
         run: make slr-test
 
-      - name: Check the service-linked role table against the vendored policy documents
+      - name: Check the service-linked role table against the vendored policy documents and documentation
         run: make slr-check
 

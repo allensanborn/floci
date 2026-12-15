@@ -1,12 +1,16 @@
 package io.floci.aws.services.cloudformation;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.cloudformation.model.Stack;
 import io.floci.aws.services.ec2.Ec2Service;
+import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.testing.CfnStackWaits;
+import io.floci.aws.testing.CfnTestStack;
+import io.floci.aws.testing.EcrRegistryWarmup;
+import io.floci.aws.testing.KmsTestKeys;
 import io.floci.aws.testing.LambdaCodeFixtures;
 import io.floci.aws.testing.MutableClock;
+import io.floci.aws.testing.PartitionCleanup;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.path.xml.XmlPath;
@@ -16,7 +20,14 @@ import jakarta.inject.Inject;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.cloudformation.CloudFormationClient;
+import software.amazon.awssdk.services.s3.S3Client;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
 import java.util.List;
@@ -27,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static io.floci.aws.testing.CfnStackWaits.awaitStackDeleted;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
@@ -38,6 +50,7 @@ import static org.hamcrest.Matchers.matchesRegex;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.oneOf;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -53,13 +66,23 @@ class CloudFormationIntegrationTest {
     private static final String SM_CONTENT_TYPE = "application/x-amz-json-1.1";
     private static final String COGNITO_CONTENT_TYPE = "application/x-amz-json-1.1";
     private static final String TAGGING_CONTENT_TYPE = "application/x-amz-json-1.1";
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final ObjectMapper OBJECT_MAPPER = JacksonConfig.jsonMapper();
 
     @Inject
     MutableClock clock;
 
     @Inject
     CloudFormationService cloudFormationService;
+
+    @Inject
+    KmsService kmsService;
+
+    @RegisterExtension
+    @Order(1) // Run resource cleanup after the stack fixture's deletion attempt.
+    final PartitionCleanup cleanup = new PartitionCleanup();
+
+    @RegisterExtension
+    final CfnTestStack deletionStack = new CfnTestStack("cfn-delete-regression");
 
     @BeforeAll
     static void configureRestAssured() {
@@ -69,46 +92,6 @@ class CloudFormationIntegrationTest {
     @BeforeEach
     void resetClock() {
         clock.reset();
-    }
-
-    /**
-     * DeleteStack answers before the stack is gone: the deletion runs on an executor. Waits until
-     * DescribeStacks reports DELETE_COMPLETE or no longer knows the stack, and fails on DELETE_FAILED
-     * or after ten seconds, so a test can assert on the deleted resources afterwards.
-     */
-    private static void awaitStackDeleted(String stackNameOrArn) {
-        awaitStackStatus(stackNameOrArn, "DELETE_COMPLETE");
-    }
-
-    private static void awaitStackStatus(String stackNameOrArn, String expectedStatus) {
-        long deadline = System.currentTimeMillis() + 10_000;
-        String statusXml = "";
-        while (System.currentTimeMillis() < deadline) {
-            statusXml = given()
-                .contentType("application/x-www-form-urlencoded")
-                .formParam("Action", "DescribeStacks")
-                .formParam("StackName", stackNameOrArn)
-            .when()
-                .post("/")
-            .then()
-                .extract().body().asString();
-            if ("DELETE_COMPLETE".equals(expectedStatus)) {
-                assertThat(statusXml, not(containsString("<StackStatus>DELETE_FAILED</StackStatus>")));
-                if (statusXml.contains("<StackStatus>DELETE_COMPLETE</StackStatus>")
-                        || statusXml.contains("does not exist")) {
-                    return;
-                }
-            } else if (statusXml.contains("<StackStatus>" + expectedStatus + "</StackStatus>")) {
-                return;
-            }
-            try {
-                Thread.sleep(50);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new AssertionError("Interrupted while waiting for stack " + stackNameOrArn + " to reach " + expectedStatus, e);
-            }
-        }
-        assertThat(statusXml, containsString("<StackStatus>" + expectedStatus + "</StackStatus>"));
     }
 
     private static String firstPhysicalResourceId(String xml) {
@@ -183,7 +166,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus("test-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("test-stack", "CREATE_COMPLETE");
         // 2. Verify S3 Bucket exists
         given()
             .header("Host", "cf-test-bucket.localhost")
@@ -374,7 +357,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200)
             .body(containsString("<StackId>"));
-        awaitStackStatus("cfn-cors-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-cors-stack", "CREATE_COMPLETE");
 
         // The bucket's ?cors subresource should reflect the CloudFormation CorsConfiguration.
         given()
@@ -426,7 +409,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200)
             .body(containsString("<StackId>"));
-        awaitStackStatus("cfn-cors-blank-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-cors-blank-stack", "CREATE_COMPLETE");
 
         // A blank list entry must be skipped rather than emitted as an empty (invalid) element.
         given()
@@ -504,7 +487,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
 
         given()
         .when()
@@ -523,7 +506,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
 
         given()
         .when()
@@ -543,7 +526,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
 
         given()
         .when()
@@ -581,7 +564,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200)
             .body(containsString("<StackId>"));
-        awaitStackStatus("cfn-versioning-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-versioning-stack", "CREATE_COMPLETE");
 
         // The bucket's ?versioning subresource should reflect the CloudFormation VersioningConfiguration.
         given()
@@ -616,7 +599,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus("cfn-versioning-unset-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-versioning-unset-stack", "CREATE_COMPLETE");
 
         // No VersioningConfiguration in the template → versioning must stay unset (no <Status> element),
         // matching real AWS behavior for a bucket that was never versioned.
@@ -672,7 +655,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
 
         given()
         .when()
@@ -691,7 +674,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
 
         given()
         .when()
@@ -752,7 +735,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus("cfn-s3code-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-s3code-stack", "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -801,7 +784,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus("cfn-nocode-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-nocode-stack", "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -849,7 +832,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String createdResourceXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
@@ -882,7 +865,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
         String updatedResourceXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
@@ -941,7 +924,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200)
             .body(containsString("<StackId>"));
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
 
         String createdResourceXml = given()
             .contentType("application/x-www-form-urlencoded")
@@ -966,7 +949,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200)
             .body(containsString("<StackId>"));
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -1059,7 +1042,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String createdResourceXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
@@ -1082,7 +1065,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
         String updatedResourceXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
@@ -1138,7 +1121,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
         .when()
             .get("/2017-03-31/tags/" + functionArn)
@@ -1182,7 +1165,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
         given()
         .when()
             .get("/2017-03-31/tags/" + functionArn)
@@ -1238,7 +1221,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "UpdateStack")
@@ -1250,7 +1233,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus(stackName, "UPDATE_ROLLBACK_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_ROLLBACK_COMPLETE");
 
         given()
             .header("X-Amz-Target", "AmazonSSM.GetParameter")
@@ -1297,7 +1280,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "UpdateStack")
@@ -1309,7 +1292,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus(stackName, "UPDATE_ROLLBACK_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_ROLLBACK_COMPLETE");
 
         given()
         .when()
@@ -1415,7 +1398,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "UpdateStack")
@@ -1426,7 +1409,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
         String updatedResourceXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
@@ -1488,7 +1471,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
         .when()
             .get("/2015-03-31/functions/" + functionName)
@@ -1507,7 +1490,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
         String resourceXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
@@ -1566,7 +1549,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus(stackName, "ROLLBACK_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "ROLLBACK_COMPLETE");
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -1641,7 +1624,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200)
             .body(containsString("<StackId>"));
-        awaitStackStatus("cfn-kms-override-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-kms-override-stack", "CREATE_COMPLETE");
 
         given()
             .contentType("application/x-amz-json-1.1")
@@ -1700,7 +1683,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus("cfn-http-api-override-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-http-api-override-stack", "CREATE_COMPLETE");
 
         // Infrastructure tools resend the full tag set, override included, on every update.
         given()
@@ -1712,7 +1695,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus("cfn-http-api-override-stack", "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-http-api-override-stack", "UPDATE_COMPLETE");
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -1743,7 +1726,7 @@ class CloudFormationIntegrationTest {
             .post("/")
         .then()
             .statusCode(200);
-        awaitStackStatus("cfn-http-api-override-stack", "UPDATE_ROLLBACK_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-http-api-override-stack", "UPDATE_ROLLBACK_COMPLETE");
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -1799,7 +1782,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus("cfn-env-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-env-stack", "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -1850,7 +1833,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200)
             .body(containsString("<StackId>"));
-        awaitStackStatus("cfn-image-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-image-stack", "CREATE_COMPLETE");
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -1897,7 +1880,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus("cfn-zipfile-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-zipfile-stack", "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -1948,7 +1931,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus("cfn-inline-zipfile-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-inline-zipfile-stack", "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -2004,7 +1987,8 @@ class CloudFormationIntegrationTest {
                                     ],
                                     "Projection": {"ProjectionType": "KEYS_ONLY"}
                                 }
-                            ]
+                            ],
+                            "BillingMode": "PAY_PER_REQUEST"
                         }
                     }
                 }
@@ -2218,67 +2202,21 @@ class CloudFormationIntegrationTest {
     }
 
     @Test
-    void describeDeletedStackEvents_byArn_returnsDeleteCompleteEvents() throws Exception {
-        String template = """
-            {
-              "Resources": {
-                "MyBucket": {
-                  "Type": "AWS::S3::Bucket",
-                  "Properties": {
-                    "BucketName": "deleted-arn-events-test-bucket"
-                  }
-                }
-              }
-            }
-            """;
+    void describeDeletedStackEvents_byArn_returnsDeleteCompleteEvents() {
+        String stackArn = createAndDeleteStack("deleted-arn-events-stack", "deleted-arn-events-test-bucket");
 
-        String createResponse = given()
+        given()
             .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "CreateStack")
-            .formParam("StackName", "deleted-arn-events-stack")
-            .formParam("TemplateBody", template)
+            .formParam("Action", "DescribeStackEvents")
+            .formParam("StackName", stackArn)
         .when()
             .post("/")
         .then()
             .statusCode(200)
-            .body(containsString("<StackId>"))
-            .extract().asString();
-        CfnStackWaits.awaitStatus("deleted-arn-events-stack", "CREATE_COMPLETE");
-
-        String stackArn = createResponse.substring(
-                createResponse.indexOf("<StackId>") + "<StackId>".length(),
-                createResponse.indexOf("</StackId>"));
-
-        given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "DeleteStack")
-            .formParam("StackName", "deleted-arn-events-stack")
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200);
-
-        String deletedEventsXml = null;
-        long deadline = System.currentTimeMillis() + 10_000;
-        while (System.currentTimeMillis() < deadline) {
-            deletedEventsXml = given()
-                .contentType("application/x-www-form-urlencoded")
-                .formParam("Action", "DescribeStackEvents")
-                .formParam("StackName", stackArn)
-            .when()
-                .post("/")
-            .then()
-                .statusCode(200)
-                .extract().asString();
-
-            if (deletedEventsXml.contains("<ResourceStatus>DELETE_COMPLETE</ResourceStatus>")) {
-                break;
-            }
-            Thread.sleep(200);
-        }
-
-        assertThat(deletedEventsXml, containsString("<StackId>" + stackArn + "</StackId>"));
-        assertThat(deletedEventsXml, containsString("<ResourceStatus>DELETE_COMPLETE</ResourceStatus>"));
+            .body("DescribeStackEventsResponse.DescribeStackEventsResult.StackEvents.member"
+                    + ".find { it.ResourceType.text() == 'AWS::CloudFormation::Stack'"
+                    + " && it.ResourceStatus.text() == 'DELETE_COMPLETE' }?.StackId?.text()",
+                    equalTo(stackArn));
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -2301,102 +2239,42 @@ class CloudFormationIntegrationTest {
             .body(containsString("does not exist"));
     }
 
-    // Regression: issue #1539. Deleting a stack that owns a NON-EMPTY S3 bucket must leave the
-    // stack in DELETE_FAILED (S3 refuses to delete a non-empty bucket) and keep the bucket — it
-    // must not silently report DELETE_COMPLETE while the bucket and its objects still exist.
+    // Regression for #1539: a failed stack deletion must preserve the bucket and its contents.
     @Test
     void deleteStack_withNonEmptyS3Bucket_failsAndKeepsBucket() throws Exception {
-        String bucket = "cfn-nonempty-delete-test-bucket";
+        String bucket = deletionStack.name() + "-bucket";
         String template = """
-            {
-              "Resources": {
-                "MyBucket": {
-                  "Type": "AWS::S3::Bucket",
-                  "Properties": {
-                    "BucketName": "%s"
+                {
+                  "Resources": {
+                    "MyBucket": {
+                      "Type": "AWS::S3::Bucket",
+                      "Properties": { "BucketName": "%s" }
+                    }
                   }
                 }
-              }
-            }
-            """.formatted(bucket);
+                """.formatted(bucket);
+        String stackId = deletionStack.create(template).stackId();
+        cleanup.register(() -> given().header("Host", bucket + ".localhost")
+                .delete("/").then().statusCode(oneOf(204, 404)));
+        CloudFormationClient cfn = deletionStack.client(CloudFormationClient.builder());
+        S3Client s3 = deletionStack.client(S3Client.builder().forcePathStyle(true));
+        String key = "object.txt";
+        String content = "hello floci 1539";
+        try (AutoCloseable objectCleanup = () -> s3.deleteObject(request -> request.bucket(bucket).key(key))) {
+            s3.putObject(request -> request.bucket(bucket).key(key), RequestBody.fromString(content));
+            cfn.deleteStack(request -> request.stackName(stackId));
+            CfnStackWaits.awaitStatus(cfn, stackId, "DELETE_FAILED");
 
-        given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "CreateStack")
-            .formParam("StackName", "cfn-nonempty-delete-stack")
-            .formParam("TemplateBody", template)
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200)
-            .body(containsString("<StackId>"));
-        CfnStackWaits.awaitStatus("cfn-nonempty-delete-stack", "CREATE_COMPLETE");
-
-        // The managed bucket exists.
-        given()
-            .header("Host", bucket + ".localhost")
-        .when()
-            .get("/")
-        .then()
-            .statusCode(200);
-
-        // Put an object so the bucket is non-empty.
-        given()
-            .contentType("text/plain")
-            .body("hello floci 1539")
-        .when()
-            .put("/" + bucket + "/object.txt")
-        .then()
-            .statusCode(200);
-
-        given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "DeleteStack")
-            .formParam("StackName", "cfn-nonempty-delete-stack")
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200);
-
-        // The stack must settle into DELETE_FAILED — never DELETE_COMPLETE.
-        String statusXml = null;
-        long deadline = System.currentTimeMillis() + 10_000;
-        while (System.currentTimeMillis() < deadline) {
-            statusXml = given()
-                .contentType("application/x-www-form-urlencoded")
-                .formParam("Action", "DescribeStacks")
-                .formParam("StackName", "cfn-nonempty-delete-stack")
-            .when()
-                .post("/")
-            .then()
-                .statusCode(200)
-                .extract().asString();
-
-            if (statusXml.contains("<StackStatus>DELETE_FAILED</StackStatus>")
-                    || statusXml.contains("<StackStatus>DELETE_COMPLETE</StackStatus>")) {
-                break;
-            }
-            Thread.sleep(200);
+            assertEquals(content, s3.getObjectAsBytes(request -> request.bucket(bucket).key(key)).asUtf8String());
         }
-
-        assertThat(statusXml, containsString("<StackStatus>DELETE_FAILED</StackStatus>"));
-        assertThat(statusXml, not(containsString("<StackStatus>DELETE_COMPLETE</StackStatus>")));
-
-        // The managed bucket must still exist after the failed delete.
-        given()
-            .header("Host", bucket + ".localhost")
-        .when()
-            .get("/")
-        .then()
-            .statusCode(200);
     }
 
     // Regression: issue #1668. Deleting a stack that owns an AWS::SecretsManager::Secret which
     // no longer exists (e.g. dropped by a persistent-state restore) must reach DELETE_COMPLETE,
     // not DELETE_FAILED. A missing secret is already gone — AWS treats it as deleted.
     @Test
-    void deleteStack_withAlreadyDeletedSecret_reachesDeleteComplete() throws Exception {
-        String secretName = "cfn-1668-already-deleted-secret";
+    void deleteStack_withAlreadyDeletedSecret_reachesDeleteComplete() {
+        String secretName = deletionStack.name() + "-secret";
         String template = """
             {
               "Resources": {
@@ -2411,33 +2289,7 @@ class CloudFormationIntegrationTest {
             }
             """.formatted(secretName);
 
-        given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "CreateStack")
-            .formParam("StackName", "cfn-1668-delete-stack")
-            .formParam("TemplateBody", template)
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200)
-            .body(containsString("<StackId>"));
-
-        // Wait for CREATE_COMPLETE before deleting the secret out of band.
-        long createDeadline = System.currentTimeMillis() + 10_000;
-        String createStatus = "";
-        while (System.currentTimeMillis() < createDeadline) {
-            String xml = given()
-                .contentType("application/x-www-form-urlencoded")
-                .formParam("Action", "DescribeStacks")
-                .formParam("StackName", "cfn-1668-delete-stack")
-            .when().post("/").then().statusCode(200).extract().asString();
-            if (xml.contains("<StackStatus>CREATE_COMPLETE</StackStatus>")) {
-                createStatus = "CREATE_COMPLETE";
-                break;
-            }
-            Thread.sleep(200);
-        }
-        assertEquals("CREATE_COMPLETE", createStatus, "Stack did not reach CREATE_COMPLETE within timeout");
+        String stackId = deletionStack.create(template).stackId();
 
         // Simulate a persistent-state restore dropping the secret while the stack still tracks it.
         given()
@@ -2449,74 +2301,32 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "DeleteStack")
-            .formParam("StackName", "cfn-1668-delete-stack")
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200);
-
-        awaitStackDeleted("cfn-1668-delete-stack");
+        CfnStackWaits.deleteStackAndVerifyStatus(deletionStack.name(), stackId, null);
     }
 
     // Regression: issue #1966. A resource removed outside CloudFormation must be treated as
     // already deleted, even when its provisioner does not have a resource-specific safe delete.
     @Test
-    void deleteStack_withAlreadyDeletedApiGatewayRestApi_reachesDeleteComplete() throws Exception {
-        String stackName = "cfn-1966-missing-rest-api";
+    void deleteStack_withAlreadyDeletedApiGatewayRestApi_reachesDeleteComplete() {
         String template = """
             {
               "Resources": {
                 "RestApi": {
                   "Type": "AWS::ApiGateway::RestApi",
                   "Properties": {
-                    "Name": "cfn-1966-missing-rest-api"
+                    "Name": "%s"
                   }
                 }
               }
             }
-            """;
+            """.formatted(deletionStack.name() + "-api");
 
-        String createResponse = given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "CreateStack")
-            .formParam("StackName", stackName)
-            .formParam("TemplateBody", template)
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200)
-            .body(containsString("<StackId>"))
-            .extract().asString();
-        String stackArn = createResponse.substring(
-                createResponse.indexOf("<StackId>") + "<StackId>".length(), createResponse.indexOf("</StackId>"));
-
-        boolean created = false;
-        long createDeadline = System.currentTimeMillis() + 10_000;
-        while (System.currentTimeMillis() < createDeadline) {
-            String statusXml = given()
-                .contentType("application/x-www-form-urlencoded")
-                .formParam("Action", "DescribeStacks")
-                .formParam("StackName", stackArn)
-            .when()
-                .post("/")
-            .then()
-                .statusCode(200)
-            .extract().asString();
-            if (statusXml.contains("<StackStatus>CREATE_COMPLETE</StackStatus>")) {
-                created = true;
-                break;
-            }
-            Thread.sleep(200);
-        }
-        assertThat("Stack did not reach CREATE_COMPLETE within timeout", created, equalTo(true));
+        String stackId = deletionStack.create(template).stackId();
 
         String resourcesXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
-            .formParam("StackName", stackArn)
+            .formParam("StackName", stackId)
         .when()
             .post("/")
         .then()
@@ -2532,78 +2342,23 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(202);
 
-        given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "DeleteStack")
-            .formParam("StackName", stackName)
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200);
-
-        awaitStackDeleted(stackArn);
+        CfnStackWaits.deleteStackAndVerifyStatus(deletionStack.name(), stackId, null);
     }
 
     @Test
-    void describeDeletedStack_byArn_expiresAfterRetentionWindow() throws Exception {
-        String template = """
-            {
-              "Resources": {
-                "MyBucket": {
-                  "Type": "AWS::S3::Bucket",
-                  "Properties": {
-                    "BucketName": "deleted-arn-expiry-test-bucket"
-                  }
-                }
-              }
-            }
-            """;
-
-        String createResponse = given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "CreateStack")
-            .formParam("StackName", "deleted-arn-expiry-stack")
-            .formParam("TemplateBody", template)
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200)
-            .body(containsString("<StackId>"))
-            .extract().asString();
-        CfnStackWaits.awaitStatus("deleted-arn-expiry-stack", "CREATE_COMPLETE");
-
-        String stackArn = createResponse.substring(
-                createResponse.indexOf("<StackId>") + "<StackId>".length(),
-                createResponse.indexOf("</StackId>"));
-
-        given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "DeleteStack")
-            .formParam("StackName", "deleted-arn-expiry-stack")
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200);
-
-        long readyDeadline = System.currentTimeMillis() + 10_000;
-        while (System.currentTimeMillis() < readyDeadline) {
-            String deletedEventsXml = given()
-                .contentType("application/x-www-form-urlencoded")
-                .formParam("Action", "DescribeStackEvents")
-                .formParam("StackName", stackArn)
-            .when()
-                .post("/")
-            .then()
-                .statusCode(200)
-                .extract().asString();
-
-            if (deletedEventsXml.contains("<ResourceStatus>DELETE_COMPLETE</ResourceStatus>")) {
-                break;
-            }
-            Thread.sleep(200);
+    void describeDeletedStack_byArn_expiresAfterRetentionWindow() {
+        String stackArn = createAndDeleteStack("deleted-arn-expiry-stack", "deleted-arn-expiry-test-bucket");
+        List<String> resourceActions = List.of("ListStackResources", "DescribeStackResources", "DescribeStackResource");
+        for (String action : resourceActions) {
+            readStackResources(action, stackArn).statusCode(200).body(containsString("DELETE_COMPLETE"));
         }
 
         clock.advance(Duration.ofSeconds(31));
+
+        for (String action : resourceActions) {
+            readStackResources(action, stackArn).statusCode(400).body(containsString("ValidationError"))
+                    .body(containsString("Stack with id " + stackArn + " does not exist"));
+        }
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -2626,8 +2381,17 @@ class CloudFormationIntegrationTest {
             .body(containsString("does not exist"));
     }
 
+    private static ValidatableResponse readStackResources(String action, String stackArn) {
+        RequestSpecification request = given().contentType("application/x-www-form-urlencoded")
+                .formParam("Action", action).formParam("StackName", stackArn);
+        if ("DescribeStackResource".equals(action)) {
+            request.formParam("LogicalResourceId", "MyBucket");
+        }
+        return request.post("/").then();
+    }
+
     @Test
-    void describeDeletedStack_byArn_reportsItsDeletionTime() throws Exception {
+    void describeDeletedStack_byArn_reportsItsDeletionTime() {
         String stackArn = createAndDeleteStack("deleted-deletion-time-stack",
                 "deleted-deletion-time-test-bucket");
 
@@ -2682,7 +2446,7 @@ class CloudFormationIntegrationTest {
     }
 
     @Test
-    void listStacks_includesADeletedStackAsDeleteComplete() throws Exception {
+    void listStacks_includesADeletedStackAsDeleteComplete() {
         String stackArn = createAndDeleteStack("listed-deleted-stack",
                 "listed-deleted-test-bucket");
 
@@ -2694,7 +2458,7 @@ class CloudFormationIntegrationTest {
     }
 
     @Test
-    void listStacks_filteredToDeleteComplete_returnsTheDeletedStackAndNoLiveOne() throws Exception {
+    void listStacks_filteredToDeleteComplete_returnsTheDeletedStackAndNoLiveOne() {
         String stackArn = createAndDeleteStack("listed-filtered-deleted-stack",
                 "listed-filtered-deleted-test-bucket");
 
@@ -2705,7 +2469,7 @@ class CloudFormationIntegrationTest {
     }
 
     @Test
-    void listStacks_afterTheRetentionWindow_dropsTheDeletedStack() throws Exception {
+    void listStacks_afterTheRetentionWindow_dropsTheDeletedStack() {
         String stackArn = createAndDeleteStack("listed-expiring-deleted-stack",
                 "listed-expiring-deleted-test-bucket");
 
@@ -2716,12 +2480,8 @@ class CloudFormationIntegrationTest {
         assertThat(listStacksXml(null), not(containsString("<StackId>" + stackArn + "</StackId>")));
     }
 
-    /**
-     * Creates a single-bucket stack, deletes it, and answers its stack ARN once the delete has
-     * reached DELETE_COMPLETE. DeleteStack hands the work to a background executor, so the
-     * DELETE_COMPLETE event is what says the retained record is in place.
-     */
-    private String createAndDeleteStack(String stackName, String bucketName) throws Exception {
+    /** Returns the stack ID after deletion has removed the stack from lookups by name. */
+    private String createAndDeleteStack(String stackName, String bucketName) {
         String template = """
             {
               "Resources": {
@@ -2750,33 +2510,8 @@ class CloudFormationIntegrationTest {
                 createResponse.indexOf("<StackId>") + "<StackId>".length(),
                 createResponse.indexOf("</StackId>"));
 
-        given()
-            .contentType("application/x-www-form-urlencoded")
-            .formParam("Action", "DeleteStack")
-            .formParam("StackName", stackName)
-        .when()
-            .post("/")
-        .then()
-            .statusCode(200);
-
-        long deadline = System.currentTimeMillis() + 10_000;
-        while (System.currentTimeMillis() < deadline) {
-            String events = given()
-                .contentType("application/x-www-form-urlencoded")
-                .formParam("Action", "DescribeStackEvents")
-                .formParam("StackName", stackArn)
-            .when()
-                .post("/")
-            .then()
-                .statusCode(200)
-                .extract().asString();
-
-            if (events.contains("<ResourceStatus>DELETE_COMPLETE</ResourceStatus>")) {
-                return stackArn;
-            }
-            Thread.sleep(200);
-        }
-        throw new AssertionError("stack " + stackName + " never reached DELETE_COMPLETE");
+        CfnStackWaits.deleteStack(stackName);
+        return stackArn;
     }
 
     private String listStacksXml(String statusFilter) {
@@ -2868,7 +2603,8 @@ class CloudFormationIntegrationTest {
                     ],
                     "KeySchema": [
                       {"AttributeName": "pk", "KeyType": "HASH"}
-                    ]
+                    ],
+                    "BillingMode": "PAY_PER_REQUEST"
                   }
                 },
                 "TableNameParam": {
@@ -3041,7 +2777,8 @@ class CloudFormationIntegrationTest {
                     ],
                     "KeySchema": [
                       {"AttributeName": "id", "KeyType": "HASH"}
-                    ]
+                    ],
+                    "BillingMode": "PAY_PER_REQUEST"
                   }
                 }
               }
@@ -3230,7 +2967,8 @@ class CloudFormationIntegrationTest {
                     ],
                     "KeySchema": [
                       {"AttributeName": "id", "KeyType": "HASH"}
-                    ]
+                    ],
+                    "BillingMode": "PAY_PER_REQUEST"
                   }
                 },
                 "TableB": {
@@ -3241,7 +2979,8 @@ class CloudFormationIntegrationTest {
                     ],
                     "KeySchema": [
                       {"AttributeName": "id", "KeyType": "HASH"}
-                    ]
+                    ],
+                    "BillingMode": "PAY_PER_REQUEST"
                   }
                 }
               }
@@ -3354,7 +3093,8 @@ class CloudFormationIntegrationTest {
                     ],
                     "KeySchema": [
                       {"AttributeName": "pk", "KeyType": "HASH"}
-                    ]
+                    ],
+                    "BillingMode": "PAY_PER_REQUEST"
                   }
                 },
                 "ArnParam": {
@@ -3448,7 +3188,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus("sns-auto-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("sns-auto-stack", "CREATE_COMPLETE");
         // SNS Ref returns ARN (which contains the auto-generated topic name)
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -3465,6 +3205,7 @@ class CloudFormationIntegrationTest {
 
     @Test
     void createStack_ecrAutoName_isLowercase() {
+        EcrRegistryWarmup.warm();
         // ECR repository names must be lowercase.
         // See: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-ecr-repository.html
         String template = """
@@ -3488,7 +3229,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus("ECR-Upper-Stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("ECR-Upper-Stack", "CREATE_COMPLETE");
         // ECR auto-name should be lowercase
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -3531,7 +3272,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus("gen-secret-default", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("gen-secret-default", "CREATE_COMPLETE");
         // Verify secret was created and has a generated value (default 32 chars)
         String body = given()
             .header("X-Amz-Target", "secretsmanager.GetSecretValue")
@@ -3545,7 +3286,7 @@ class CloudFormationIntegrationTest {
 
         try {
             JsonNode json = OBJECT_MAPPER.readTree(body);
-            String secretString = json.get("SecretString").asText();
+            String secretString = json.get("SecretString").asString();
             assertThat(secretString, notNullValue());
             assertThat(secretString.length(), equalTo(32));
         } catch (Exception e) {
@@ -3595,7 +3336,7 @@ class CloudFormationIntegrationTest {
 
         try {
             JsonNode json = OBJECT_MAPPER.readTree(body);
-            String secretString = json.get("SecretString").asText();
+            String secretString = json.get("SecretString").asString();
             assertThat(secretString.length(), equalTo(64));
             // No punctuation
             assertThat(secretString, not(matchesRegex(".*[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~].*")));
@@ -3648,13 +3389,13 @@ class CloudFormationIntegrationTest {
 
         try {
             JsonNode json = OBJECT_MAPPER.readTree(body);
-            String secretString = json.get("SecretString").asText();
+            String secretString = json.get("SecretString").asString();
             assertThat(secretString, notNullValue());
             // Parse the secret value as JSON
             JsonNode secretJson = OBJECT_MAPPER.readTree(secretString);
-            assertThat(secretJson.get("username").asText(), equalTo("admin"));
+            assertThat(secretJson.get("username").asString(), equalTo("admin"));
             assertThat(secretJson.has("password"), equalTo(true));
-            assertThat(secretJson.get("password").asText().length(), equalTo(20));
+            assertThat(secretJson.get("password").asString().length(), equalTo(20));
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -3756,7 +3497,7 @@ class CloudFormationIntegrationTest {
 
         try {
             JsonNode json = OBJECT_MAPPER.readTree(body);
-            String secretString = json.get("SecretString").asText();
+            String secretString = json.get("SecretString").asString();
             assertThat(secretString.length(), equalTo(16));
             assertThat(secretString, not(matchesRegex(".*[0-9].*")));
         } catch (Exception e) {
@@ -4185,7 +3926,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus("cfn-eb-fifo-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-eb-fifo-stack", "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -4579,7 +4320,8 @@ class CloudFormationIntegrationTest {
                     ],
                     "KeySchema": [
                       {"AttributeName": "pk", "KeyType": "HASH"}
-                    ]
+                    ],
+                    "BillingMode": "PAY_PER_REQUEST"
                   }
                 }
               }
@@ -4808,7 +4550,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200);
 
         // 4. Stack should reach CREATE_COMPLETE
-        awaitStackStatus("cfn-cs-arn-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-cs-arn-stack", "CREATE_COMPLETE");
     }
 
     @Test
@@ -4920,7 +4662,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus("cfn-pipe-update-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-pipe-update-stack", "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "UpdateStack")
@@ -4931,7 +4673,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus("cfn-pipe-update-stack", "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-pipe-update-stack", "UPDATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -5352,7 +5094,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         // 2. Stack must reach CREATE_COMPLETE
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -5386,7 +5128,7 @@ class CloudFormationIntegrationTest {
             .extract().body().asString();
 
         JsonNode esmList = OBJECT_MAPPER.readTree(esmJson);
-        String esmUuid = esmList.path("EventSourceMappings").get(0).path("UUID").asText();
+        String esmUuid = esmList.path("EventSourceMappings").get(0).path("UUID").asString();
 
         // github.com/floci-io/floci/issues/2848: the CloudFormation path never read
         // FunctionResponseTypes, so a CFN-provisioned mapping always came back with an empty
@@ -5394,7 +5136,7 @@ class CloudFormationIntegrationTest {
         // path already honored it.
         JsonNode responseTypes = esmList.path("EventSourceMappings").get(0).path("FunctionResponseTypes");
         assertTrue(responseTypes.isArray() && responseTypes.size() == 1
-                        && "ReportBatchItemFailures".equals(responseTypes.get(0).asText()),
+                        && "ReportBatchItemFailures".equals(responseTypes.get(0).asString()),
                 "expected FunctionResponseTypes to carry through from the template but was: " + responseTypes);
 
         // 5. Delete stack and verify ESM is gone
@@ -5476,7 +5218,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -5497,7 +5239,7 @@ class CloudFormationIntegrationTest {
         JsonNode esmList = OBJECT_MAPPER.readTree(esmJson);
         JsonNode responseTypes = esmList.path("EventSourceMappings").get(0).path("FunctionResponseTypes");
         assertTrue(responseTypes.isArray() && responseTypes.size() == 1
-                        && "ReportBatchItemFailures".equals(responseTypes.get(0).asText()),
+                        && "ReportBatchItemFailures".equals(responseTypes.get(0).asString()),
                 "expected the Fn::If-selected branch to carry through but was: " + responseTypes);
     }
 
@@ -5568,7 +5310,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         // 2. Stack must reach CREATE_COMPLETE
         String describeXml = given()
             .contentType("application/x-www-form-urlencoded")
@@ -5597,7 +5339,7 @@ class CloudFormationIntegrationTest {
         JsonNode esmList = OBJECT_MAPPER.readTree(esmJson);
         assertEquals(1, esmList.path("EventSourceMappings").size());
         JsonNode esmNode = esmList.path("EventSourceMappings").get(0);
-        String esmUuid = esmNode.path("UUID").asText();
+        String esmUuid = esmNode.path("UUID").asString();
 
         // Verify Fn::GetAtt attributes and Ref
         assertEquals(esmUuid, getAttId);
@@ -5607,20 +5349,20 @@ class CloudFormationIntegrationTest {
         // Verify Topics
         JsonNode topics = esmNode.path("Topics");
         assertTrue(topics.isArray() && topics.size() == 1);
-        assertEquals("orders-topic", topics.get(0).asText());
+        assertEquals("orders-topic", topics.get(0).asString());
 
         // Verify SelfManagedEventSource
         JsonNode smes = esmNode.path("SelfManagedEventSource");
         assertTrue(smes.isObject());
         JsonNode endpoints = smes.path("Endpoints").path("KAFKA_BOOTSTRAP_SERVERS");
         assertTrue(endpoints.isArray() && endpoints.size() == 2);
-        assertEquals("kafka-broker-1:9092", endpoints.get(0).asText());
+        assertEquals("kafka-broker-1:9092", endpoints.get(0).asString());
 
         // Verify SourceAccessConfigurations
         JsonNode accessConfigs = esmNode.path("SourceAccessConfigurations");
         assertTrue(accessConfigs.isArray() && accessConfigs.size() == 1);
-        assertEquals("SASL_SCRAM_512_AUTH", accessConfigs.get(0).path("Type").asText());
-        assertEquals("arn:aws:secretsmanager:us-east-1:000000000000:secret:kafka-auth", accessConfigs.get(0).path("URI").asText());
+        assertEquals("SASL_SCRAM_512_AUTH", accessConfigs.get(0).path("Type").asString());
+        assertEquals("arn:aws:secretsmanager:us-east-1:000000000000:secret:kafka-auth", accessConfigs.get(0).path("URI").asString());
 
         // 4. Delete stack
         given()
@@ -5693,7 +5435,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -5778,7 +5520,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "ROLLBACK_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "ROLLBACK_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
@@ -6325,7 +6067,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -6403,7 +6145,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -6740,7 +6482,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String resourcesXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
@@ -6810,7 +6552,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus("cfn-inline-subs-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-inline-subs-stack", "CREATE_COMPLETE");
         String subscriptions = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "ListSubscriptionsByTopic")
@@ -6957,7 +6699,7 @@ class CloudFormationIntegrationTest {
             .formParam("TemplateBody", template)
         .when().post("/").then().statusCode(200);
 
-        awaitStackStatus("cfn-lambda-inline-subs-stack", "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus("cfn-lambda-inline-subs-stack", "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -7297,7 +7039,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         // 2. Describe Stacks and capture outputs
         String describeXml = given()
             .contentType("application/x-www-form-urlencoded")
@@ -7423,7 +7165,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         // 2. Describe Stacks and capture outputs
         String describeXml = given()
             .contentType("application/x-www-form-urlencoded")
@@ -7748,9 +7490,9 @@ class CloudFormationIntegrationTest {
     private static final String ECS_CONTENT_TYPE = "application/x-amz-json-1.1";
     // The service's tasks must be able to start, since CloudFormation waits for them: an awsvpc
     // task gets its ENI in a subnet and security group that exist, here the default VPC's.
-    private static final String ECS_SUBNET_A = Ec2Service.defaultSubnetId("us-east-1", "a");
-    private static final String ECS_SUBNET_B = Ec2Service.defaultSubnetId("us-east-1", "b");
-    private static final String ECS_SECURITY_GROUP = Ec2Service.defaultSecurityGroupId("us-east-1");
+    private static final String ECS_SUBNET_A = Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000");
+    private static final String ECS_SUBNET_B = Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000");
+    private static final String ECS_SECURITY_GROUP = Ec2Service.defaultSecurityGroupId("us-east-1", "000000000000");
 
     private static String outputValue(String describeXml, String key) {
         return describeXml.split("<OutputKey>" + key + "</OutputKey>")[1]
@@ -7830,7 +7572,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String describeXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -7939,7 +7681,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String describeXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -8013,7 +7755,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String createXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -8037,7 +7779,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
         String updateXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -8081,7 +7823,7 @@ class CloudFormationIntegrationTest {
                     }
                   }
                 }
-                """.formatted(groupName, Ec2Service.defaultVpcId("us-east-1"));
+                """.formatted(groupName, Ec2Service.defaultVpcId("us-east-1", "000000000000"));
 
         given()
                 .formParam("Action", "CreateStack")
@@ -8213,11 +7955,11 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body("clusters", Matchers.empty());
 
-        // Task definition is deregistered (INACTIVE)
+        // Task definition is deregistered (INACTIVE); a family alone names only an ACTIVE revision
         given()
             .header("X-Amz-Target", ECS_TARGET_PREFIX + "DescribeTaskDefinition")
             .contentType(ECS_CONTENT_TYPE)
-            .body("{\"taskDefinition\": \"cfn-ecs-delete-taskdef\"}")
+            .body("{\"taskDefinition\": \"cfn-ecs-delete-taskdef:1\"}")
         .when()
             .post("/")
         .then()
@@ -8299,8 +8041,8 @@ class CloudFormationIntegrationTest {
                 "RuleRef": { "Value": { "Ref": "Rule" } }
               }
             }
-            """.formatted(Ec2Service.defaultSubnetId("us-east-1", "a"), Ec2Service.defaultSubnetId("us-east-1", "b"),
-                Ec2Service.defaultVpcId("us-east-1"));
+            """.formatted(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000"),
+                Ec2Service.defaultVpcId("us-east-1", "000000000000"));
 
         String stackName = "cfn-elbv2-stack";
 
@@ -8315,7 +8057,7 @@ class CloudFormationIntegrationTest {
             .statusCode(200)
             .body(containsString("<StackId>"));
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String describeXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -8403,8 +8145,8 @@ class CloudFormationIntegrationTest {
     @Test
     void updateStack_elbV2Listener_modifiesPort() {
         String stackName = "cfn-elbv2-update-stack";
-        String subnetA = Ec2Service.defaultSubnetId("us-east-1", "a");
-        String subnetB = Ec2Service.defaultSubnetId("us-east-1", "b");
+        String subnetA = Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000");
+        String subnetB = Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000");
         String template = """
             {
               "Resources": {
@@ -8528,7 +8270,7 @@ class CloudFormationIntegrationTest {
                 }
               }
             }
-            """.formatted(Ec2Service.defaultSubnetId("us-east-1", "a"), Ec2Service.defaultSubnetId("us-east-1", "b"));
+            """.formatted(Ec2Service.defaultSubnetId("us-east-1", "a", "000000000000"), Ec2Service.defaultSubnetId("us-east-1", "b", "000000000000"));
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -9124,7 +8866,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String createXml = apigwv2DescribeStacks(stackName);
         String apiId = apigwOutputValue(createXml, "ApiId");
         String authorizerId = apigwOutputValue(createXml, "AuthorizerId");
@@ -9239,7 +8981,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String resourcesXml = given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStackResources")
@@ -9385,7 +9127,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String createXml = apigwv2DescribeStacks(stackName);
         String apiId = apigwOutputValue(createXml, "ApiId");
 
@@ -9492,7 +9234,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String createXml = apigwv2DescribeStacks(stackName);
         String apiId = apigwOutputValue(createXml, "ApiId");
 
@@ -9720,7 +9462,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String createXml = apigwv2DescribeStacks(stackName);
         String apiId = apigwOutputValue(createXml, "ApiId");
 
@@ -9807,7 +9549,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         String apiId = apigwOutputValue(apigwv2DescribeStacks(stackName), "ApiId");
 
         getRoutes(apiId).body("Items.size()", equalTo(2))
@@ -9958,7 +9700,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         // Update the definition; the StateMachineName is unchanged, so this is an in-place update.
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -9970,7 +9712,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "UPDATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_COMPLETE");
         // The stack update succeeded (no UPDATE_ROLLBACK), and the ARN is stable across the update.
         String describeXml = given()
             .contentType("application/x-www-form-urlencoded")
@@ -10528,7 +10270,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "UpdateStack")
@@ -10539,7 +10281,7 @@ class CloudFormationIntegrationTest {
         .then()
             .statusCode(200);
 
-        awaitStackStatus(stackName, "UPDATE_ROLLBACK_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "UPDATE_ROLLBACK_COMPLETE");
         given()
             .contentType("application/x-www-form-urlencoded")
             .formParam("Action", "DescribeStacks")
@@ -10885,6 +10627,8 @@ class CloudFormationIntegrationTest {
     @Test
     void updateStack_stepFunctionsLoadsS3DefinitionAndMutableConfigurations() {
         String suffix = Long.toString(System.nanoTime(), 36);
+        String keyAlias = "alias/cfn-sfn-key-" + suffix;
+        String kmsKey = KmsTestKeys.aliasedKey(kmsService, cleanup, keyAlias);
         String stackName = "sfn-cfn-s3-" + suffix;
         String stateMachineName = "sfn-s3-" + suffix;
         String stateMachineArn =
@@ -10945,14 +10689,14 @@ class CloudFormationIntegrationTest {
                     "TracingConfiguration": {"Enabled": true},
                     "EncryptionConfiguration": {
                       "Type": "CUSTOMER_MANAGED_KMS_KEY",
-                      "KmsKeyId": "alias/cfn-sfn-key",
+                      "KmsKeyId": "%s",
                       "KmsDataKeyReusePeriodSeconds": 120
                     }
                   }
                 }
               }
             }
-            """.formatted(stateMachineName, bucket, key);
+            """.formatted(stateMachineName, bucket, key, keyAlias);
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -10991,7 +10735,7 @@ class CloudFormationIntegrationTest {
             .body(
                     "encryptionConfiguration.type",
                     equalTo("CUSTOMER_MANAGED_KMS_KEY"))
-            .body("encryptionConfiguration.kmsKeyId", equalTo("alias/cfn-sfn-key"))
+            .body("encryptionConfiguration.kmsKeyId", equalTo(kmsKey))
             .body(
                     "encryptionConfiguration.kmsDataKeyReusePeriodSeconds",
                     equalTo(120));
@@ -11387,6 +11131,8 @@ class CloudFormationIntegrationTest {
     @Test
     void updateStack_stepFunctionsConfigurationsUpdateInPlace() {
         String suffix = Long.toString(System.nanoTime(), 36);
+        String keyAlias = "alias/cfn-sfn-config-key-" + suffix;
+        String kmsKey = KmsTestKeys.aliasedKey(kmsService, cleanup, keyAlias);
         String stackName = "sfn-config-update-" + suffix;
         String stateMachineName = "sfn-config-machine-" + suffix;
         String stateMachineArn =
@@ -11437,10 +11183,10 @@ class CloudFormationIntegrationTest {
                 """
                 {
                   "Type":"CUSTOMER_MANAGED_KMS_KEY",
-                  "KmsKeyId":"alias/cfn-sfn-key",
+                  "KmsKeyId":"%s",
                   "KmsDataKeyReusePeriodSeconds":120
                 }
-                """.strip());
+                """.formatted(keyAlias).strip());
 
         given()
             .contentType("application/x-www-form-urlencoded")
@@ -11501,7 +11247,7 @@ class CloudFormationIntegrationTest {
             .body("tracingConfiguration.enabled", equalTo(true))
             .body("encryptionConfiguration.type",
                     equalTo("CUSTOMER_MANAGED_KMS_KEY"))
-            .body("encryptionConfiguration.kmsKeyId", equalTo("alias/cfn-sfn-key"))
+            .body("encryptionConfiguration.kmsKeyId", equalTo(kmsKey))
             .body("encryptionConfiguration.kmsDataKeyReusePeriodSeconds", equalTo(120))
             .extract().jsonPath().getString("revisionId");
         assertNotEquals(initialRevision, updatedRevision);
@@ -11975,7 +11721,7 @@ class CloudFormationIntegrationTest {
             .formParam("ChangeSetName", "deploy-attempt-2")
         .when().post("/").then().statusCode(200);
 
-        awaitStackStatus(stackName, "CREATE_COMPLETE");
+        CfnStackWaits.awaitStatus(stackName, "CREATE_COMPLETE");
     }
 
     @Test

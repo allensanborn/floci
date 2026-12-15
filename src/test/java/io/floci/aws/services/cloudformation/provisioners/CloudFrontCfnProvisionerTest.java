@@ -1,27 +1,38 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.core.common.JsonNodes;
 import io.floci.aws.services.cloudformation.CloudFormationTemplateEngine;
 import io.floci.aws.services.cloudformation.model.StackResource;
 import io.floci.aws.services.cloudfront.CloudFrontService;
+import io.floci.aws.services.cloudfront.model.CacheBehavior;
 import io.floci.aws.services.cloudfront.model.CachePolicy;
 import io.floci.aws.services.cloudfront.model.CloudFrontFunction;
+import io.floci.aws.services.cloudfront.model.ConnectionGroup;
+import io.floci.aws.services.cloudfront.model.DefaultCacheBehavior;
 import io.floci.aws.services.cloudfront.model.Distribution;
 import io.floci.aws.services.cloudfront.model.DistributionConfig;
+import io.floci.aws.services.cloudfront.model.DistributionTenant;
 import io.floci.aws.services.cloudfront.model.KeyGroup;
+import io.floci.aws.services.cloudfront.model.ManagedCertificateRequest;
 import io.floci.aws.services.cloudfront.model.Origin;
 import io.floci.aws.services.cloudfront.model.OriginAccessControl;
 import io.floci.aws.services.cloudfront.model.OriginRequestPolicy;
 import io.floci.aws.services.cloudfront.model.PublicKey;
 import io.floci.aws.services.cloudfront.model.ResponseHeadersPolicy;
+import io.floci.aws.services.cloudfront.model.TenantCustomizations;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatchers;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -38,6 +49,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -59,6 +71,8 @@ class CloudFrontCfnProvisionerTest {
     private static final String PUBLIC_KEY = "AWS::CloudFront::PublicKey";
     private static final String KEY_GROUP = "AWS::CloudFront::KeyGroup";
     private static final String FUNCTION = "AWS::CloudFront::Function";
+    private static final String CONNECTION_GROUP_TYPE = "AWS::CloudFront::ConnectionGroup";
+    private static final String TENANT_TYPE = "AWS::CloudFront::DistributionTenant";
     private static final String FUNCTION_ARN = "arn:aws:cloudfront::000000000000:function/my-function";
     private static final String REGION = "us-east-1";
     private static final String ID = "5cc3b908-e619-4b99-88e5-2cf7f45965bd";
@@ -68,7 +82,7 @@ class CloudFrontCfnProvisionerTest {
 
     private final CloudFrontService cloudFront = mock(CloudFrontService.class);
     private final CloudFrontCfnProvisioner provisioner = new CloudFrontCfnProvisioner(cloudFront);
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
     private ProvisionContext ctx() {
         return ctx(null);
@@ -119,7 +133,9 @@ class CloudFrontCfnProvisionerTest {
     @Test
     void servesTheDistributionAndTheTypesItReferences() {
         assertEquals(Set.of(DISTRIBUTION, RESPONSE_HEADERS_POLICY, CACHE_POLICY, ORIGIN_REQUEST_POLICY,
-                ORIGIN_ACCESS_CONTROL, PUBLIC_KEY, KEY_GROUP, FUNCTION), provisioner.resourceTypes());
+                ORIGIN_ACCESS_CONTROL, PUBLIC_KEY, KEY_GROUP, FUNCTION, "AWS::CloudFront::ConnectionGroup",
+                "AWS::CloudFront::DistributionTenant"),
+                provisioner.resourceTypes());
     }
 
     /**
@@ -129,9 +145,18 @@ class CloudFrontCfnProvisionerTest {
     private ProvisionContext distributionCtx(String priorPhysicalId) {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolveNode(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(engine.resolveNodeOmittingNoValue(any())).thenAnswer(inv -> inv.getArgument(0));
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
-            return node == null || node.isMissingNode() || node.isNull() ? "" : node.asText();
+            return node == null || node.isMissingNode() || node.isNull() ? "" : JsonNodes.asText(node);
+        });
+        when(engine.resolveStringList(any())).thenAnswer(inv -> {
+            JsonNode node = inv.getArgument(0);
+            List<String> values = new ArrayList<>();
+            if (node != null && node.isArray()) {
+                node.forEach(item -> values.add(JsonNodes.asText(item)));
+            }
+            return values;
         });
         return new ProvisionContext(engine, REGION, "000000000000", "my-stack", priorPhysicalId);
     }
@@ -233,6 +258,88 @@ class CloudFrontCfnProvisionerTest {
     }
 
     @Test
+    void copiesTheTenantConfigTheTemplateDeclares() throws Exception {
+        when(cloudFront.createDistribution(any(), any())).thenReturn(distribution("E1DIST", "-"));
+        StackResource r = resource(DISTRIBUTION);
+
+        provisioner.provision(r, json("""
+                {"DistributionConfig": {
+                   "ConnectionMode": "tenant-only",
+                   "Origins": [{"Id": "o1", "DomainName": "origin.example.com", "OriginPath": "/{{TenantPath}}",
+                                "CustomOriginConfig": {"OriginProtocolPolicy": "https-only"}}],
+                   "DefaultCacheBehavior": {"TargetOriginId": "o1", "ViewerProtocolPolicy": "redirect-to-https"},
+                   "TenantConfig": {"ParameterDefinitions": [
+                     {"Name": "TenantPath", "Definition": {"StringSchema": {"Required": true, "Comment": "prefix"}}},
+                     {"Name": "Theme", "Definition": {"StringSchema": {"Required": false, "DefaultValue": "basic"}}}
+                   ]}
+                }}
+                """), distributionCtx(null));
+
+        ArgumentCaptor<Distribution> sent = ArgumentCaptor.forClass(Distribution.class);
+        verify(cloudFront).createDistribution(sent.capture(), any());
+        List<DistributionConfig.ParameterDefinition> definitions =
+                sent.getValue().getConfig().getTenantConfig().getParameterDefinitions();
+        assertEquals(List.of("TenantPath", "Theme"),
+                definitions.stream().map(DistributionConfig.ParameterDefinition::getName).toList());
+        DistributionConfig.StringSchema tenantPath = definitions.get(0).getDefinition().getStringSchema();
+        DistributionConfig.StringSchema theme = definitions.get(1).getDefinition().getStringSchema();
+        assertEquals(Boolean.TRUE, tenantPath.getRequired());
+        assertEquals("prefix", tenantPath.getComment());
+        assertNull(tenantPath.getDefaultValue());
+        assertEquals(Boolean.FALSE, theme.getRequired());
+        assertEquals("basic", theme.getDefaultValue());
+        assertNull(theme.getComment());
+    }
+
+    @Test
+    void copiesTheIpv6FlagAndEachBehaviorsForwardedValuesTheTemplateDeclares() throws Exception {
+        when(cloudFront.createDistribution(any(), any())).thenReturn(distribution("E1DIST", "d111.cloudfront.net"));
+        StackResource r = resource(DISTRIBUTION);
+
+        provisioner.provision(r, json("""
+                {"DistributionConfig": {
+                   "IPV6Enabled": false,
+                   "Origins": [{"Id": "o1", "DomainName": "origin.example.com",
+                                "CustomOriginConfig": {"OriginProtocolPolicy": "https-only"}}],
+                   "DefaultCacheBehavior": {"TargetOriginId": "o1", "ViewerProtocolPolicy": "redirect-to-https",
+                     "ForwardedValues": {"QueryString": true, "Headers": ["Host"],
+                       "Cookies": {"Forward": "whitelist", "WhitelistedNames": ["session"]}}},
+                   "CacheBehaviors": [{"PathPattern": "/api/*", "TargetOriginId": "o1",
+                     "ViewerProtocolPolicy": "https-only",
+                     "ForwardedValues": {"QueryString": false, "QueryStringCacheKeys": ["page"]}}]
+                }}
+                """), distributionCtx(null));
+
+        ArgumentCaptor<Distribution> sent = ArgumentCaptor.forClass(Distribution.class);
+        verify(cloudFront).createDistribution(sent.capture(), any());
+        DistributionConfig config = sent.getValue().getConfig();
+        assertFalse(config.isIPV6Enabled());
+        assertEquals(Map.of("QueryString", true, "CookiesForward", "whitelist", "CookieNames", List.of("session"),
+                "Headers", List.of("Host")), config.getDefaultCacheBehavior().getForwardedValues());
+        assertEquals(Map.of("QueryString", false, "QueryStringCacheKeys", List.of("page")),
+                config.getCacheBehaviors().getFirst().getForwardedValues());
+    }
+
+    @Test
+    void refusesIpv6EnabledOnATenantOnlyDistributionBeforeCreatingIt() throws Exception {
+        StackResource r = resource(DISTRIBUTION);
+
+        AwsException refusal = assertThrows(AwsException.class, () -> provisioner.provision(r, json("""
+                {"DistributionConfig": {
+                   "ConnectionMode": "tenant-only", "IPV6Enabled": true,
+                   "Origins": [{"Id": "o1", "DomainName": "origin.example.com",
+                                "CustomOriginConfig": {"OriginProtocolPolicy": "https-only"}}],
+                   "DefaultCacheBehavior": {"TargetOriginId": "o1", "ViewerProtocolPolicy": "redirect-to-https"}
+                }}
+                """), distributionCtx(null)));
+
+        assertEquals("InvalidArgument", refusal.getErrorCode());
+        assertEquals("You can't specify the IsIPV6Enabled field for a multi-tenant distribution.",
+                refusal.getMessage());
+        verify(cloudFront, never()).createDistribution(any(), any());
+    }
+
+    @Test
     void leavesTheConnectionModeUnsetWhenTheTemplateOmitsIt() throws Exception {
         when(cloudFront.createDistribution(any(), any())).thenReturn(distribution("E1DIST", "d111.cloudfront.net"));
         StackResource r = resource(DISTRIBUTION);
@@ -248,6 +355,9 @@ class CloudFrontCfnProvisionerTest {
         ArgumentCaptor<Distribution> sent = ArgumentCaptor.forClass(Distribution.class);
         verify(cloudFront).createDistribution(sent.capture(), any());
         assertNull(sent.getValue().getConfig().getConnectionMode());
+        assertNull(sent.getValue().getConfig().getTenantConfig());
+        assertTrue(sent.getValue().getConfig().isIPV6Enabled());
+        assertNull(sent.getValue().getConfig().getDefaultCacheBehavior().getForwardedValues());
     }
 
     /** A minimal DistributionConfig template carrying the given ViewerCertificate object, or none when null. */
@@ -335,6 +445,82 @@ class CloudFrontCfnProvisionerTest {
         assertEquals("AWS::CloudFront::Distribution origin ConnectionTimeout must be an integer, but was 'lots'",
                 e.getMessage());
         verify(cloudFront, never()).createDistribution(any(), any());
+    }
+
+    @Test
+    void aNonNumericCacheBehaviorTtlFailsTheStackInsteadOfAServerError() {
+        StackResource r = resource(DISTRIBUTION);
+
+        AwsException e = assertThrows(AwsException.class, () -> provisioner.provision(r, json("""
+                {"DistributionConfig": {
+                   "Origins": [{"Id": "o1", "DomainName": "origin.example.com"}],
+                   "DefaultCacheBehavior": {"TargetOriginId": "o1", "ViewerProtocolPolicy": "redirect-to-https",
+                                            "DefaultTTL": "a day"}
+                }}
+                """), distributionCtx(null)));
+
+        assertEquals("ValidationError", e.getErrorCode());
+        assertEquals("AWS::CloudFront::Distribution cache behavior DefaultTTL must be an integer, but was 'a day'",
+                e.getMessage());
+        verify(cloudFront, never()).createDistribution(any(), any());
+    }
+
+    @Test
+    void copiesEveryCacheBehaviorMemberTheTemplateSets() throws Exception {
+        when(cloudFront.createDistribution(any(), any())).thenReturn(distribution("E1DIST", "d111.cloudfront.net"));
+        String behavior = """
+                "TargetOriginId": "o1",
+                "ViewerProtocolPolicy": "https-only",
+                "AllowedMethods": ["GET", "HEAD", "OPTIONS"],
+                "CachedMethods": ["GET", "HEAD"],
+                "Compress": true,
+                "SmoothStreaming": true,
+                "CachePolicyId": "658327ea-f89d-4fab-a63d-7e88639e58f6",
+                "OriginRequestPolicyId": "88a5eaf4-2fd4-4709-b370-b4c650ea3fcf",
+                "FieldLevelEncryptionId": "FLE1",
+                "RealtimeLogConfigArn": "arn:aws:cloudfront::000000000000:realtime-log-config/logs",
+                "MinTTL": 1, "DefaultTTL": 2, "MaxTTL": 3,
+                "FunctionAssociations": [{"EventType": "viewer-request", "FunctionARN": "%s"}],
+                "LambdaFunctionAssociations": [{"EventType": "origin-response", "IncludeBody": true,
+                    "LambdaFunctionARN": "arn:aws:lambda:us-east-1:000000000000:function:edge:1"}]
+                """.formatted(FUNCTION_ARN);
+
+        provisioner.provision(resource(DISTRIBUTION), json("""
+                {"DistributionConfig": {
+                   "Origins": [{"Id": "o1", "DomainName": "origin.example.com"}],
+                   "DefaultCacheBehavior": {%s},
+                   "CacheBehaviors": [{"PathPattern": "/api/*", %s}]
+                }}
+                """.formatted(behavior, behavior)), distributionCtx(null));
+
+        ArgumentCaptor<Distribution> sent = ArgumentCaptor.forClass(Distribution.class);
+        verify(cloudFront).createDistribution(sent.capture(), any());
+        DefaultCacheBehavior dcb = sent.getValue().getConfig().getDefaultCacheBehavior();
+        CacheBehavior cb = sent.getValue().getConfig().getCacheBehaviors().getFirst();
+        assertEquals("658327ea-f89d-4fab-a63d-7e88639e58f6", dcb.getCachePolicyId());
+        assertEquals("658327ea-f89d-4fab-a63d-7e88639e58f6", cb.getCachePolicyId());
+        assertEquals("https-only", dcb.getViewerProtocolPolicy());
+        assertEquals(List.of("GET", "HEAD", "OPTIONS"), dcb.getAllowedMethods());
+        assertEquals(List.of("GET", "HEAD"), dcb.getCachedMethods());
+        assertTrue(dcb.isCompress());
+        assertTrue(dcb.isSmoothStreaming());
+        assertEquals("88a5eaf4-2fd4-4709-b370-b4c650ea3fcf", dcb.getOriginRequestPolicyId());
+        assertEquals("FLE1", dcb.getFieldLevelEncryptionId());
+        assertEquals("arn:aws:cloudfront::000000000000:realtime-log-config/logs", dcb.getRealtimeLogConfigArn());
+        assertEquals(1L, dcb.getMinTTL());
+        assertEquals(2L, dcb.getDefaultTTL());
+        assertEquals(3L, dcb.getMaxTTL());
+        assertEquals(List.of(Map.of("FunctionARN", FUNCTION_ARN, "EventType", "viewer-request")),
+                dcb.getFunctionAssociations());
+        assertEquals(List.of(Map.of("LambdaFunctionARN", "arn:aws:lambda:us-east-1:000000000000:function:edge:1",
+                "EventType", "origin-response", "IncludeBody", true)), dcb.getLambdaFunctionAssociations());
+        assertNull(dcb.getForwardedValues());
+        assertEquals("/api/*", cb.getPathPattern());
+        assertEquals(List.of("GET", "HEAD", "OPTIONS"), cb.getAllowedMethods());
+        assertTrue(cb.isCompress());
+        assertEquals("88a5eaf4-2fd4-4709-b370-b4c650ea3fcf", cb.getOriginRequestPolicyId());
+        assertEquals(dcb.getFunctionAssociations(), cb.getFunctionAssociations());
+        assertEquals(dcb.getLambdaFunctionAssociations(), cb.getLambdaFunctionAssociations());
     }
 
     @Test
@@ -860,7 +1046,7 @@ class CloudFrontCfnProvisionerTest {
     void deletesPublicKeyWithItsEtagAndToleratesItBeingGone() {
         when(cloudFront.getPublicKey("K36X4X2EO997HM")).thenReturn(publicKey("K36X4X2EO997HM", ETAG));
         when(cloudFront.getPublicKey("gone")).thenThrow(
-                new AwsException("NoSuchPublicKey", "The specified public key does not exist.", 404));
+                new AwsException("NoSuchPublicKey", "The specified CloudFront public key does not exist.", 404));
 
         provisioner.delete(PUBLIC_KEY, "K36X4X2EO997HM", REGION);
         provisioner.delete(PUBLIC_KEY, "gone", REGION);
@@ -1162,5 +1348,440 @@ class CloudFrontCfnProvisionerTest {
             assertNull(r.getPhysicalId());
         }
         verify(cloudFront, never()).createFunction(any());
+    }
+
+    @Test
+    void provisionsConnectionGroupWithEveryReadOnlyGetAttTheSchemaDeclares() throws Exception {
+        when(cloudFront.createConnectionGroup(any(), any(), any(), any(), any(), any()))
+                .thenAnswer(inv -> {
+                    ConnectionGroup g = new ConnectionGroup();
+                    g.setName(inv.getArgument(0, String.class));
+                    g.setAnycastIpListId(inv.getArgument(1, String.class));
+                    g.setEnabled(inv.getArgument(2, Boolean.class));
+                    g.setIpv6Enabled(inv.getArgument(3, Boolean.class));
+                    g.setViewerFallbackDistributionId(inv.getArgument(4, String.class));
+                    g.setTags(inv.getArgument(5));
+                    g.setId("cg_2yb6uj74B4PCbfhT31WFdiS");
+                    g.setArn("arn:aws:cloudfront::000000000000:connection-group/cg_2yb6uj74B4PCbfhT31WFdiS");
+                    g.setRoutingEndpoint("d111111abcdef8.cloudfront.net");
+                    g.setStatus("Deployed");
+                    g.setIsDefault(false);
+                    g.setEtag(ETAG);
+                    g.setCreatedTime(MODIFIED);
+                    g.setLastModifiedTime(MODIFIED);
+                    return g;
+                });
+
+        StackResource r = resource(CONNECTION_GROUP_TYPE);
+        provisioner.provision(r, json("""
+                {"Name": "edge-group", "Enabled": true, "Ipv6Enabled": false}
+                """), connectionCtx(null));
+
+        ArgumentCaptor<String> name = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Boolean> enabled = ArgumentCaptor.forClass(Boolean.class);
+        ArgumentCaptor<Boolean> ipv6 = ArgumentCaptor.forClass(Boolean.class);
+        verify(cloudFront).createConnectionGroup(name.capture(), any(), enabled.capture(),
+                ipv6.capture(), any(), any());
+        assertEquals("edge-group", name.getValue());
+        assertEquals(Boolean.TRUE, enabled.getValue());
+        assertEquals(Boolean.FALSE, ipv6.getValue());
+        verify(cloudFront, never()).updateConnectionGroup(any(), any(), any(), any(), any(), any());
+        assertEquals("cg_2yb6uj74B4PCbfhT31WFdiS", r.getPhysicalId());
+        assertEquals(Map.of("Id", "cg_2yb6uj74B4PCbfhT31WFdiS",
+                "Arn", "arn:aws:cloudfront::000000000000:connection-group/cg_2yb6uj74B4PCbfhT31WFdiS",
+                "RoutingEndpoint", "d111111abcdef8.cloudfront.net",
+                "Status", "Deployed",
+                "IsDefault", "false",
+                "ETag", ETAG,
+                "CreatedTime", MODIFIED.toString(),
+                "LastModifiedTime", MODIFIED.toString()), r.getAttributes());
+    }
+
+    /**
+     * The connection-group members are scalars the template may hand an intrinsic, so the context's
+     * {@code resolveOptional} answers them: an object node reads as its resolved value, as
+     * {@code Ref} and {@code Fn::Sub} names and booleans do.
+     */
+    private ProvisionContext connectionCtx(String priorPhysicalId) {
+        CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
+        when(engine.resolveNode(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(engine.resolve(any())).thenAnswer(inv -> {
+            JsonNode node = inv.getArgument(0);
+            if (node == null || node.isMissingNode() || node.isNull()) {
+                return "";
+            }
+            return node.isValueNode() ? node.asString() : "resolved-name";
+        });
+        return new ProvisionContext(engine, REGION, "000000000000", "my-stack", priorPhysicalId);
+    }
+
+    @Test
+    void aRefResolvedNameAndBooleansCreateTheGroup() throws Exception {
+        when(cloudFront.createConnectionGroup(eq("resolved-name"), any(), eq(Boolean.TRUE), any(),
+                any(), any())).thenReturn(connectionGroup("cg_new", ETAG));
+        StackResource r = resource(CONNECTION_GROUP_TYPE);
+
+        provisioner.provision(r, json("""
+                {"Name": {"Fn::Sub": "${AWS::StackName}-group"}, "Enabled": true, "Ipv6Enabled": false}
+                """), connectionCtx(null));
+
+        assertEquals("cg_new", r.getPhysicalId());
+        verify(cloudFront, never()).updateConnectionGroup(any(), any(), any(), any(), any(), any(),
+                any(), any());
+    }
+
+    private static ConnectionGroup connectionGroup(String id, String etag) {
+        ConnectionGroup g = new ConnectionGroup();
+        g.setId(id);
+        g.setEtag(etag);
+        return g;
+    }
+
+    @Test
+    void updatesConnectionGroupInPlaceWithThePriorEtagAndCarriesItsViewerFallback() throws Exception {
+        ConnectionGroup prior = connectionGroup("cg_prior", ETAG);
+        prior.setName("edge-group");
+        prior.setAnycastIpListId("aip_prior");
+        prior.setEnabled(true);
+        prior.setIpv6Enabled(true);
+        prior.setLastModifiedTime(MODIFIED);
+        when(cloudFront.getConnectionGroup("cg_prior")).thenReturn(prior);
+        when(cloudFront.updateConnectionGroup(eq("cg_prior"), eq(ETAG), eq("aip_prior"), eq(Boolean.FALSE),
+                eq(Boolean.TRUE), eq("E12X3MPWexample"), ArgumentMatchers.isNull(), any()))
+                .thenAnswer(inv -> withIdentity(prior, g -> g.setEtag(NEW_ETAG)));
+
+        StackResource r = resource(CONNECTION_GROUP_TYPE, "cg_prior", Map.of("Id", "cg_prior"));
+        provisioner.provision(r, json("""
+                {"Name": "edge-group", "Enabled": false, "ViewerFallback": {"DistributionId": "E12X3MPWexample"}}
+                """), connectionCtx("cg_prior"));
+
+        verify(cloudFront, never()).createConnectionGroup(any(), any(), any(), any(), any(), any());
+        assertEquals("cg_prior", r.getPhysicalId());
+        assertEquals(NEW_ETAG, r.getAttributes().get("ETag"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void anUpdateReconcilesTheGroupsTags() throws Exception {
+        ConnectionGroup prior = connectionGroup("cg_prior", ETAG);
+        prior.setName("edge-group");
+        prior.setArn("arn:aws:cloudfront::000000000000:connection-group/cg_prior");
+        when(cloudFront.getConnectionGroup("cg_prior")).thenReturn(prior);
+        when(cloudFront.updateConnectionGroup(eq("cg_prior"), eq(ETAG), ArgumentMatchers.isNull(),
+                ArgumentMatchers.isNull(), ArgumentMatchers.isNull(), ArgumentMatchers.isNull(),
+                ArgumentMatchers.isNull(), any())).thenReturn(prior);
+
+        StackResource r = resource(CONNECTION_GROUP_TYPE, "cg_prior", Map.of("Id", "cg_prior"));
+        provisioner.provision(r, json("""
+                {"Name": "edge-group", "Tags": [{"Key": "Env", "Value": "test"}]}
+                """), connectionCtx("cg_prior"));
+
+        ArgumentCaptor<Map<String, String>> tags =
+                ArgumentCaptor.forClass((Class<Map<String, String>>) (Class<?>) Map.class);
+        verify(cloudFront).updateConnectionGroup(eq("cg_prior"), eq(ETAG), ArgumentMatchers.isNull(),
+                ArgumentMatchers.isNull(), ArgumentMatchers.isNull(), ArgumentMatchers.isNull(),
+                ArgumentMatchers.isNull(), tags.capture());
+        assertEquals(Map.of("Env", "test"), tags.getValue());
+    }
+
+    @Test
+    void anUpdateWithAnExplicitlyNullViewerFallbackClearsIt() throws Exception {
+        ConnectionGroup prior = connectionGroup("cg_prior", ETAG);
+        prior.setName("edge-group");
+        prior.setViewerFallbackDistributionId("E12X3MPWexample");
+        when(cloudFront.getConnectionGroup("cg_prior")).thenReturn(prior);
+        when(cloudFront.updateConnectionGroup(eq("cg_prior"), eq(ETAG), ArgumentMatchers.isNull(),
+                ArgumentMatchers.isNull(), ArgumentMatchers.isNull(), ArgumentMatchers.isNull(),
+                eq(Boolean.TRUE), any())).thenReturn(prior);
+
+        StackResource r = resource(CONNECTION_GROUP_TYPE, "cg_prior", Map.of("Id", "cg_prior"));
+        provisioner.provision(r, json("""
+                {"Name": "edge-group", "ViewerFallback": null}
+                """), connectionCtx("cg_prior"));
+
+        verify(cloudFront).updateConnectionGroup(eq("cg_prior"), eq(ETAG), ArgumentMatchers.isNull(),
+                ArgumentMatchers.isNull(), ArgumentMatchers.isNull(), ArgumentMatchers.isNull(),
+                eq(Boolean.TRUE), any());
+    }
+
+    @Test
+    void aChangedNameCreatesANewGroupAndOwesTheOldOneCleanup() throws Exception {
+        ConnectionGroup prior = connectionGroup("cg_prior", ETAG);
+        prior.setName("edge-group");
+        prior.setEnabled(false);
+        when(cloudFront.getConnectionGroup("cg_prior")).thenReturn(prior);
+        ConnectionGroup created = connectionGroup("cg_new", NEW_ETAG);
+        created.setEnabled(false);
+        when(cloudFront.createConnectionGroup(eq("renamed-group"), any(), any(), any(), any(), any()))
+                .thenReturn(created);
+        when(cloudFront.getConnectionGroup("cg_new")).thenReturn(created);
+        StackResource r = resource(CONNECTION_GROUP_TYPE, "cg_prior", Map.of("Id", "cg_prior"));
+
+        provisioner.provision(r, json("""
+                {"Name": "renamed-group", "Enabled": false}
+                """), connectionCtx("cg_prior"));
+
+        verify(cloudFront, never()).updateConnectionGroup(any(), any(), any(), any(), any(), any(),
+                any(), any());
+        assertEquals("cg_new", r.getPhysicalId());
+        assertTrue(provisioner.hasReplacementUpdate(r), "the old group is owed a cleanup");
+        assertEquals("cg_prior", provisioner.updateCleanupPhysicalId(r));
+        provisioner.completeUpdate(r);
+        verify(cloudFront).deleteConnectionGroup("cg_prior", ETAG);
+    }
+
+    @Test
+    void rollingBackANameReplacementDeletesTheNewGroupAndRestoresThePriorId() throws Exception {
+        ConnectionGroup prior = connectionGroup("cg_prior", ETAG);
+        prior.setName("edge-group");
+        prior.setEnabled(false);
+        when(cloudFront.getConnectionGroup("cg_prior")).thenReturn(prior);
+        ConnectionGroup created = connectionGroup("cg_new", NEW_ETAG);
+        created.setEnabled(false);
+        when(cloudFront.createConnectionGroup(eq("renamed-group"), any(), any(), any(), any(), any()))
+                .thenReturn(created);
+        when(cloudFront.getConnectionGroup("cg_new")).thenReturn(created);
+        StackResource r = resource(CONNECTION_GROUP_TYPE, "cg_prior", Map.of("Id", "cg_prior"));
+
+        provisioner.provision(r, json("""
+                {"Name": "renamed-group", "Enabled": false}
+                """), connectionCtx("cg_prior"));
+        assertEquals("cg_new", r.getPhysicalId());
+
+        assertTrue(provisioner.rollbackUpdate(r));
+
+        verify(cloudFront).deleteConnectionGroup("cg_new", NEW_ETAG);
+        assertEquals("cg_prior", r.getPhysicalId(), "the prior id is named again");
+        assertEquals("cg_prior", r.getAttributes().get("Id"));
+    }
+
+    @Test
+    void deleteOfAnEnabledGroupDisablesItFirstAndDeletesWithTheNewEtag() {
+        ConnectionGroup group = connectionGroup(ID, ETAG);
+        group.setEnabled(true);
+        when(cloudFront.getConnectionGroup(ID)).thenReturn(group);
+        ConnectionGroup disabled = connectionGroup(ID, NEW_ETAG);
+        disabled.setEnabled(false);
+        when(cloudFront.updateConnectionGroup(ID, ETAG, null, false, null, null)).thenReturn(disabled);
+
+        provisioner.delete(CONNECTION_GROUP_TYPE, ID, REGION);
+
+        verify(cloudFront).updateConnectionGroup(ID, ETAG, null, false, null, null);
+        verify(cloudFront).deleteConnectionGroup(ID, NEW_ETAG);
+    }
+
+    @Test
+    void deleteOfADisabledGroupGoesStraightToTheService() {
+        ConnectionGroup group = connectionGroup(ID, ETAG);
+        group.setEnabled(false);
+        when(cloudFront.getConnectionGroup(ID)).thenReturn(group);
+
+        provisioner.delete(CONNECTION_GROUP_TYPE, ID, REGION);
+
+        verify(cloudFront, never()).updateConnectionGroup(any(), any(), any(), any(), any(), any());
+        verify(cloudFront).deleteConnectionGroup(ID, ETAG);
+    }
+
+    @Test
+    void deletesConnectionGroupWithItsOwnNotFoundCodeTolerated() throws Exception {
+        when(cloudFront.getConnectionGroup(ID)).thenReturn(connectionGroup(ID, ETAG));
+
+        provisioner.delete(CONNECTION_GROUP_TYPE, ID, REGION);
+        verify(cloudFront).deleteConnectionGroup(ID, ETAG);
+
+        when(cloudFront.getConnectionGroup(ID)).thenThrow(
+                new AwsException("EntityNotFound", "The connection group " + ID + " does not exist.", 404));
+        provisioner.delete(CONNECTION_GROUP_TYPE, ID, REGION);
+        verify(cloudFront, Mockito.times(1)).deleteConnectionGroup(any(), any());
+    }
+
+    private static DistributionTenant tenant(String id, String etag, String name) {
+        DistributionTenant t = new DistributionTenant();
+        t.setId(id);
+        t.setEtag(etag);
+        t.setName(name);
+        t.setArn("arn:aws:cloudfront::000000000000:distribution-tenant/" + id);
+        t.setStatus("Deployed");
+        t.setCreatedTime(MODIFIED);
+        t.setLastModifiedTime(MODIFIED);
+        return t;
+    }
+
+    @Test
+    void provisionsDistributionTenantWithEveryReadOnlyGetAttTheSchemaDeclares() throws Exception {
+        when(cloudFront.createDistributionTenant(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(tenant("dt_abc", ETAG, "acme"));
+        StackResource r = resource(TENANT_TYPE);
+
+        provisioner.provision(r, json("""
+                {"DistributionId": "EDIST", "Name": "acme", "Domains": ["acme.example.com"],
+                 "Enabled": true, "ConnectionGroupId": "cg_x",
+                 "Tags": [{"Key": "env", "Value": "test"}],
+                 "Parameters": [{"Name": "origin_path", "Value": "/acme"}],
+                 "Customizations": {"WebAcl": {"Action": "override", "Arn": "arn:acl"},
+                                    "Certificate": {"Arn": "arn:cert"},
+                                    "GeoRestrictions": {"RestrictionType": "whitelist", "Locations": ["US"]}},
+                 "ManagedCertificateRequest": {"ValidationTokenHost": "cloudfront",
+                                               "PrimaryDomainName": "acme.example.com",
+                                               "CertificateTransparencyLoggingPreference": "disabled"}}
+                """), connectionCtx(null));
+
+        ArgumentCaptor<TenantCustomizations> customizations = ArgumentCaptor.forClass(TenantCustomizations.class);
+        verify(cloudFront).createDistributionTenant(eq("EDIST"), eq("acme"), eq(List.of("acme.example.com")),
+                eq(Map.of("env", "test")), customizations.capture(), eq(Map.of("origin_path", "/acme")),
+                eq("cg_x"), eq(Boolean.TRUE), eq(new ManagedCertificateRequest("cloudfront", "acme.example.com",
+                        "disabled")));
+        assertEquals("override", customizations.getValue().getWebAclAction());
+        assertEquals("arn:acl", customizations.getValue().getWebAclArn());
+        assertEquals("arn:cert", customizations.getValue().getCertificateArn());
+        assertEquals("whitelist", customizations.getValue().getGeoRestrictionType());
+        assertEquals(List.of("US"), customizations.getValue().getGeoLocations());
+        assertEquals("dt_abc", r.getPhysicalId());
+        assertEquals(Map.of("Id", "dt_abc",
+                "Arn", "arn:aws:cloudfront::000000000000:distribution-tenant/dt_abc",
+                "ETag", ETAG,
+                "Status", "Deployed",
+                "CreatedTime", MODIFIED.toString(),
+                "LastModifiedTime", MODIFIED.toString()), r.getAttributes());
+    }
+
+    @Test
+    void aTenantNeedsItsRequiredProperties() throws Exception {
+        assertThrows(AwsException.class, () -> provisioner.provision(resource(TENANT_TYPE), json("""
+                {"Name": "acme", "Domains": ["a.example.com"]}
+                """), connectionCtx(null)));
+        assertThrows(AwsException.class, () -> provisioner.provision(resource(TENANT_TYPE), json("""
+                {"DistributionId": "EDIST", "Domains": ["a.example.com"]}
+                """), connectionCtx(null)));
+        assertThrows(AwsException.class, () -> provisioner.provision(resource(TENANT_TYPE), json("""
+                {"DistributionId": "EDIST", "Name": "acme"}
+                """), connectionCtx(null)));
+    }
+
+    @Test
+    void updatesATenantInPlaceDeclarativelyWithThePriorEtag() throws Exception {
+        DistributionTenant prior = tenant("dt_prior", ETAG, "acme");
+        when(cloudFront.readDistributionTenant("dt_prior")).thenReturn(prior);
+        ConnectionGroup defaultGroup = new ConnectionGroup();
+        defaultGroup.setId("cg_default");
+        when(cloudFront.ensureDefaultConnectionGroup()).thenReturn(defaultGroup);
+        when(cloudFront.listTagsForResource(prior.getArn())).thenReturn(Map.of("stale", "1"));
+        when(cloudFront.updateDistributionTenant(eq("dt_prior"), eq(ETAG), eq("EDIST"),
+                eq(List.of("b.example.com")), any(), eq(Map.of()), eq("cg_default"),
+                eq(Boolean.TRUE), isNull())).thenReturn(tenant("dt_prior", NEW_ETAG, "acme"));
+        StackResource r = resource(TENANT_TYPE, "dt_prior", Map.of("Id", "dt_prior"));
+
+        provisioner.provision(r, json("""
+                {"DistributionId": "EDIST", "Name": "acme", "Domains": ["b.example.com"],
+                 "Tags": [{"Key": "env", "Value": "test"}]}
+                """), connectionCtx("dt_prior"));
+
+        assertEquals("dt_prior", r.getPhysicalId());
+        assertEquals(NEW_ETAG, r.getAttributes().get("ETag"));
+        verify(cloudFront, never()).createDistributionTenant(any(), any(), any(), any(), any(), any(), any(),
+                any(), any());
+        ArgumentCaptor<TenantCustomizations> cleared = ArgumentCaptor.forClass(TenantCustomizations.class);
+        verify(cloudFront).updateDistributionTenant(eq("dt_prior"), eq(ETAG), eq("EDIST"), any(),
+                cleared.capture(), any(), any(), any(), any());
+        assertTrue(cleared.getValue().isEmpty(), "a template that drops Customizations clears them");
+        verify(cloudFront).untagResource(prior.getArn(), List.of("stale"));
+        verify(cloudFront).tagResource(prior.getArn(), Map.of("env", "test"));
+    }
+
+    @Test
+    void anUpdateThatDropsTheConnectionGroupMovesTheTenantBackToTheDefaultGroup() throws Exception {
+        DistributionTenant prior = tenant("dt_prior", ETAG, "acme");
+        when(cloudFront.readDistributionTenant("dt_prior")).thenReturn(prior);
+        ConnectionGroup defaultGroup = new ConnectionGroup();
+        defaultGroup.setId("cg_default");
+        when(cloudFront.ensureDefaultConnectionGroup()).thenReturn(defaultGroup);
+        when(cloudFront.updateDistributionTenant(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(tenant("dt_prior", NEW_ETAG, "acme"));
+        StackResource r = resource(TENANT_TYPE, "dt_prior", Map.of("Id", "dt_prior"));
+
+        provisioner.provision(r, json("""
+                {"DistributionId": "EDIST", "Name": "acme", "Domains": ["b.example.com"]}
+                """), connectionCtx("dt_prior"));
+
+        verify(cloudFront).updateDistributionTenant(eq("dt_prior"), eq(ETAG), eq("EDIST"), any(), any(), any(),
+                eq("cg_default"), any(), any());
+    }
+
+    @Test
+    void anUpdateRequestsAManagedCertificateOnlyWhenTheRequestDiffersFromTheTenantsOwn() throws Exception {
+        DistributionTenant prior = tenant("dt_prior", ETAG, "acme");
+        prior.setManagedCertificateRequest(new ManagedCertificateRequest("self-hosted", null, null));
+        when(cloudFront.readDistributionTenant("dt_prior")).thenReturn(prior);
+        when(cloudFront.updateDistributionTenant(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(tenant("dt_prior", NEW_ETAG, "acme"));
+        String template = """
+                {"DistributionId": "EDIST", "Name": "acme", "Domains": ["b.example.com"], "ConnectionGroupId": "cg_x",
+                 "ManagedCertificateRequest": {"ValidationTokenHost": "%s"}}
+                """;
+
+        provisioner.provision(resource(TENANT_TYPE, "dt_prior", Map.of("Id", "dt_prior")),
+                json(template.formatted("self-hosted")), connectionCtx("dt_prior"));
+        provisioner.provision(resource(TENANT_TYPE, "dt_prior", Map.of("Id", "dt_prior")),
+                json(template.formatted("cloudfront")), connectionCtx("dt_prior"));
+
+        InOrder order = Mockito.inOrder(cloudFront);
+        order.verify(cloudFront).updateDistributionTenant(eq("dt_prior"), eq(ETAG), any(), any(), any(), any(),
+                any(), any(), isNull());
+        order.verify(cloudFront).updateDistributionTenant(eq("dt_prior"), eq(ETAG), any(), any(), any(), any(),
+                any(), any(), eq(new ManagedCertificateRequest("cloudfront", null, null)));
+    }
+
+    @Test
+    void aChangedNameReplacesTheTenantAndTheCleanupDeletesTheOldOne() throws Exception {
+        DistributionTenant prior = tenant("dt_prior", ETAG, "acme");
+        prior.setEnabled(false);
+        when(cloudFront.readDistributionTenant("dt_prior")).thenReturn(prior);
+        DistributionTenant created = tenant("dt_new", NEW_ETAG, "renamed");
+        when(cloudFront.createDistributionTenant(eq("EDIST"), eq("renamed"), any(), any(), any(), any(), any(),
+                any(), any())).thenReturn(created);
+        StackResource r = resource(TENANT_TYPE, "dt_prior", Map.of("Id", "dt_prior"));
+
+        provisioner.provision(r, json("""
+                {"DistributionId": "EDIST", "Name": "renamed", "Domains": ["a.example.com"]}
+                """), connectionCtx("dt_prior"));
+
+        assertEquals("dt_new", r.getPhysicalId());
+        verify(cloudFront, never()).updateDistributionTenant(any(), any(), any(), any(), any(), any(), any(),
+                any(), any());
+    }
+
+    @Test
+    void deleteOfAnEnabledTenantDisablesItFirstAndDeletesWithTheNewEtag() {
+        DistributionTenant enabled = tenant(ID, ETAG, "acme");
+        enabled.setEnabled(true);
+        when(cloudFront.readDistributionTenant(ID)).thenReturn(enabled);
+        DistributionTenant disabled = tenant(ID, NEW_ETAG, "acme");
+        when(cloudFront.updateDistributionTenant(ID, ETAG, null, null, null, null, null, false))
+                .thenReturn(disabled);
+
+        provisioner.delete(TENANT_TYPE, ID, REGION);
+
+        verify(cloudFront).updateDistributionTenant(ID, ETAG, null, null, null, null, null, false);
+        verify(cloudFront).deleteDistributionTenant(ID, NEW_ETAG);
+    }
+
+    @Test
+    void deleteOfADisabledTenantGoesStraightToTheServiceAndToleratesOnlyItsOwnNotFoundCode() {
+        DistributionTenant disabled = tenant(ID, ETAG, "acme");
+        disabled.setEnabled(false);
+        when(cloudFront.readDistributionTenant(ID)).thenReturn(disabled);
+
+        provisioner.delete(TENANT_TYPE, ID, REGION);
+        verify(cloudFront, never()).updateDistributionTenant(any(), any(), any(), any(), any(), any(), any(),
+                any());
+        verify(cloudFront).deleteDistributionTenant(ID, ETAG);
+
+        when(cloudFront.readDistributionTenant(ID)).thenThrow(
+                new AwsException("EntityNotFound", "The specified distribution tenant doesn't exist.", 404));
+        provisioner.delete(TENANT_TYPE, ID, REGION);
+        verify(cloudFront, Mockito.times(1)).deleteDistributionTenant(any(), any());
+
+        doThrow(new AwsException("AccessDenied", "no", 403)).when(cloudFront).readDistributionTenant(ID);
+        assertThrows(AwsException.class, () -> provisioner.delete(TENANT_TYPE, ID, REGION));
     }
 }

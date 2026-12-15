@@ -108,11 +108,12 @@ class ElbV2SubnetDependencyIntegrationTest {
     @Test
     void referencesInAnotherAccountDoNotPinTheSameDefaultSubnetId() {
         String otherAccount = TestAccounts.randomId();
-        String first = Ec2Service.defaultSubnetId(REGION, "a");
-        String second = Ec2Service.defaultSubnetId(REGION, "b");
+        String first = Ec2Service.defaultSubnetId(REGION, "a", ACCOUNT);
+        String second = Ec2Service.defaultSubnetId(REGION, "b", ACCOUNT);
         String arn = loadBalancer("application", first, second);
         try {
-            request("ec2", otherAccount, REGION, "DeleteSubnet", "SubnetId", first).statusCode(200);
+            request("ec2", otherAccount, REGION, "DeleteSubnet", "SubnetId",
+                    Ec2Service.defaultSubnetId(REGION, "a", otherAccount)).statusCode(200);
             ec2("DeleteSubnet", "SubnetId", first).statusCode(400)
                     .body("Response.Errors.Error.Code", equalTo("DependencyViolation"));
         } finally {
@@ -214,7 +215,7 @@ class ElbV2SubnetDependencyIntegrationTest {
         doAnswer(invocation -> {
             creating.countDown();
             return invocation.callRealMethod();
-        }).when(elbService).createLoadBalancer(eq(REGION), anyString(),
+        }).when(elbService).createLoadBalancerRequest(eq(REGION), anyString(),
                 any(), eq("application"), any(),
                 anyList(), any(), anyMap());
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {

@@ -2,9 +2,12 @@ package io.floci.aws.services.apigateway;
 
 import io.floci.aws.services.apigateway.model.BasePathMapping;
 import io.floci.aws.services.apigatewayv2.ApiGatewayV2Service;
+import io.floci.aws.testing.ParallelLocks;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.UriInfo;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -21,6 +24,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+@ResourceLock(value = ParallelLocks.PORTS, mode = ResourceAccessMode.READ)
 class ApiGatewayCustomDomainFilterTest {
 
     private static final String DOMAIN = "api.example.com";
@@ -112,6 +116,7 @@ class ApiGatewayCustomDomainFilterTest {
         ApiGatewayService service = mock(ApiGatewayService.class);
         ApiGatewayService.CustomDomainRoute domain =
                 new ApiGatewayService.CustomDomainRoute("111122223333", "us-east-1", DOMAIN);
+        when(service.findDomainByHost(anyString())).thenCallRealMethod();
         when(service.findDomainByName(DOMAIN)).thenReturn(domain);
         RecordingRequest request = new RecordingRequest(
                 DOMAIN, URI.create("http://" + DOMAIN + "/unmapped"));
@@ -135,6 +140,7 @@ class ApiGatewayCustomDomainFilterTest {
                 new ApiGatewayService.CustomDomainRoute("111122223333", "us-east-1", DOMAIN);
         BasePathMapping mapping = new BasePathMapping(basePath, API_ID, stage);
         mapping.setApiType(type);
+        when(service.findDomainByHost(anyString())).thenCallRealMethod();
         when(service.findDomainByRegionalHostname(DOMAIN + ".regional.local")).thenReturn(domain);
         when(service.findDomainByName(DOMAIN)).thenReturn(domain);
         when(service.resolveBasePathMapping(eq(domain), anyString())).thenReturn(mapping);

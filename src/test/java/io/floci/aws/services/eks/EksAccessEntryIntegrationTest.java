@@ -144,6 +144,68 @@ class EksAccessEntryIntegrationTest {
         }
     }
 
+    @Test
+    void updateAccessEntryChangesGroupsAndUsernameOnTheEncodedPrincipalPath() {
+        String account = "135791357913";
+        String name = "update-" + UUID.randomUUID().toString().substring(0, 8);
+        String role = "dev-" + name;
+        String principal = "arn:aws:iam::" + account + ":role/path/" + role;
+        String path = "/clusters/" + name + "/access-entries";
+        String entryPath = path + "/" + URLEncoder.encode(principal, StandardCharsets.UTF_8);
+        String view = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy";
+        createRole(account, role, "/path/");
+        createCluster(account, name, "API");
+        try {
+            String arn = eks(account, REGION)
+                    .body(Map.of("principalArn", principal, "username", "alice", "kubernetesGroups", List.of("readers"),
+                            "tags", Map.of("team", "platform")))
+                    .post(path).then().statusCode(200).extract().path("accessEntry.accessEntryArn");
+            eks(account, REGION).urlEncodingEnabled(false)
+                    .body(Map.of("username", "bob", "kubernetesGroups", List.of("writers", "auditors"),
+                            "clientRequestToken", "retry"))
+                    .post(entryPath).then().statusCode(200).contentType(containsString("application/json"))
+                    .body("accessEntry.accessEntryArn", equalTo(arn))
+                    .body("accessEntry.clusterName", equalTo(name))
+                    .body("accessEntry.principalArn", equalTo(principal))
+                    .body("accessEntry.type", equalTo("STANDARD"))
+                    .body("accessEntry.username", equalTo("bob"))
+                    .body("accessEntry.kubernetesGroups", contains("writers", "auditors"))
+                    .body("accessEntry.tags.team", equalTo("platform"))
+                    .body("accessEntry.modifiedAt", instanceOf(Number.class));
+            eks(account, REGION).urlEncodingEnabled(false)
+                    .get(entryPath).then().statusCode(200)
+                    .body("accessEntry.username", equalTo("bob"))
+                    .body("accessEntry.kubernetesGroups", contains("writers", "auditors"));
+            // A member the request leaves out goes back to its default: the generated username, no groups.
+            eks(account, REGION).urlEncodingEnabled(false)
+                    .body(Map.of("kubernetesGroups", List.of("readers")))
+                    .post(entryPath).then().statusCode(200)
+                    .body("accessEntry.username", endsWith(":assumed-role/" + role + "/{{SessionName}}"))
+                    .body("accessEntry.kubernetesGroups", contains("readers"));
+            eks(account, REGION).urlEncodingEnabled(false)
+                    .body(Map.of("username", "carol"))
+                    .post(entryPath).then().statusCode(200)
+                    .body("accessEntry.username", equalTo("carol"))
+                    .body("accessEntry.kubernetesGroups", empty());
+            // The update route must not take the POST that associates an access policy with the same entry.
+            eks(account, REGION).urlEncodingEnabled(false)
+                    .body(Map.of("policyArn", view, "accessScope", Map.of("type", "cluster")))
+                    .post(entryPath + "/access-policies").then().statusCode(200)
+                    .body("associatedAccessPolicy.policyArn", equalTo(view));
+            eks(account, REGION).urlEncodingEnabled(false)
+                    .body(Map.of("username", "system:admin"))
+                    .post(entryPath).then().statusCode(400).body("__type", equalTo("InvalidParameterException"));
+            eks(account, REGION).urlEncodingEnabled(false)
+                    .body(Map.of("kubernetesGroups", List.of("writers")))
+                    .post(path + "/" + URLEncoder.encode(principal + "-absent", StandardCharsets.UTF_8))
+                    .then().statusCode(404).body("__type", equalTo("ResourceNotFoundException"));
+        } finally {
+            eks(account, REGION).delete("/clusters/" + name)
+                    .then().statusCode(200);
+            deleteRole(account, role);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"abc", "1.5", "2147483648", "0", "-1", "101"})
     void invalidMaxResultsReturnsAwsJsonError(String maxResults) {
@@ -220,6 +282,56 @@ class EksAccessEntryIntegrationTest {
             eks(account, REGION).delete("/clusters/" + name).then().statusCode(200);
             deleteRole(account, runner);
             deleteRole(account, "access-policies");
+        }
+    }
+
+    /**
+     * EKS makes the node role's EC2 entry with AmazonEKSAutoNodePolicy when Auto Mode compute is on (measured): at
+     * create, when an update turns compute on, and when a cluster with compute on leaves CONFIG_MAP.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"create", "update", "authentication"})
+    void anAutoModeClustersNodeRoleGetsItsEc2EntryWithTheAutoNodePolicy(String when) {
+        String account = "357913579135";
+        String name = "auto-node-" + UUID.randomUUID().toString().substring(0, 8);
+        String role = "node-" + name;
+        String principal = "arn:aws:iam::" + account + ":role/" + role;
+        String autoMode = """
+                "computeConfig":{"enabled":true,"nodePools":["general-purpose","system"],"nodeRoleArn":"%s"},
+                "storageConfig":{"blockStorage":{"enabled":true}},
+                "kubernetesNetworkConfig":{"elasticLoadBalancing":{"enabled":true}}""".formatted(principal);
+        createRole(account, role, "/");
+        try {
+            String mode = "authentication".equals(when) ? "CONFIG_MAP" : "API";
+            eks(account, REGION).body("""
+                    {"name":"%s","roleArn":"arn:aws:iam::%s:role/cluster","accessConfig":{"authenticationMode":"%s"}%s}"""
+                    .formatted(name, account, mode, "update".equals(when) ? "" : "," + autoMode))
+                    .post("/clusters").then().statusCode(200);
+            if ("update".equals(when)) {
+                eks(account, REGION).get("/clusters/" + name + "/access-entries").then().statusCode(200)
+                        .body("accessEntries", empty());
+                eks(account, REGION).body("{" + autoMode + "}").post("/clusters/" + name + "/update-config").then()
+                        .statusCode(200);
+            }
+            if ("authentication".equals(when)) {
+                eks(account, REGION).body("{\"accessConfig\":{\"authenticationMode\":\"API_AND_CONFIG_MAP\"}}")
+                        .post("/clusters/" + name + "/update-config").then().statusCode(200);
+            }
+            String entryPath = "/clusters/" + name + "/access-entries/" + URLEncoder.encode(principal, StandardCharsets.UTF_8);
+
+            eks(account, REGION).get("/clusters/" + name + "/access-entries").then().statusCode(200)
+                    .body("accessEntries", contains(principal));
+            eks(account, REGION).urlEncodingEnabled(false).get(entryPath).then().statusCode(200)
+                    .body("accessEntry.type", equalTo("EC2"))
+                    .body("accessEntry.username", equalTo("system:node:{{SessionName}}"))
+                    .body("accessEntry.kubernetesGroups", contains("system:nodes"));
+            eks(account, REGION).urlEncodingEnabled(false).get(entryPath + "/access-policies").then().statusCode(200)
+                    .body("associatedAccessPolicies.policyArn",
+                            contains("arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy"))
+                    .body("associatedAccessPolicies[0].accessScope.type", equalTo("cluster"));
+        } finally {
+            eks(account, REGION).delete("/clusters/" + name);
+            deleteRole(account, role);
         }
     }
 
