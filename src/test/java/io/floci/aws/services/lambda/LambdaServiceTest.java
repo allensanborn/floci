@@ -741,6 +741,14 @@ class LambdaServiceTest {
     }
 
     @Test
+    void createImageFunctionAcceptsAnOwnAccountEcrImageWhenEcrIsDisabled() {
+        ecrHoldingAppV1();
+        when(service.ecrService.isDisabled()).thenReturn(true);
+        service.createFunction(REGION, imageRequest("img-ecr-off", ECR_HOST + "norepo:v1"));
+        assertEquals(ECR_HOST + "norepo:v1", service.getFunction(REGION, "img-ecr-off").getImageUri());
+    }
+
+    @Test
     void createImageFunctionAcceptsAnImageBuiltOnTheDockerDaemonUnderItsEcrUri() {
         ecrHoldingAppV1();
         service.ecrRegistryManager = mock(EcrRegistryManager.class);

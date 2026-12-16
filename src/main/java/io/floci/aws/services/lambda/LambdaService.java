@@ -1054,7 +1054,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
     /** The refusal {@link #requireSourceImage} would throw, or null; lets UpdateFunctionCode ask before its lock. */
     private AwsException checkSourceImage(String region, String imageUri) {
         Optional<EcrRegistryManager.EcrImage> image = EcrRegistryManager.ecrImage(imageUri);
-        if (image.isEmpty() || ecrService == null) {
+        if (image.isEmpty() || ecrService == null || ecrService.isDisabled()) {
             return null;
         }
         EcrRegistryManager.EcrImage ref = image.get();
