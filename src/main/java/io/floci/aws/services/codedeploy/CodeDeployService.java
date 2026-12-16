@@ -909,6 +909,14 @@ public class CodeDeployService {
         }
     }
 
+    /** The batch operations also refuse an empty or absent list with the single-name message. */
+    private static void requireValidInstanceNames(List<String> names) {
+        if (names == null || names.isEmpty()) {
+            throw new AwsException("InstanceNameRequiredException", "Instance name is missing", 400);
+        }
+        names.forEach(CodeDeployService::requireValidInstanceName);
+    }
+
     public OnPremisesInstance getOnPremisesInstance(String region, String instanceName) {
         requireValidInstanceName(instanceName);
         return requireOnPremisesInstance(region, instanceName);
@@ -916,7 +924,7 @@ public class CodeDeployService {
 
     public List<OnPremisesInstance> batchGetOnPremisesInstances(String region, List<String> names) {
         // AWS omits unknown names: BatchGetOnPremisesInstances models no not-found error.
-        names.forEach(CodeDeployService::requireValidInstanceName);
+        requireValidInstanceNames(names);
         Map<String, OnPremisesInstance> store = onPremisesFor(region);
         return names.stream().map(store::get).filter(i -> i != null).collect(Collectors.toList());
     }
@@ -956,7 +964,7 @@ public class CodeDeployService {
 
     /** AddTags/RemoveTags check every name before touching any, and word the refusal "Host X is not registered". */
     private void requireRegistered(String region, List<String> instanceNames) {
-        instanceNames.forEach(CodeDeployService::requireValidInstanceName);
+        requireValidInstanceNames(instanceNames);
         for (String name : instanceNames) {
             if (!onPremisesFor(region).containsKey(name)) {
                 throw new AwsException("InstanceNotRegisteredException", "Host " + name + " is not registered", 400);

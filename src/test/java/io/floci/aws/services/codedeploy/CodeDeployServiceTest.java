@@ -226,6 +226,18 @@ class CodeDeployServiceTest {
     }
 
     @Test
+    void batchOnPremisesOperationsRejectEmptyInstanceNames() {
+        for (Executable call : List.<Executable>of(
+                () -> service.batchGetOnPremisesInstances(REGION, List.of()),
+                () -> service.addTagsToOnPremisesInstances(REGION, List.of(), List.of()),
+                () -> service.removeTagsFromOnPremisesInstances(REGION, List.of(), List.of()))) {
+            AwsException e = assertThrows(AwsException.class, call);
+            assertEquals("InstanceNameRequiredException", e.getErrorCode());
+            assertEquals("Instance name is missing", e.getMessage());
+        }
+    }
+
+    @Test
     void onPremisesOperationsRejectInvalidInstanceNames() {
         service.registerOnPremisesInstance(REGION, "real-host", null, null);
         for (String[] c : new String[][]{
