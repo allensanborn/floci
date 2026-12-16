@@ -909,7 +909,7 @@ public class CodeDeployService {
         }
     }
 
-    /** The batch operations also refuse an empty or absent list with the single-name message. */
+    /** BatchGet, AddTags and RemoveTags also refuse an empty or absent list with the single-name message. */
     private static void requireValidInstanceNames(List<String> names) {
         if (names == null || names.isEmpty()) {
             throw new AwsException("InstanceNameRequiredException", "Instance name is missing", 400);
