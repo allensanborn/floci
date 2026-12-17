@@ -42,10 +42,14 @@ public class AmazonMqConfigurationService {
     private final RegionResolver regionResolver;
 
     @Inject
-    public AmazonMqConfigurationService(StorageFactory storageFactory, RegionResolver regionResolver) {
+    AmazonMqConfigurationService(StorageFactory storageFactory, RegionResolver regionResolver) {
         this.storage = storageFactory.create("amazonmq", "amazonmq-configurations.json",
                 new TypeReference<Map<String, MqConfiguration>>() {});
         this.regionResolver = regionResolver;
+    }
+
+    static String displayEngine(String engineType) {
+        return "ACTIVEMQ".equals(engineType) ? "ActiveMQ" : "RabbitMQ";
     }
 
     public MqConfiguration create(String name, String engineType, String engineVersion,
@@ -80,7 +84,7 @@ public class AmazonMqConfigurationService {
                 c.tags.putAll(tags);
             }
             // AWS seeds revision 1 with a default configuration for the engine.
-            c.revisions.add(revision(1, "Auto-generated default for " + name + " on " + ("ACTIVEMQ".equals(type) ? "ActiveMQ" : "RabbitMQ") + " "
+            c.revisions.add(revision(1, "Auto-generated default for " + name + " on " + displayEngine(type) + " "
                     + version, defaultData(type)));
             storage.put(c.id, c);
             return c;

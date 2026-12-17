@@ -19,7 +19,7 @@ public class AmazonMqTagHandler implements TagHandler {
     private final AmazonMqConfigurationService configurations;
 
     @Inject
-    public AmazonMqTagHandler(AmazonMqConfigurationService configurations) {
+    AmazonMqTagHandler(AmazonMqConfigurationService configurations) {
         this.configurations = configurations;
     }
 

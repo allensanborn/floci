@@ -322,7 +322,7 @@ public class AmazonMqController {
         putIfPresent(m, "authenticationStrategy", c.authenticationStrategy);
         m.put("created", c.created);
         m.put("description", c.latest().description);
-        m.put("engineType", "ACTIVEMQ".equals(c.engineType) ? "ActiveMQ" : "RabbitMQ");
+        m.put("engineType", AmazonMqConfigurationService.displayEngine(c.engineType));
         m.put("engineVersion", c.engineVersion);
         m.put("id", c.id);
         m.put("latestRevision", revisionView(c.latest()));

@@ -22,7 +22,7 @@ public class AmazonMqRouteFilter implements ContainerRequestFilter {
     private final SignedServiceRoute route;
 
     @Inject
-    public AmazonMqRouteFilter(ResolvedServiceCatalog catalog) {
+    AmazonMqRouteFilter(ResolvedServiceCatalog catalog) {
         this.route = new SignedServiceRoute(catalog, "mq", INTERNAL_PREFIX,
                 SignedServiceRoute.under("/v1/configurations"));
     }
