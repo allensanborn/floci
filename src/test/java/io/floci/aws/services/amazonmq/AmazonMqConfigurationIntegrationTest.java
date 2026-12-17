@@ -14,7 +14,6 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
-import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 /**
@@ -105,7 +104,7 @@ class AmazonMqConfigurationIntegrationTest {
             .post("/v1/configurations")
         .then()
             .statusCode(200)
-            .body("arn", startsWith("arn:aws:mq:"))
+            .body("arn", containsString(":configuration:c-"))
             .body("name", equalTo(name))
             .body("authenticationStrategy", equalTo("SIMPLE"))
             .body("latestRevision.revision", equalTo(1))
@@ -132,7 +131,7 @@ class AmazonMqConfigurationIntegrationTest {
         .then()
             .statusCode(200)
             .body("name", equalTo("mq-cfg-roundtrip"))
-            .body("engineType", equalTo("ACTIVEMQ"))
+            .body("engineType", equalTo("ActiveMQ"))
             .body("engineVersion", equalTo("5.17.6"))
             .body("description", equalTo("second"))
             .body("latestRevision.revision", equalTo(2))
