@@ -185,7 +185,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             // Ref is the snapshot ARN; the identifier is its last segment.
             case "AWS::RDS::ClusterSnapshot" -> CfnDeletes.safeDelete("DB cluster snapshot", physicalId,
                     () -> rdsService.deleteDbClusterSnapshot(
-                            AwsArnUtils.parse(physicalId).resourceId(), region),
+                            clusterSnapshotId(physicalId), region),
                     "DBClusterSnapshotNotFoundFault");
             case "AWS::RDS::DBProxy" -> deleteDbProxySafe(physicalId, region);
             case "AWS::RDS::DBProxyTargetGroup" -> clearDbProxyTargetGroupSafe(physicalId, region);
@@ -338,6 +338,11 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         }
     }
 
+    /** The snapshot id of a Ref; a stack persisted before the provisioner holds the stub's bare id. */
+    private static String clusterSnapshotId(String physicalId) {
+        return AwsArnUtils.isArn(physicalId) ? AwsArnUtils.parse(physicalId).resourceId() : physicalId;
+    }
+
     private void provisionClusterSnapshot(StackResource r, JsonNode props, CloudFormationTemplateEngine engine,
                                           ProvisionContext ctx, String region) {
         // The identifiers are createOnly, so a re-run of an unchanged resource keeps its snapshot;
@@ -345,10 +350,11 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         // the new snapshot is taken from the new source and the old one goes once the update commits.
         Map<String, String> attributesBefore = Map.copyOf(r.getAttributes());
         // No prior physical id (an update after a failed create): nothing to replace, just create.
-        boolean replaces = ctx.isUpdate()
+        boolean update = ctx.isUpdate();
+        boolean replaces = update
                 && ctx.changes("AWS::RDS::ClusterSnapshot", props).requiresReplacement();
         Map<String, String> desired = parseCfnTags(props != null ? props.get("Tags") : null, engine);
-        if (ctx.isUpdate() && !replaces) {
+        if (update && !replaces) {
             Map<String, String> current = rdsService.listTagsForResource(ctx.priorPhysicalId(), region);
             List<String> stale = ProvisionContext.staleTagKeys(current, desired);
             if (!stale.isEmpty()) {
@@ -359,7 +365,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             }
         } else {
             String snapshotId = resolveOptional(props, "DBClusterSnapshotIdentifier", engine);
-            if (replaces && AwsArnUtils.parse(ctx.priorPhysicalId()).resourceId().equals(snapshotId)) {
+            if (replaces && clusterSnapshotId(ctx.priorPhysicalId()).equals(snapshotId)) {
                 throw CfnExceptions.customNamedReplacement(snapshotId);
             }
             DbClusterSnapshot snapshot = rdsService.createDbClusterSnapshot(

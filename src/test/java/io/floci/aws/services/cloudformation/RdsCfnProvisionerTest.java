@@ -1161,6 +1161,13 @@ class RdsCfnProvisionerTest {
     }
 
     @Test
+    void deletesAStubbedClusterSnapshotByItsWholePhysicalId() {
+        provisioner.delete("AWS::RDS::ClusterSnapshot", "Snap-0123abcd", "us-east-1");
+
+        verify(rdsService).deleteDbClusterSnapshot("Snap-0123abcd", "us-east-1");
+    }
+
+    @Test
     void deleteToleratesAnAlreadyGoneClusterSnapshot() {
         doThrow(new AwsException("DBClusterSnapshotNotFoundFault", "DBClusterSnapshot not found: snap1", 404))
                 .when(rdsService).deleteDbClusterSnapshot("snap1", "us-east-1");
