@@ -31,7 +31,7 @@ public class AmazonMqController {
     private final AmazonMqConfigurationService configurations;
 
     @Inject
-    public AmazonMqController(AmazonMqService service, AmazonMqConfigurationService configurations) {
+    AmazonMqController(AmazonMqService service, AmazonMqConfigurationService configurations) {
         this.service = service;
         this.configurations = configurations;
     }
