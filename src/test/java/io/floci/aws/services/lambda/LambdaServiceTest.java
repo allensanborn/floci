@@ -686,10 +686,10 @@ class LambdaServiceTest {
 
     private static final String ECR_HOST = "000000000000.dkr.ecr.us-east-1.amazonaws.com/";
 
-    /** A Floci ECR holding repository "app" with only tag "v1"; every other image is not found. */
     private EcrService ecr;
     private EcrRegistryManager builds;
 
+    /** A Floci ECR holding repository "app" with only tag "v1"; every other image is not found. */
     private void ecrHoldingAppV1() {
         ecr = mock(EcrService.class);
         builds = mock(EcrRegistryManager.class);

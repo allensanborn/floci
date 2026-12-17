@@ -368,7 +368,8 @@ class LambdaFunctionConfigTest {
     @Order(9)
     @DisplayName("an image function naming an ECR image of another Region is refused, as Lambda refuses it")
     void imageOfAnotherRegionIsRefused() {
-        String uri = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/fake-repo:latest";
+        String otherRegion = TestFixtures.region().id().equals("eu-west-1") ? "us-west-2" : "eu-west-1";
+        String uri = "123456789012.dkr.ecr." + otherRegion + ".amazonaws.com/fake-repo:latest";
         String fn = TestFixtures.uniqueName("fn-image-xregion");
         assertThatThrownBy(() -> lambda.createFunction(CreateFunctionRequest.builder()
                 .functionName(fn)
