@@ -9158,6 +9158,36 @@ class RdsServiceTest {
     }
 
     @Test
+    void clusterSnapshotOfAClusterSavedBeforeStartupHistoryWasRecordedIsRefusedNotTakenEmpty(
+            @TempDir Path tempDir) throws Exception {
+        Path clusterFile = tempDir.resolve("clusters.json");
+        PersistentStorage<String, DbCluster> clusters =
+                new PersistentStorage<>(clusterFile, new TypeReference<Map<String, DbCluster>>() {});
+        RdsService first = newService(containerManager, proxyManager, new InMemoryStorage<>(), clusters,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        first.createDbCluster("legacy-cluster", "aurora-postgresql", "16.3", "admin", "password",
+                "dbname", false, null);
+        // A record from before the field existed: same JSON with the key removed.
+        Files.writeString(clusterFile,
+                Files.readString(clusterFile).replaceAll("\"backendNeverStarted\"\\s*:\\s*false\\s*,?", ""));
+        assertFalse(Files.readString(clusterFile).contains("backendNeverStarted"));
+
+        PersistentStorage<String, DbCluster> reloaded =
+                new PersistentStorage<>(clusterFile, new TypeReference<Map<String, DbCluster>>() {});
+        reloaded.load();
+        RdsContainerManager daemonDown = mock(RdsContainerManager.class);
+        RdsService restarted = newService(daemonDown, proxyManager, new InMemoryStorage<>(), reloaded,
+                new InMemoryStorage<>(), new InMemoryStorage<>(), new InMemoryStorage<>());
+        restarted.restorePersistedRuntime();
+
+        AwsException refused = assertThrows(AwsException.class,
+                () -> restarted.createDbClusterSnapshot("legacy-snap", "legacy-cluster", Map.of()));
+
+        assertEquals("InvalidDBClusterStateFault", refused.getErrorCode());
+        assertTrue(restarted.describeDbClusterSnapshots(null, null, null).isEmpty());
+    }
+
+    @Test
     void clusterSnapshotOfAMysqlClusterWithNoContainerOutsideMockModeHoldsNoData() {
         createClusterWithoutContainer("bare-mysql", "aurora-mysql");
         when(config.services().rds().mock()).thenReturn(false);

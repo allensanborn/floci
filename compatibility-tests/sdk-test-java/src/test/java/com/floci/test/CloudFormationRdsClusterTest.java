@@ -3,20 +3,23 @@ package com.floci.test;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.services.cloudformation.CloudFormationClient;
-import software.amazon.awssdk.services.cloudformation.model.DescribeStacksRequest;
-import software.amazon.awssdk.services.cloudformation.model.StackStatus;
+import software.amazon.awssdk.services.cloudformation.model.Output;
 import software.amazon.awssdk.services.rds.RdsClient;
+import software.amazon.awssdk.services.rds.model.DBClusterSnapshot;
 import software.amazon.awssdk.services.rds.model.DbClusterNotFoundException;
 import software.amazon.awssdk.services.rds.model.DbClusterSnapshotNotFoundException;
 
 import java.time.Duration;
-import java.time.Instant;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @DisplayName("CloudFormation RDS cluster resources")
 class CloudFormationRdsClusterTest {
+
+    private static final Duration DEPLOY_TIMEOUT =
+            TestFixtures.isRealAws() ? Duration.ofMinutes(15) : Duration.ofSeconds(60);
 
     @Test
     @DisplayName("ManageMasterUserPassword reports a MasterUserSecret on the cluster")
@@ -43,12 +46,13 @@ class CloudFormationRdsClusterTest {
             String stackName = TestFixtures.uniqueName("cfn-cluster-secret");
             try {
                 cloudFormation.createStack(r -> r.stackName(stackName).templateBody(template));
-                assertThat(waitForTerminal(cloudFormation, stackName)).isEqualTo(StackStatus.CREATE_COMPLETE);
+                assertThat(TestFixtures.awaitStackTerminal(cloudFormation, stackName, DEPLOY_TIMEOUT))
+                        .isEqualTo("CREATE_COMPLETE");
 
                 assertThat(rds.describeDBClusters(r -> r.dbClusterIdentifier(clusterId))
                         .dbClusters().get(0).masterUserSecret().secretArn()).isNotBlank();
             } finally {
-                deleteStack(cloudFormation, stackName);
+                CloudFormationStackTestHelper.deleteStack(cloudFormation, stackName, stackName);
             }
         }
     }
@@ -77,6 +81,10 @@ class CloudFormationRdsClusterTest {
                         "DBClusterIdentifier": {"Ref": "Cluster"}
                       }
                     }
+                  },
+                  "Outputs": {
+                    "SnapshotRef": {"Value": {"Ref": "Snapshot"}},
+                    "SnapshotArn": {"Value": {"Fn::GetAtt": ["Snapshot", "DBClusterSnapshotArn"]}}
                   }
                 }
                 """.formatted(clusterId, snapshotId);
@@ -86,61 +94,30 @@ class CloudFormationRdsClusterTest {
             String stackName = TestFixtures.uniqueName("cfn-cluster-snap");
             try {
                 cloudFormation.createStack(r -> r.stackName(stackName).templateBody(template));
-                assertThat(waitForTerminal(cloudFormation, stackName)).isEqualTo(StackStatus.CREATE_COMPLETE);
+                assertThat(TestFixtures.awaitStackTerminal(cloudFormation, stackName, DEPLOY_TIMEOUT))
+                        .isEqualTo("CREATE_COMPLETE");
 
-                assertThat(rds.describeDBClusterSnapshots(r -> r.dbClusterSnapshotIdentifier(snapshotId))
-                        .dbClusterSnapshots()).hasSize(1);
+                List<DBClusterSnapshot> snapshots = rds
+                        .describeDBClusterSnapshots(r -> r.dbClusterSnapshotIdentifier(snapshotId))
+                        .dbClusterSnapshots();
+                assertThat(snapshots).hasSize(1);
+                List<Output> outputs = cloudFormation.describeStacks(r -> r.stackName(stackName))
+                        .stacks().get(0).outputs();
+                assertThat(outputs).filteredOn(o -> o.outputKey().equals("SnapshotRef"))
+                        .singleElement().extracting(o -> o.outputValue()).isEqualTo(snapshotId);
+                assertThat(outputs).filteredOn(o -> o.outputKey().equals("SnapshotArn"))
+                        .singleElement().extracting(o -> o.outputValue())
+                        .isEqualTo(snapshots.get(0).dbClusterSnapshotArn());
 
-                cloudFormation.deleteStack(r -> r.stackName(stackName));
-                assertThat(waitForGone(cloudFormation, stackName)).isTrue();
+                CloudFormationStackTestHelper.deleteStack(cloudFormation, stackName, stackName);
                 assertThatThrownBy(() -> rds.describeDBClusterSnapshots(
                         r -> r.dbClusterSnapshotIdentifier(snapshotId)))
                         .isInstanceOf(DbClusterSnapshotNotFoundException.class);
                 assertThatThrownBy(() -> rds.describeDBClusters(r -> r.dbClusterIdentifier(clusterId)))
                         .isInstanceOf(DbClusterNotFoundException.class);
             } finally {
-                deleteStack(cloudFormation, stackName);
+                CloudFormationStackTestHelper.deleteStack(cloudFormation, stackName, stackName);
             }
-        }
-    }
-
-    private static StackStatus waitForTerminal(CloudFormationClient cloudFormation, String stackName)
-            throws InterruptedException {
-        Instant deadline = Instant.now().plus(Duration.ofSeconds(60));
-        while (Instant.now().isBefore(deadline)) {
-            StackStatus status = cloudFormation.describeStacks(DescribeStacksRequest.builder()
-                    .stackName(stackName).build()).stacks().get(0).stackStatus();
-            if (!status.toString().endsWith("_IN_PROGRESS")) {
-                return status;
-            }
-            Thread.sleep(500);
-        }
-        throw new AssertionError("Stack " + stackName + " did not reach a terminal state");
-    }
-
-    private static boolean waitForGone(CloudFormationClient cloudFormation, String stackName)
-            throws InterruptedException {
-        Instant deadline = Instant.now().plus(Duration.ofSeconds(60));
-        while (Instant.now().isBefore(deadline)) {
-            try {
-                StackStatus status = cloudFormation.describeStacks(r -> r.stackName(stackName))
-                        .stacks().get(0).stackStatus();
-                if (status == StackStatus.DELETE_COMPLETE) {
-                    return true;
-                }
-            } catch (Exception e) {
-                return true; // a deleted stack is no longer described by name
-            }
-            Thread.sleep(500);
-        }
-        return false;
-    }
-
-    private static void deleteStack(CloudFormationClient cloudFormation, String stackName) {
-        try {
-            cloudFormation.deleteStack(r -> r.stackName(stackName));
-        } catch (Exception e) {
-            System.err.printf("Unable to delete compatibility stack %s: %s%n", stackName, e.getMessage());
         }
     }
 }

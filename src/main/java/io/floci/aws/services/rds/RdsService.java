@@ -3037,16 +3037,16 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
             throw new AwsException("InvalidDBClusterStateFault",
                     "DB cluster " + clusterId + " is not available.", 400);
         }
-        // A cluster whose container never started (mock mode, or a fresh non-mock cluster created while no
+        // A cluster recorded as never started (mock mode, or a fresh non-mock cluster created while no
         // Docker daemon was reachable) has no data to dump, so any engine gets a metadata snapshot with an
-        // empty dump. A cluster whose container has started before but is down right now (daemon unreachable
-        // at this moment, e.g. after a restart) may have real data on its volume that this dump can't read;
-        // refuse rather than silently snapshot it empty. With a container only the Postgres dump exists, and
+        // empty dump. Any other cluster with no container right now (daemon unreachable at this moment,
+        // e.g. after a restart, or a record saved before the flag existed) may have real data on its
+        // volume that this dump can't read; refuse rather than silently snapshot it empty. With a container only the Postgres dump exists, and
         // it fails rather than snapshot a database empty; an empty snapshot of a real MySQL database would
         // lose its data.
         boolean mock = config.services().rds().mock();
         boolean live = !mock && cluster.getContainerId() != null;
-        if (!mock && !live && cluster.isContainerEverStarted()) {
+        if (!mock && !live && !cluster.isBackendNeverStarted()) {
             throw new AwsException("InvalidDBClusterStateFault",
                     "DB cluster " + clusterId + " has no reachable database container right now, so its data "
                             + "cannot be included in a snapshot.", 400);
@@ -5719,7 +5719,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
         cluster.setContainerHost(handle != null ? handle.getHost() : null);
         cluster.setContainerPort(handle != null ? handle.getPort() : 0);
         if (handle != null) {
-            cluster.setContainerEverStarted(true);
+            cluster.setBackendNeverStarted(false);
             final String accountId = accountIdFromArn(cluster.getDbClusterArn());
             final String clusterRegion = regionResolver.regionOf(cluster.getDbClusterArn());
             proxyManager.startProxy(rdsResourceRelayKey(cluster.getDbClusterArn(), id),
@@ -6152,7 +6152,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
         cluster.setContainerId(started.getContainerId());
         cluster.setContainerHost(started.getHost());
         cluster.setContainerPort(started.getPort());
-        cluster.setContainerEverStarted(true);
+        cluster.setBackendNeverStarted(false);
         cluster.setProxyPort(relayPort);
         cluster.setEndpoint(relayEndpoint);
         if (cluster.getReaderEndpoint() == null) {
@@ -6609,6 +6609,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
         DbCluster cluster = new DbCluster(id, engine, engineVersion, masterUsername, masterPassword,
                 databaseName, DbInstanceStatus.AVAILABLE, endpoint, endpoint,
                 iamEnabled, new ArrayList<>(), paramGroupName, Instant.now(), proxyPort);
+        cluster.setBackendNeverStarted(true);
         cluster.setRequestedPort(requestedPort);
         cluster.setEngineIdentifier(effectiveEngineName(engineParam).toLowerCase(Locale.ROOT));
         cluster.setEngineMode(engineMode != null && !engineMode.isBlank() ? engineMode : "provisioned");
@@ -6637,7 +6638,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
                 cluster.setContainerId(handle.getContainerId());
                 cluster.setContainerHost(handle.getHost());
                 cluster.setContainerPort(handle.getPort());
-                cluster.setContainerEverStarted(true);
+                cluster.setBackendNeverStarted(false);
             } else if (!containerManager.refusedParameterGroup(clusterArn)) {
                 LOG.warnv("DB cluster {0} created without a backing database container: no Docker "
                         + "daemon is reachable. Metadata operations work; connections to the "
@@ -11449,7 +11450,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
                 // With no reachable daemon the record survives the restart without a container;
                 // the container is retried the next time something needs the live database.
                 if (restoredHandle != null) {
-                    cluster.setContainerEverStarted(true);
+                    cluster.setBackendNeverStarted(false);
                     String effectiveMasterUser = cluster.getMasterUsername() != null
                             ? cluster.getMasterUsername() : "root";
                     proxyManager.startProxy(rdsResourceRelayKey(
