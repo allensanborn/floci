@@ -199,7 +199,6 @@ class CodeDeployServiceTest {
         double registered = EpochSeconds.fromInstant(clock.instant());
         assertEquals(registered, target.registerOnPremisesInstance(REGION, "clock-host", null, null)
                 .getRegisterTime());
-        // Deregister purges the record (no deregisterTime to stamp), so there is no timestamp left to check.
     }
 
     @Test
