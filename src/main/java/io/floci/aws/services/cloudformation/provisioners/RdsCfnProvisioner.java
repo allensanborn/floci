@@ -1,5 +1,6 @@
 package io.floci.aws.services.cloudformation.provisioners;
 
+import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.BackupWindows;
 import io.floci.aws.core.common.JacksonConfig;
@@ -184,7 +185,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             // Ref is the snapshot ARN; the identifier is its last segment.
             case "AWS::RDS::ClusterSnapshot" -> CfnDeletes.safeDelete("DB cluster snapshot", physicalId,
                     () -> rdsService.deleteDbClusterSnapshot(
-                            physicalId.substring(physicalId.lastIndexOf(':') + 1), region),
+                            AwsArnUtils.parse(physicalId).resourceId(), region),
                     "DBClusterSnapshotNotFoundFault");
             case "AWS::RDS::DBProxy" -> deleteDbProxySafe(physicalId, region);
             case "AWS::RDS::DBProxyTargetGroup" -> clearDbProxyTargetGroupSafe(physicalId, region);
@@ -344,21 +345,21 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         // the new snapshot is taken from the new source and the old one goes once the update commits.
         Map<String, String> attributesBefore = Map.copyOf(r.getAttributes());
         // No prior physical id (an update after a failed create): nothing to replace, just create.
-        boolean replaces = r.getPhysicalId() != null
+        boolean replaces = ctx.isUpdate()
                 && ctx.changes("AWS::RDS::ClusterSnapshot", props).requiresReplacement();
         Map<String, String> desired = parseCfnTags(props != null ? props.get("Tags") : null, engine);
-        if (r.getPhysicalId() != null && !replaces) {
-            Map<String, String> current = rdsService.listTagsForResource(r.getPhysicalId(), region);
+        if (ctx.isUpdate() && !replaces) {
+            Map<String, String> current = rdsService.listTagsForResource(ctx.priorPhysicalId(), region);
             List<String> stale = ProvisionContext.staleTagKeys(current, desired);
             if (!stale.isEmpty()) {
-                rdsService.removeTagsFromResource(r.getPhysicalId(), stale, region);
+                rdsService.removeTagsFromResource(ctx.priorPhysicalId(), stale, region);
             }
             if (!desired.isEmpty()) {
-                rdsService.addTagsToResource(r.getPhysicalId(), desired, region);
+                rdsService.addTagsToResource(ctx.priorPhysicalId(), desired, region);
             }
         } else {
             String snapshotId = resolveOptional(props, "DBClusterSnapshotIdentifier", engine);
-            if (replaces && r.getPhysicalId().endsWith(":" + snapshotId)) {
+            if (replaces && AwsArnUtils.parse(ctx.priorPhysicalId()).resourceId().equals(snapshotId)) {
                 throw CfnExceptions.customNamedReplacement(snapshotId);
             }
             DbClusterSnapshot snapshot = rdsService.createDbClusterSnapshot(
