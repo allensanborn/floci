@@ -83,6 +83,10 @@ class LambdaServiceTest {
 
     @BeforeEach
     void setUp() {
+        service = newService(null, null);
+    }
+
+    private LambdaService newService(EcrService ecr, EcrRegistryManager builds) {
         LambdaFunctionStore store = new LambdaFunctionStore(new InMemoryStorage<String, LambdaFunction>());
         WarmPool warmPool = new WarmPool();
         CodeStore codeStore = new CodeStore(Path.of("target/test-data/lambda-code"));
@@ -91,7 +95,8 @@ class LambdaServiceTest {
         StorageFactory storageFactory = mock(StorageFactory.class);
         when(storageFactory.create(anyString(), anyString(), any()))
                 .thenAnswer(inv -> AccountAwareStorageBackend.inMemory("000000000000"));
-        service = new LambdaService(store, warmPool, codeStore, zipExtractor, null, regionResolver, storageFactory);
+        return new LambdaService(store, warmPool, codeStore, zipExtractor, null, regionResolver, storageFactory,
+                null, ecr, builds);
     }
 
     private Map<String, Object> baseRequest(String name) {
@@ -682,8 +687,12 @@ class LambdaServiceTest {
     private static final String ECR_HOST = "000000000000.dkr.ecr.us-east-1.amazonaws.com/";
 
     /** A Floci ECR holding repository "app" with only tag "v1"; every other image is not found. */
+    private EcrService ecr;
+    private EcrRegistryManager builds;
+
     private void ecrHoldingAppV1() {
-        EcrService ecr = mock(EcrService.class);
+        ecr = mock(EcrService.class);
+        builds = mock(EcrRegistryManager.class);
         when(ecr.describeImages(anyString(), anyList(), anyString(), anyString())).thenAnswer(inv -> {
             ImageIdentifier id = ((List<ImageIdentifier>) inv.getArgument(1)).getFirst();
             if (!"app".equals(inv.getArgument(0))) {
@@ -694,7 +703,7 @@ class LambdaServiceTest {
             }
             return new DescribeImagesResult(List.of(), List.of());
         });
-        service.ecrService = ecr;
+        service = newService(ecr, builds);
     }
 
     private Map<String, Object> imageRequest(String name, String imageUri) {
@@ -730,7 +739,7 @@ class LambdaServiceTest {
     @Test
     void createImageFunctionRefusesAnImageOfAnotherRegionsRegistryWhenEcrIsDisabled() {
         ecrHoldingAppV1();
-        when(service.ecrService.isDisabled()).thenReturn(true);
+        when(ecr.isDisabled()).thenReturn(true);
         String uri = ECR_HOST.replace("us-east-1", "us-west-2") + "app:v1";
         AwsException ex = assertThrows(AwsException.class,
                 () -> service.createFunction(REGION, imageRequest("img-xregion-off", uri)));
@@ -745,7 +754,7 @@ class LambdaServiceTest {
 
         // No Docker behind Floci's ECR: the registry cannot say, so nothing is refused.
         doThrow(new AwsException("ServerException", "no Docker", 500))
-                .when(service.ecrService).describeImages(anyString(), anyList(), anyString(), anyString());
+                .when(ecr).describeImages(anyString(), anyList(), anyString(), anyString());
         service.createFunction(REGION, imageRequest("img-unchecked", ECR_HOST + "app:v9"));
         assertNotNull(service.getFunction(REGION, "img-unchecked"));
     }
@@ -753,7 +762,7 @@ class LambdaServiceTest {
     @Test
     void createImageFunctionAcceptsAnOwnAccountEcrImageWhenEcrIsDisabled() {
         ecrHoldingAppV1();
-        when(service.ecrService.isDisabled()).thenReturn(true);
+        when(ecr.isDisabled()).thenReturn(true);
         service.createFunction(REGION, imageRequest("img-ecr-off", ECR_HOST + "norepo:v1"));
         assertEquals(ECR_HOST + "norepo:v1", service.getFunction(REGION, "img-ecr-off").getImageUri());
     }
@@ -761,8 +770,7 @@ class LambdaServiceTest {
     @Test
     void createImageFunctionAcceptsAnImageBuiltOnTheDockerDaemonUnderItsEcrUri() {
         ecrHoldingAppV1();
-        service.ecrRegistryManager = mock(EcrRegistryManager.class);
-        when(service.ecrRegistryManager.isLocallyBuilt(ECR_HOST + "built:dev")).thenReturn(true);
+        when(builds.isLocallyBuilt(ECR_HOST + "built:dev")).thenReturn(true);
         service.createFunction(REGION, imageRequest("img-built", ECR_HOST + "built:dev"));
         assertEquals(ECR_HOST + "built:dev", service.getFunction(REGION, "img-built").getImageUri());
     }

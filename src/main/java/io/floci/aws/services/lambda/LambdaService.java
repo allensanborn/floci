@@ -291,6 +291,23 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
                   RegionResolver regionResolver,
                   StorageFactory storageFactory,
                   Ec2Service ec2Service) {
+        this(functionStore, warmPool, codeStore, zipExtractor, config, regionResolver, storageFactory, ec2Service,
+                null, null);
+    }
+
+    /** Package-private constructor for tests that stand in for Floci's ECR and its image builds. */
+    LambdaService(LambdaFunctionStore functionStore,
+                  WarmPool warmPool,
+                  CodeStore codeStore,
+                  ZipExtractor zipExtractor,
+                  EmulatorConfig config,
+                  RegionResolver regionResolver,
+                  StorageFactory storageFactory,
+                  Ec2Service ec2Service,
+                  EcrService ecrService,
+                  EcrRegistryManager ecrRegistryManager) {
+        this.ecrService = ecrService;
+        this.ecrRegistryManager = ecrRegistryManager;
         this.functionStore = functionStore;
         this.executorService = null;
         this.concurrencyLimiter = new LambdaConcurrencyLimiter();
@@ -346,11 +363,40 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
     }
 
     // Floci's ECR, which an image function's tag is resolved to a digest through; none in a test without it.
-    // Not final: a test sets it after construction.
-    EcrService ecrService;
+    final EcrService ecrService;
 
     // An image built on the Docker daemon under its ECR URI needs no push; none in a test without it.
-    EcrRegistryManager ecrRegistryManager;
+    final EcrRegistryManager ecrRegistryManager;
+
+    public LambdaService(LambdaFunctionStore functionStore,
+                         LambdaExecutorService executorService,
+                         LambdaConcurrencyLimiter concurrencyLimiter,
+                         WarmPool warmPool,
+                         CodeStore codeStore,
+                         ZipExtractor zipExtractor,
+                         EmulatorConfig config,
+                         RegionResolver regionResolver,
+                         EsmStore esmStore,
+                         LambdaAliasStore aliasStore,
+                         LambdaTargetResolver targetResolver,
+                         S3Service s3Service,
+                         SqsService sqsService,
+                         SqsEventSourcePoller poller,
+                         KinesisEventSourcePoller kinesisPoller,
+                         DynamoDbStreamsEventSourcePoller dynamodbStreamsPoller,
+                         StorageFactory storageFactory,
+                         LambdaLayerService layerService,
+                         Ec2Service ec2Service,
+                         CustomResourceLiveness customResourceLiveness,
+                         DurableExecutionService durableExecutionService,
+                         ObjectMapper objectMapper,
+                         LambdaCodeSigningConfigService codeSigningConfigService) {
+        this(functionStore, executorService, concurrencyLimiter, warmPool, codeStore, zipExtractor, config,
+                regionResolver, esmStore, aliasStore, targetResolver, s3Service, sqsService, poller,
+                kinesisPoller, dynamodbStreamsPoller, storageFactory, layerService, ec2Service,
+                customResourceLiveness, durableExecutionService, objectMapper, codeSigningConfigService,
+                null, null);
+    }
 
     @Inject
     public LambdaService(LambdaFunctionStore functionStore,
@@ -378,37 +424,6 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
                          LambdaCodeSigningConfigService codeSigningConfigService,
                          EcrService ecrService,
                          EcrRegistryManager ecrRegistryManager) {
-        this(functionStore, executorService, concurrencyLimiter, warmPool, codeStore, zipExtractor, config,
-                regionResolver, esmStore, aliasStore, targetResolver, s3Service, sqsService, poller,
-                kinesisPoller, dynamodbStreamsPoller, storageFactory, layerService, ec2Service,
-                customResourceLiveness, durableExecutionService, objectMapper, codeSigningConfigService);
-        this.ecrService = ecrService;
-        this.ecrRegistryManager = ecrRegistryManager;
-    }
-
-    public LambdaService(LambdaFunctionStore functionStore,
-                         LambdaExecutorService executorService,
-                         LambdaConcurrencyLimiter concurrencyLimiter,
-                         WarmPool warmPool,
-                         CodeStore codeStore,
-                         ZipExtractor zipExtractor,
-                         EmulatorConfig config,
-                         RegionResolver regionResolver,
-                         EsmStore esmStore,
-                         LambdaAliasStore aliasStore,
-                         LambdaTargetResolver targetResolver,
-                         S3Service s3Service,
-                         SqsService sqsService,
-                         SqsEventSourcePoller poller,
-                         KinesisEventSourcePoller kinesisPoller,
-                         DynamoDbStreamsEventSourcePoller dynamodbStreamsPoller,
-                         StorageFactory storageFactory,
-                         LambdaLayerService layerService,
-                         Ec2Service ec2Service,
-                         CustomResourceLiveness customResourceLiveness,
-                         DurableExecutionService durableExecutionService,
-                         ObjectMapper objectMapper,
-                         LambdaCodeSigningConfigService codeSigningConfigService) {
         this.customResourceLiveness = customResourceLiveness;
         this.durableExecutionService = durableExecutionService;
         this.functionStore = functionStore;
@@ -432,6 +447,8 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         this.ec2Service = ec2Service;
         this.codeSigningConfigService = codeSigningConfigService;
         this.objectMapper = objectMapper;
+        this.ecrService = ecrService;
+        this.ecrRegistryManager = ecrRegistryManager;
     }
 
     // Real AWS validates a function's Layers eagerly at CreateFunction/UpdateFunctionConfiguration
@@ -1102,7 +1119,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             ecrService.describeImages(ref.repository(), List.of(new ImageIdentifier(ref.tag(), ref.digest())),
                     ref.registryId(), region);
         } catch (AwsException e) {
-            if ("RepositoryNotFoundException".equals(e.getErrorCode()) || "ImageNotFoundException".equals(e.getErrorCode())) {
+            if (Set.of("RepositoryNotFoundException", "ImageNotFoundException").contains(e.getErrorCode())) {
                 if (ecrRegistryManager != null && ecrRegistryManager.isLocallyBuilt(imageUri)) {
                     return null;
                 }

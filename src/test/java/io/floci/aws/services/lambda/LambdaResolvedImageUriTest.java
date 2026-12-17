@@ -51,11 +51,10 @@ class LambdaResolvedImageUriTest {
         when(storageFactory.create(anyString(), anyString(), any()))
                 .thenAnswer(inv -> AccountAwareStorageBackend.inMemory("000000000000"));
         RegionResolver regionResolver = new RegionResolver(REGION, "000000000000");
+        ecr = mock(EcrService.class);
         service = new LambdaService(new LambdaFunctionStore(new InMemoryStorage<String, LambdaFunction>()),
                 new WarmPool(), new CodeStore(Path.of("target/test-data/lambda-code")), new ZipExtractor(), null,
-                regionResolver, storageFactory);
-        ecr = mock(EcrService.class);
-        service.ecrService = ecr;
+                regionResolver, storageFactory, null, ecr, null);
         controller = new LambdaController(service, regionResolver, new ObjectMapper(), null, null);
     }
 

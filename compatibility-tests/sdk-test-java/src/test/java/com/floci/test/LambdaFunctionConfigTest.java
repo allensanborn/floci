@@ -363,4 +363,22 @@ class LambdaFunctionConfigTest {
                 .isInstanceOf(InvalidParameterValueException.class)
                 .hasMessageContaining(refused);
     }
+
+    @Test
+    @Order(9)
+    @DisplayName("an image function naming an ECR image of another Region is refused, as Lambda refuses it")
+    void imageOfAnotherRegionIsRefused() {
+        String uri = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/fake-repo:latest";
+        String fn = TestFixtures.uniqueName("fn-image-xregion");
+        assertThatThrownBy(() -> lambda.createFunction(CreateFunctionRequest.builder()
+                .functionName(fn)
+                .packageType(PackageType.IMAGE)
+                .role(ROLE)
+                .code(FunctionCode.builder().imageUri(uri).build())
+                .build()))
+                .isInstanceOf(InvalidParameterValueException.class)
+                .hasMessageContaining("Source image " + uri + " is not valid. Provide a valid source image.");
+        assertThatThrownBy(() -> lambda.getFunction(GetFunctionRequest.builder().functionName(fn).build()))
+                .isInstanceOf(ResourceNotFoundException.class);
+    }
 }
