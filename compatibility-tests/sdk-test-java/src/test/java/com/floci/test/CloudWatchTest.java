@@ -309,7 +309,8 @@ class CloudWatchTest {
                 .period(60)
                 .evaluationPeriods(1)
                 .threshold(1.0)
-                .comparisonOperator(ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD));
+                .comparisonOperator(ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD)
+                .treatMissingData("ignore"));
         try {
             assertThatThrownBy(() -> cloudWatchClient.setAlarmState(request -> request
                     .alarmName(alarmName).stateValue(StateValue.ALARM)
