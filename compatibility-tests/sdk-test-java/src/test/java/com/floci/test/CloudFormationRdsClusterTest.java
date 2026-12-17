@@ -104,7 +104,8 @@ class CloudFormationRdsClusterTest {
                 List<Output> outputs = cloudFormation.describeStacks(r -> r.stackName(stackName))
                         .stacks().get(0).outputs();
                 assertThat(outputs).filteredOn(o -> o.outputKey().equals("SnapshotRef"))
-                        .singleElement().extracting(o -> o.outputValue()).isEqualTo(snapshotId);
+                        .singleElement().extracting(o -> o.outputValue())
+                        .isEqualTo(snapshots.get(0).dbClusterSnapshotArn());
                 assertThat(outputs).filteredOn(o -> o.outputKey().equals("SnapshotArn"))
                         .singleElement().extracting(o -> o.outputValue())
                         .isEqualTo(snapshots.get(0).dbClusterSnapshotArn());
