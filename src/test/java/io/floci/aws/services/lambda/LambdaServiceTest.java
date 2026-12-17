@@ -728,6 +728,16 @@ class LambdaServiceTest {
     }
 
     @Test
+    void createImageFunctionRefusesAnImageOfAnotherRegionsRegistryWhenEcrIsDisabled() {
+        ecrHoldingAppV1();
+        when(service.ecrService.isDisabled()).thenReturn(true);
+        String uri = ECR_HOST.replace("us-east-1", "us-west-2") + "app:v1";
+        AwsException ex = assertThrows(AwsException.class,
+                () -> service.createFunction(REGION, imageRequest("img-xregion-off", uri)));
+        assertEquals("Source image " + uri + " is not valid. Provide a valid source image.", ex.getMessage());
+    }
+
+    @Test
     void createImageFunctionAcceptsAPushedImageAndOneItCannotCheck() {
         ecrHoldingAppV1();
         service.createFunction(REGION, imageRequest("img-pushed", ECR_HOST + "app:v1"));

@@ -1054,7 +1054,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
     /** The refusal {@link #requireSourceImage} would throw, or null; lets UpdateFunctionCode ask before its lock. */
     private AwsException checkSourceImage(String region, String imageUri) {
         Optional<EcrRegistryManager.EcrImage> image = EcrRegistryManager.ecrImage(imageUri);
-        if (image.isEmpty() || ecrService == null || ecrService.isDisabled()) {
+        if (image.isEmpty()) {
             return null;
         }
         EcrRegistryManager.EcrImage ref = image.get();
@@ -1062,7 +1062,8 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             return new AwsException("InvalidParameterValueException",
                     "Source image " + imageUri + " is not valid. Provide a valid source image.", 400);
         }
-        if (!regionResolver.getAccountId().equals(ref.registryId())) {
+        if (ecrService == null || ecrService.isDisabled()
+                || !regionResolver.getAccountId().equals(ref.registryId())) {
             return null;
         }
         try {
