@@ -3041,9 +3041,9 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
         // Docker daemon was reachable) has no data to dump, so any engine gets a metadata snapshot with an
         // empty dump. Any other cluster with no container right now (daemon unreachable at this moment,
         // e.g. after a restart, or a record saved before the flag existed) may have real data on its
-        // volume that this dump can't read; refuse rather than silently snapshot it empty. With a container only the Postgres dump exists, and
-        // it fails rather than snapshot a database empty; an empty snapshot of a real MySQL database would
-        // lose its data.
+        // volume that this dump can't read; refuse rather than silently snapshot it empty. With a
+        // container only the Postgres dump exists, and it fails rather than snapshot a database empty;
+        // an empty snapshot of a real MySQL database would lose its data.
         boolean mock = config.services().rds().mock();
         boolean live = !mock && cluster.getContainerId() != null;
         if (!mock && !live && !cluster.isBackendNeverStarted()) {

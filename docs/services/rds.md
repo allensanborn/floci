@@ -467,7 +467,7 @@ mock mode, a cluster whose container has never started (for example, one created
 was reachable) gets the same metadata-only snapshot, since there is nothing to dump. A cluster that
 has started a container before but has none running right now (the daemon became unreachable after
 a restart) refuses `CreateDBClusterSnapshot`, since its volume may hold data this dump cannot read.
-A cluster saved by an older Floci, before it recorded this, counts as started for the same reason.
+A cluster saved by an older Floci, before it recorded this, is treated as possibly holding data for the same reason.
 A snapshot of a cluster with a running container is taken for Postgres only; MySQL-family cluster
 snapshots of a running container are not supported yet.
 
