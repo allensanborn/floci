@@ -16,9 +16,9 @@ images:
       virtualizationType: hvm
       rootDeviceType: ebs
     canonical:
-      baseUrl: https://cloud-images.ubuntu.com/releases/noble/release
+      baseUrl: https://cloud-images.ubuntu.com/releases/noble/release-20261213
       rootfs: ubuntu-24.04-server-cloudimg-arm64-root.tar.xz
-      rootfsSha256: 15188696da114a3ffd3d3554f5858a0c3ac257933656e85feb4e0e83ad542b4a
+      rootfsSha256: 218c75aedaab045cbde23e5c34dd0ec69751e241bf49925df86283d05a456c60
       manifest: ubuntu-24.04-server-cloudimg-arm64.manifest
     docker:
       image: floci/ami-ubuntu:24.04-arm64
@@ -42,7 +42,7 @@ images:
       virtualizationType: hvm
       rootDeviceType: ebs
     canonical:
-      baseUrl: https://cloud-images.ubuntu.com/releases/noble/release
+      baseUrl: https://cloud-images.ubuntu.com/releases/noble/release-20261213
       rootfs: ubuntu-24.04-server-cloudimg-amd64-root.tar.xz
       rootfsSha256: 3dc5a4acd5a90cbe98ce189c799ecde7e91bbf00ea4953192cc7f2ae9b4c9bf7
       manifest: ubuntu-24.04-server-cloudimg-amd64.manifest
@@ -68,7 +68,7 @@ images:
       virtualizationType: hvm
       rootDeviceType: ebs
     canonical:
-      baseUrl: https://cloud-images.ubuntu.com/releases/resolute/release
+      baseUrl: https://cloud-images.ubuntu.com/releases/resolute/release-20261212
       rootfs: ubuntu-26.04-server-cloudimg-amd64-root.tar.xz
       rootfsSha256: 38f3416bfa1a1d806598cf1185752eaaa8d862a0838cc2ef4eb59fb77272ed63
       manifest: ubuntu-26.04-server-cloudimg-amd64.manifest
@@ -94,7 +94,7 @@ images:
       virtualizationType: hvm
       rootDeviceType: ebs
     canonical:
-      baseUrl: https://cloud-images.ubuntu.com/releases/resolute/release
+      baseUrl: https://cloud-images.ubuntu.com/releases/resolute/release-20261212
       rootfs: ubuntu-26.04-server-cloudimg-arm64-root.tar.xz
       rootfsSha256: ba571e764a704e8b51ae92fddb5e1d9646884f07a563abda78b90ec5f3e3d335
       manifest: ubuntu-26.04-server-cloudimg-arm64.manifest

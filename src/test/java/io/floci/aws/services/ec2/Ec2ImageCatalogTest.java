@@ -40,6 +40,7 @@ class Ec2ImageCatalogTest {
                 "ami-ubuntu2604-arm64",
                 "ami-ubuntu2604-amd64",
                 "ami-ubuntu2404-cloud-arm64",
+                "ami-ubuntu2404-cloud-amd64",
                 "ami-ubuntu2604-cloud-amd64",
                 "ami-ubuntu2604-cloud-arm64",
                 "ami-debian12",
@@ -190,18 +191,20 @@ class Ec2ImageCatalogTest {
     }
 
     @Test
-    void ubuntu2604CloudEntriesBootSystemdGuestsAndLeaveThePublicParametersToThePlainEntries() {
-        for (String arch : List.of("amd64", "arm64")) {
-            ResolvedAmiImage image = amiImageResolver.resolveImage("ami-ubuntu2604-cloud-" + arch);
-            assertEquals("floci/ami-ubuntu:26.04-" + arch, image.dockerImage());
+    void ubuntuCloudAmd64AndUbuntu2604CloudEntriesBootSystemdGuestsWithoutPublicParameters() {
+        for (String id : List.of("2404-cloud-amd64", "2604-cloud-amd64", "2604-cloud-arm64")) {
+            String arch = id.substring(id.indexOf("cloud-") + 6);
+            String ver = id.startsWith("24") ? "24.04" : "26.04";
+            ResolvedAmiImage image = amiImageResolver.resolveImage("ami-ubuntu" + id);
+            assertEquals("floci/ami-ubuntu:" + ver + "-" + arch, image.dockerImage());
             assertEquals("linux/" + arch, image.dockerPlatform());
             assertEquals(ResolvedAmiImage.SYSTEMD_RUNTIME, image.guestRuntime());
             assertTrue(image.cloudInit());
-            assertTrue(imageCatalog.findByIdOrAlias("ami-ubuntu2604-cloud-" + arch).orElseThrow()
+            assertTrue(imageCatalog.findByIdOrAlias("ami-ubuntu" + id).orElseThrow()
                     .publicParameterNames().isEmpty());
-            // The plain 26.04 entry still boots the Docker-library image without systemd.
-            ResolvedAmiImage plain = amiImageResolver.resolveImage("ami-ubuntu2604-" + arch);
-            assertEquals("public.ecr.aws/docker/library/ubuntu:26.04", plain.dockerImage());
+            // The plain entry still boots the Docker-library image without systemd.
+            ResolvedAmiImage plain = amiImageResolver.resolveImage("ami-ubuntu" + id.replace("cloud-", ""));
+            assertEquals("public.ecr.aws/docker/library/ubuntu:" + ver, plain.dockerImage());
             assertFalse(plain.systemd());
         }
     }

@@ -164,15 +164,15 @@ class AmiImageToolTest {
         AmiImageTool.Catalog catalog = JacksonConfig.yamlMapper().readValue(
                 Path.of("src/main/resources/ec2/image-catalog.yaml").toFile(), AmiImageTool.Catalog.class);
         for (AmiImageTool.ImageSpec image : metadata.images) {
+            assertTrue(image.canonical.baseUrl.matches(
+                    "https://cloud-images\\.ubuntu\\.com/releases/\\w+/release-\\d{8}"), image.id);
             assertTrue(image.canonical.rootfsSha256.matches("[0-9a-f]{64}"), image.id);
             assertEquals("floci/ami-ubuntu:" + image.version + "-" + image.architecture, image.docker.image);
-            if (image.version.equals("26.04")) {
-                AmiImageTool.CatalogImage entry = catalog.images.stream()
-                        .filter(candidate -> image.catalogImageId.equals(candidate.imageId))
-                        .findFirst().orElseThrow(() -> new AssertionError(image.catalogImageId));
-                assertEquals(image.docker.image, entry.dockerImage, image.id);
-                assertEquals(image.aws.name, entry.name, image.id);
-            }
+            AmiImageTool.CatalogImage entry = catalog.images.stream()
+                    .filter(candidate -> image.catalogImageId.equals(candidate.imageId))
+                    .findFirst().orElseThrow(() -> new AssertionError(image.catalogImageId));
+            assertEquals(image.docker.image, entry.dockerImage, image.id);
+            assertEquals(image.aws.name, entry.name, image.id);
         }
     }
 

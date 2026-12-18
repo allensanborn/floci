@@ -364,6 +364,7 @@ metadata.
 | `ami-ubuntu2604-arm64` | | `public.ecr.aws/docker/library/ubuntu:26.04` |
 | `ami-ubuntu2604-amd64` | | `public.ecr.aws/docker/library/ubuntu:26.04` |
 | `ami-ubuntu2404-cloud-arm64` | `ami-ubuntu2404-cloud` | `floci/ami-ubuntu:24.04-arm64` |
+| `ami-ubuntu2404-cloud-amd64` | | `floci/ami-ubuntu:24.04-amd64` |
 | `ami-ubuntu2604-cloud-amd64` | | `floci/ami-ubuntu:26.04-amd64` |
 | `ami-ubuntu2604-cloud-arm64` | | `floci/ami-ubuntu:26.04-arm64` |
 | `ami-debian12` | | `public.ecr.aws/docker/library/debian:12` |
@@ -413,6 +414,8 @@ lifecycle. The cloud-image-derived entry is a separate AMI ID and alias, so
 `DescribeImages` can advertise it while existing callers continue to get the
 old behavior unless they choose `ami-ubuntu2404-cloud-arm64` or the
 `ami-ubuntu2404-cloud` alias.
+
+Recipes pin dated Canonical directories (`releases/<codename>/release-YYYYMMDD`), which Canonical prunes after a few months; refresh a recipe by updating the date and checksums.
 
 The Java metadata-driven builder lives at `io.floci.aws.tools.ami.AmiImageTool`. Its recipe is checked in at `docker/ec2/ami-images/image-build-metadata.yaml`, and generated context/provenance defaults to `target/ami-images/<image-id>/`.
 

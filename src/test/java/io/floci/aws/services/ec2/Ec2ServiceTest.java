@@ -4662,7 +4662,7 @@ class Ec2ServiceTest {
         assertEquals(List.of("ami-0abcdef1234567890"), service.describeImages("us-east-1", List.of(), List.of(),
                 Map.of("block-device-mapping.volume-type", List.of("gp2"))).stream().map(Image::getImageId).toList());
         assertEquals(Set.of("ami-ubuntu2404-arm64", "ami-ubuntu2404-amd64", "ami-ubuntu2604-arm64", "ami-ubuntu2604-amd64",
-                "ami-ubuntu2404-cloud-arm64", "ami-ubuntu2604-cloud-amd64", "ami-ubuntu2604-cloud-arm64"),
+                "ami-ubuntu2404-cloud-arm64", "ami-ubuntu2404-cloud-amd64", "ami-ubuntu2604-cloud-amd64", "ami-ubuntu2604-cloud-arm64"),
                 service.describeImages("us-east-1", List.of(), List.of(),
                         Map.of("block-device-mapping.volume-type", List.of("gp3"))).stream()
                         .map(Image::getImageId).collect(Collectors.toSet()));
