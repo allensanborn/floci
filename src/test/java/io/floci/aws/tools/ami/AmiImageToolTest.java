@@ -1,6 +1,7 @@
 package io.floci.aws.tools.ami;
 
 import io.floci.aws.core.common.Digests;
+import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.testing.MainSources;
 import io.floci.aws.testing.ParallelLocks;
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -151,6 +153,27 @@ class AmiImageToolTest {
                 """);
 
         assertThrows(IllegalArgumentException.class, () -> AmiImageTool.loadMetadata(badDockerMetadata));
+    }
+
+    @Test
+    void checkedInRecipesCoverUbuntuAmd64AndArm64AndMatchTheirCatalogEntries() throws Exception {
+        AmiImageTool.Metadata metadata = AmiImageTool.loadMetadata(AmiImageTool.DEFAULT_METADATA);
+        assertEquals(List.of("ubuntu-24.04-arm64", "ubuntu-24.04-amd64", "ubuntu-26.04-amd64", "ubuntu-26.04-arm64"),
+                metadata.images.stream().map(image -> image.id).toList());
+
+        AmiImageTool.Catalog catalog = JacksonConfig.yamlMapper().readValue(
+                Path.of("src/main/resources/ec2/image-catalog.yaml").toFile(), AmiImageTool.Catalog.class);
+        for (AmiImageTool.ImageSpec image : metadata.images) {
+            assertTrue(image.canonical.rootfsSha256.matches("[0-9a-f]{64}"), image.id);
+            assertEquals("floci/ami-ubuntu:" + image.version + "-" + image.architecture, image.docker.image);
+            if (image.version.equals("26.04")) {
+                AmiImageTool.CatalogImage entry = catalog.images.stream()
+                        .filter(candidate -> image.catalogImageId.equals(candidate.imageId))
+                        .findFirst().orElseThrow(() -> new AssertionError(image.catalogImageId));
+                assertEquals(image.docker.image, entry.dockerImage, image.id);
+                assertEquals(image.aws.name, entry.name, image.id);
+            }
+        }
     }
 
     @Test

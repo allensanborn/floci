@@ -40,6 +40,8 @@ class Ec2ImageCatalogTest {
                 "ami-ubuntu2604-arm64",
                 "ami-ubuntu2604-amd64",
                 "ami-ubuntu2404-cloud-arm64",
+                "ami-ubuntu2604-cloud-amd64",
+                "ami-ubuntu2604-cloud-arm64",
                 "ami-debian12",
                 "ami-alpine",
                 "ami-0abcdef1234567893",
@@ -185,6 +187,23 @@ class Ec2ImageCatalogTest {
         assertEquals(ResolvedAmiImage.SYSTEMD_RUNTIME, image.guestRuntime());
         assertTrue(image.cloudInit());
         assertTrue(image.systemd());
+    }
+
+    @Test
+    void ubuntu2604CloudEntriesBootSystemdGuestsAndLeaveThePublicParametersToThePlainEntries() {
+        for (String arch : List.of("amd64", "arm64")) {
+            ResolvedAmiImage image = amiImageResolver.resolveImage("ami-ubuntu2604-cloud-" + arch);
+            assertEquals("floci/ami-ubuntu:26.04-" + arch, image.dockerImage());
+            assertEquals("linux/" + arch, image.dockerPlatform());
+            assertEquals(ResolvedAmiImage.SYSTEMD_RUNTIME, image.guestRuntime());
+            assertTrue(image.cloudInit());
+            assertTrue(imageCatalog.findByIdOrAlias("ami-ubuntu2604-cloud-" + arch).orElseThrow()
+                    .publicParameterNames().isEmpty());
+            // The plain 26.04 entry still boots the Docker-library image without systemd.
+            ResolvedAmiImage plain = amiImageResolver.resolveImage("ami-ubuntu2604-" + arch);
+            assertEquals("public.ecr.aws/docker/library/ubuntu:26.04", plain.dockerImage());
+            assertFalse(plain.systemd());
+        }
     }
 
     @Test
