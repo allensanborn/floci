@@ -28,7 +28,7 @@ public class AmazonMqConfigurationService {
 
     private static final Set<String> ENGINES = Set.of("ACTIVEMQ", "RABBITMQ");
     private static final Set<String> AUTH_STRATEGIES = Set.of("SIMPLE", "LDAP", "CONFIG_MANAGED");
-    private static final String DEFAULT_ACTIVEMQ_VERSION = "5.17.6";
+    private static final String DEFAULT_ACTIVEMQ_VERSION = "5.19";
     static final int DEFAULT_PAGE = 20;
     static final int MAX_PAGE = 100;
 
@@ -108,7 +108,7 @@ public class AmazonMqConfigurationService {
         try {
             Base64.getDecoder().decode(data);
         } catch (IllegalArgumentException e) {
-            throw new AwsException("BadRequestException", "Data must be base64 encoded.", 400);
+            throw new AwsException("BadRequestException", "Make sure your configuration data is base64-encoded.", 400);
         }
         synchronized (lock) {
             if (deleted.get(tombstone(id)).isPresent()) {
@@ -118,7 +118,8 @@ public class AmazonMqConfigurationService {
             MqConfiguration c = storage.get(id).filter(this::isCurrentRegion).orElseThrow(() -> new AwsException(
                     "NotFoundException", "Configuration ID [" + id
                     + "] could not be found. Check the ID and try again.", 404));
-            c.revisions.add(revision(c.latest().revision + 1, description, data));
+            // An update without a Description stores "": Configuration.Description is required in the model.
+            c.revisions.add(revision(c.latest().revision + 1, description == null ? "" : description, data));
             storage.put(id, c);
             return c;
         }
@@ -131,15 +132,17 @@ public class AmazonMqConfigurationService {
     public void delete(String id) {
         synchronized (lock) {
             describe(id);
-            storage.delete(id);
+            // Tombstone first: a crash between the two leaves an id that answers Conflict, not not-found.
             deleted.put(tombstone(id), true);
+            storage.delete(id);
         }
     }
 
-    public Revision revision(String id, int revision) {
-        return describe(id).revisions.stream().filter(r -> r.revision == revision).findFirst()
-                .orElseThrow(() -> new AwsException("NotFoundException",
-                        "Revision " + revision + " not found for configuration " + id, 404));
+    // A revision that is not an integer cannot exist, so it is not-found like any other, as AWS answers.
+    public Revision revision(String id, String revision) {
+        return describe(id).revisions.stream().filter(r -> String.valueOf(r.revision).equals(revision)).findFirst()
+                .orElseThrow(() -> new AwsException("NotFoundException", "Configuration revision [" + revision
+                        + "] of configuration ID [" + id + "] can't be found. Make sure it exists.", 404));
     }
 
     public PaginatedResult<Revision> revisions(String id, Integer maxResults, String nextToken) {

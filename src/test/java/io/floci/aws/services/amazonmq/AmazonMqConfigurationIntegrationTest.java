@@ -201,7 +201,7 @@ class AmazonMqConfigurationIntegrationTest {
             .extract().path("id");
         signedFor("mq")
         .when().get("/v1/configurations").then().statusCode(200)
-            .body("configurations.find { it.name == 'mq-cfg-nover' }.engineVersion", equalTo("5.17.6"));
+            .body("configurations.find { it.name == 'mq-cfg-nover' }.engineVersion", equalTo("5.19"));
     }
 
     @Test
@@ -209,7 +209,8 @@ class AmazonMqConfigurationIntegrationTest {
         String id = create("mq-cfg-badb64");
         signedFor("mq").body("{\"data\": \"not base64!\", \"description\": \"x\"}")
         .when().put("/v1/configurations/{id}", id).then().statusCode(400)
-            .body("__type", equalTo("BadRequestException"));
+            .body("__type", equalTo("BadRequestException"))
+            .body("message", equalTo("Make sure your configuration data is base64-encoded."));
     }
 
     @Test
@@ -224,6 +225,11 @@ class AmazonMqConfigurationIntegrationTest {
         String id = create("mq-cfg-norev");
         signedFor("mq")
         .when().get("/v1/configurations/{id}/revisions/99", id).then().statusCode(404)
+            .body("__type", equalTo("NotFoundException"))
+            .body("message", equalTo("Configuration revision [99] of configuration ID [" + id
+                    + "] can't be found. Make sure it exists."));
+        signedFor("mq")
+        .when().get("/v1/configurations/{id}/revisions/abc", id).then().statusCode(404)
             .body("__type", equalTo("NotFoundException"));
     }
 

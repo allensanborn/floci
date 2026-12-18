@@ -120,13 +120,7 @@ public class AmazonMqController {
     @Path(CONFIGURATIONS + "/{configuration-id}/revisions/{revision}")
     public Response describeConfigurationRevision(@PathParam("configuration-id") String id,
                                                   @PathParam("revision") String revision) {
-        int number;
-        try {
-            number = Integer.parseInt(revision);
-        } catch (NumberFormatException e) {
-            throw new AwsException("BadRequestException", "Invalid revision: " + revision, 400);
-        }
-        Revision r = configurations.revision(id, number);
+        Revision r = configurations.revision(id, revision);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("configurationId", id);
         body.put("created", r.created);
