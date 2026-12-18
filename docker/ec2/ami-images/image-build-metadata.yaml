@@ -12,7 +12,7 @@ images:
       ownerId: "099720109477"
       imageId: ami-ubuntu2404-arm64
       name: ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-arm64-server-20260515
-      creationDate: "2026-05-15T00:00:00.000Z"
+      creationDate: "2026-05-14T23:59:59.000Z"
       virtualizationType: hvm
       rootDeviceType: ebs
     canonical:
@@ -38,7 +38,7 @@ images:
       ownerId: "099720109477"
       imageId: ami-ubuntu2404-amd64
       name: ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20260515
-      creationDate: "2026-05-15T00:00:00.000Z"
+      creationDate: "2026-05-14T23:59:59.000Z"
       virtualizationType: hvm
       rootDeviceType: ebs
     canonical:
@@ -64,7 +64,7 @@ images:
       ownerId: "099720109477"
       imageId: ami-ubuntu2604-amd64
       name: ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-20260604
-      creationDate: "2026-06-04T00:00:00.000Z"
+      creationDate: "2026-06-03T23:59:59.000Z"
       virtualizationType: hvm
       rootDeviceType: ebs
     canonical:
@@ -90,7 +90,7 @@ images:
       ownerId: "099720109477"
       imageId: ami-ubuntu2604-arm64
       name: ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-arm64-server-20260604
-      creationDate: "2026-06-04T00:00:00.000Z"
+      creationDate: "2026-06-03T23:59:59.000Z"
       virtualizationType: hvm
       rootDeviceType: ebs
     canonical:

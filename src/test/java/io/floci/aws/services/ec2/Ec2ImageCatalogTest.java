@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -209,6 +210,10 @@ class Ec2ImageCatalogTest {
         Ec2ImageCatalog.CatalogImage entry = imageCatalog.findByIdOrAlias(cloudId).orElseThrow();
         assertTrue(entry.publicParameterNames().isEmpty());
         assertEquals(description, entry.description);
+        // A most-recent lookup over the shared AMI name must pick the plain image, which needs no privileged mode.
+        Ec2ImageCatalog.CatalogImage plainEntry = imageCatalog.findByIdOrAlias(plainId).orElseThrow();
+        assertEquals(plainEntry.name, entry.name);
+        assertTrue(Instant.parse(plainEntry.creationDate).isAfter(Instant.parse(entry.creationDate)));
         // The plain entry still boots the Docker-library image without systemd.
         ResolvedAmiImage plain = amiImageResolver.resolveImage(plainId);
         assertEquals(plainDockerImage, plain.dockerImage());

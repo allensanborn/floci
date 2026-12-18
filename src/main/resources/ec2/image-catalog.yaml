@@ -157,7 +157,7 @@ images:
     architecture: arm64
     rootDeviceType: ebs
     virtualizationType: hvm
-    creationDate: "2026-05-15T00:00:00.000Z"
+    creationDate: "2026-05-14T23:59:59.000Z"
     guestRuntime: systemd
     cloudInit: true
     provenance: target/ami-images/ubuntu-24.04-arm64/provenance.yaml
@@ -172,7 +172,7 @@ images:
     architecture: x86_64
     rootDeviceType: ebs
     virtualizationType: hvm
-    creationDate: "2026-05-15T00:00:00.000Z"
+    creationDate: "2026-05-14T23:59:59.000Z"
     guestRuntime: systemd
     cloudInit: true
     provenance: target/ami-images/ubuntu-24.04-amd64/provenance.yaml
@@ -187,7 +187,7 @@ images:
     architecture: x86_64
     rootDeviceType: ebs
     virtualizationType: hvm
-    creationDate: "2026-06-04T00:00:00.000Z"
+    creationDate: "2026-06-03T23:59:59.000Z"
     guestRuntime: systemd
     cloudInit: true
     provenance: target/ami-images/ubuntu-26.04-amd64/provenance.yaml
@@ -202,7 +202,7 @@ images:
     architecture: arm64
     rootDeviceType: ebs
     virtualizationType: hvm
-    creationDate: "2026-06-04T00:00:00.000Z"
+    creationDate: "2026-06-03T23:59:59.000Z"
     guestRuntime: systemd
     cloudInit: true
     provenance: target/ami-images/ubuntu-26.04-arm64/provenance.yaml

@@ -415,6 +415,8 @@ lifecycle. The cloud-image-derived entry is a separate AMI ID and alias, so
 old behavior unless they choose `ami-ubuntu2404-cloud-arm64` or the
 `ami-ubuntu2404-cloud` alias.
 
+Each cloud entry reuses its plain twin's Canonical AMI name, so a name-pattern `DescribeImages` returns both, and carries a creation date one second earlier, so a most-recent lookup (such as Terraform's `aws_ami` with `most_recent`) picks the plain image. Choose the cloud image by its ID.
+
 Recipes pin dated Canonical directories (`releases/<codename>/release-YYYYMMDD`), which Canonical prunes after a few months; refresh a recipe by updating the date and checksums.
 
 The Java metadata-driven builder lives at `io.floci.aws.tools.ami.AmiImageTool`. Its recipe is checked in at `docker/ec2/ami-images/image-build-metadata.yaml`, and generated context/provenance defaults to `target/ami-images/<image-id>/`.

@@ -179,6 +179,7 @@ class AmiImageToolTest {
                     .findFirst().orElseThrow(() -> new AssertionError(image.catalogImageId));
             assertEquals(image.docker.image, entry.dockerImage, image.id);
             assertEquals(image.aws.name, entry.name, image.id);
+            assertEquals(image.aws.creationDate, entry.creationDate, image.id);
         }
     }
 
