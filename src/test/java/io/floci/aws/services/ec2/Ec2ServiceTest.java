@@ -8075,6 +8075,28 @@ class Ec2ServiceTest {
     }
 
     @Test
+    void retiringARuleTheSuccessorRepeatsDropsItsTags() {
+        Ec2Service service = mockModeService();
+        String groupId = service.createSecurityGroup("us-east-1", "web", "web", null).getGroupId();
+        SecurityGroupRule previous = service.authorizeSecurityGroupIngress("us-east-1", groupId,
+                List.of(ipv6Permission("2001:db8:1::/64"))).getFirst();
+        service.createTags("us-east-1", List.of(previous.getSecurityGroupRuleId()), List.of(new Tag("owner", "team")));
+        SecurityGroupRule successor = new SecurityGroupRule();
+        successor.setSecurityGroupRuleId("sgr-successor");
+        successor.setGroupId(groupId);
+        successor.setEgress(previous.isEgress());
+        successor.setIpProtocol(previous.getIpProtocol());
+        successor.setFromPort(previous.getFromPort());
+        successor.setToPort(previous.getToPort());
+        successor.setCidrIpv6(previous.getCidrIpv6());
+
+        service.deleteSupersededRule("us-east-1", previous.getSecurityGroupRuleId(), successor);
+
+        assertTrue(service.describeTags("us-east-1",
+                Map.of("resource-id", List.of(previous.getSecurityGroupRuleId()))).isEmpty());
+    }
+
+    @Test
     void deletingAPeerGroupRuleRevokesThatPeerAndNotAnotherOnTheSamePort() {
         Ec2Service service = mockModeService();
         String groupId = service.createSecurityGroup("us-east-1", "web", "web", null).getGroupId();

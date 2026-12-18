@@ -162,6 +162,7 @@ class SecurityGroupRuleSdkIntegrationTest {
         List<String> keys = ec2().describeTags(r -> r.filters(f -> f.name("resource-id").values(ruleId)))
                 .tags().stream().map(TagDescription::key).toList();
         assertEquals(List.of("owner"), keys);
+        assertEquals(List.of("owner"), rules(groupId).getFirst().tags().stream().map(Tag::key).toList());
     }
 
     @Test

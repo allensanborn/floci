@@ -11320,6 +11320,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         String groupId = rule.getGroupId();
         if (groupId == null) {
             securityGroupRules.delete(key(region, securityGroupRuleId));
+            removeTags(region, securityGroupRuleId);
             return true;
         }
         synchronized (lockFor(key(region, groupId))) {
@@ -11349,6 +11350,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                         && prev.isEgress() == successor.isEgress() && ruleKey(prev).equals(ruleKey(successor));
                 if (samePermission) {
                     securityGroupRules.delete(key(region, previousRuleId));
+                    removeTags(region, previousRuleId);
                 }
             }
         }

@@ -16,7 +16,10 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.startsWith;
 
-/** How security group rules read back after authorize, revoke and description updates. */
+/**
+ * How security group rules read back after authorize, revoke and description updates. SDK-client coverage of the
+ * same operations is in {@link SecurityGroupRuleSdkIntegrationTest}.
+ */
 @QuarkusTest
 class SecurityGroupRuleShapeIntegrationTest {
 
