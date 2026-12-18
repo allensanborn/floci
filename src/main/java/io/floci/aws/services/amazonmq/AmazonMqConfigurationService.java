@@ -16,7 +16,6 @@ import tools.jackson.core.type.TypeReference;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,8 +34,7 @@ public class AmazonMqConfigurationService {
 
     private final Object lock = new Object();
     // Ids of deleted configurations: AWS answers UpdateConfiguration on one with a conflict, not not-found.
-    // shortcut: in memory only, so after a restart a deleted id reads as never issued.
-    private final Set<String> deleted = new HashSet<>();
+    private final StorageBackend<String, Boolean> deleted;
 
     private final StorageBackend<String, MqConfiguration> storage;
     private final RegionResolver regionResolver;
@@ -45,6 +43,8 @@ public class AmazonMqConfigurationService {
     AmazonMqConfigurationService(StorageFactory storageFactory, RegionResolver regionResolver) {
         this.storage = storageFactory.create("amazonmq", "amazonmq-configurations.json",
                 new TypeReference<Map<String, MqConfiguration>>() {});
+        this.deleted = storageFactory.create("amazonmq", "amazonmq-deleted-configurations.json",
+                new TypeReference<Map<String, Boolean>>() {});
         this.regionResolver = regionResolver;
     }
 
@@ -111,7 +111,7 @@ public class AmazonMqConfigurationService {
             throw new AwsException("BadRequestException", "Data must be base64 encoded.", 400);
         }
         synchronized (lock) {
-            if (deleted.contains(tombstone(id))) {
+            if (deleted.get(tombstone(id)).isPresent()) {
                 throw new AwsException("ConflictException", "Concurrent update to Configuration [" + id
                         + "]. Retry to create a new revision.", 409);
             }
@@ -132,7 +132,7 @@ public class AmazonMqConfigurationService {
         synchronized (lock) {
             describe(id);
             storage.delete(id);
-            deleted.add(tombstone(id));
+            deleted.put(tombstone(id), true);
         }
     }
 
