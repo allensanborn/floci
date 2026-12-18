@@ -7,6 +7,8 @@ import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.services.ec2.model.LaunchTemplateData;
 import io.floci.aws.services.ec2.model.Tag;
+import io.floci.aws.services.ec2.model.VpcPeeringConnection;
+import io.floci.aws.services.ec2.model.VpcPeeringConnectionVpcInfo;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.MultivaluedHashMap;
@@ -20,7 +22,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-/** Resolves EC2 names and attachments and reads the tags of the resource an ARN names. */
+/**
+ * Resolves EC2 names, attachments, and IAM instance profile and network ACL associations, the VPC a request reaches
+ * through the peering connection it names, and reads the tags of the resource an ARN names.
+ */
 @ApplicationScoped
 public class Ec2StoredResourceArns implements StoredResourceArns {
 
@@ -60,6 +65,29 @@ public class Ec2StoredResourceArns implements StoredResourceArns {
         return tags;
     }
 
+    /**
+     * The VPC an AcceptVpcPeeringConnection request acts on through the peering connection it names
+     * ({@code VpcPeeringConnectionId}): the connection's accepter VPC, in its own Region and account, which the VPC
+     * Peering Guide's policy granting acceptance "if the VPC has the tag Purpose=Peering" reads, on {@code vpc/*} in
+     * the accepting account. None for a connection the caller does not see from the Region, which the handler refuses,
+     * and for another member.
+     */
+    @Override
+    public List<String> through(String member, String value, String region) {
+        if (!"VpcPeeringConnectionId".equals(member)) {
+            return List.of();
+        }
+        Object held = ec2.heldResources(region, "vpc-peering-connection", List.of(value)).get(value);
+        VpcPeeringConnectionVpcInfo accepter = held instanceof VpcPeeringConnection pcx
+                ? pcx.getAccepterVpcInfo() : null;
+        if (accepter == null || !isSet(accepter.getVpcId()) || !isSet(accepter.getOwnerId())
+                || !isSet(accepter.getRegion())) {
+            return List.of();
+        }
+        return List.of(AwsArnUtils.Arn.of("ec2", accepter.getRegion(), accepter.getOwnerId(),
+                "vpc/" + accepter.getVpcId()).toString());
+    }
+
     @Override
     public Optional<String> findByMembers(String type, List<String> names, String region) {
         if (("instance".equals(type) || "network-interface".equals(type)) && names.size() == 1) {
@@ -68,6 +96,24 @@ public class Ec2StoredResourceArns implements StoredResourceArns {
                     .findFirst();
         }
         return find(type, names, region);
+    }
+
+    /**
+     * As {@link #findByMembers(String, List, String)}, and the instance an IAM instance profile association links,
+     * which ReplaceIamInstanceProfileAssociation and DisassociateIamInstanceProfile name by its {@code AssociationId},
+     * and the subnet a network ACL association links, which ReplaceNetworkAclAssociation names so, as EC2 holds each
+     * for the caller; none for an association it does not hold, which the handler refuses.
+     */
+    @Override
+    public Optional<String> findByMembers(String type, List<String> members, List<String> names, String region) {
+        boolean association = List.of("AssociationId").equals(members) && names.size() == 1;
+        if (association && "instance".equals(type)) {
+            return ec2.iamInstanceProfileAssociationInstanceArn(region, names.getFirst());
+        }
+        if (association && "subnet".equals(type)) {
+            return ec2.networkAclAssociationSubnetArn(region, names.getFirst());
+        }
+        return findByMembers(type, names, region);
     }
 
     /**
