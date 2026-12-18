@@ -63,6 +63,8 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -108,6 +110,8 @@ public class CloudWatchMetricsService implements Resettable {
     private final StorageBackend<String, AlarmHistoryItem> historyStore;
     private final RegionResolver regionResolver;
     private final AlarmSnsNotifier alarmSnsNotifier;
+    /** Told when SetAlarmState changes an alarm's state; {@link AlarmEvaluator} registers itself to dispatch actions. */
+    private final List<BiConsumer<String, String>> forcedStateListeners = new CopyOnWriteArrayList<>();
     /** Republishes vended datapoints while OTel enrichment runs; null where nothing republishes them. */
     private final VendedMetricsEnrichment vendedEnrichment;
     private long lastHistorySequence;
@@ -955,7 +959,7 @@ public class CloudWatchMetricsService implements Resettable {
     private static ObjectNode snapshot(Alarm alarm) {
         ObjectNode node = MAPPER.valueToTree(alarm);
         node.remove(List.of("region", "tags", "stateReason", "stateReasonData", "alarmType",
-                "stateTransitionedTimestamp", "evaluationState", "contributors", "lastEvaluatedAt", "revision"));
+                "stateTransitionedTimestamp", "stateForcedTimestamp", "evaluationState", "contributors", "lastEvaluatedAt", "revision"));
         node.put("alarmConfigurationUpdatedTimestamp", AlarmSnsNotifier.TIMESTAMP_FORMAT.format(
                 Instant.ofEpochSecond(alarm.getAlarmConfigurationUpdatedTimestamp())));
         node.put("stateUpdatedTimestamp", AlarmSnsNotifier.TIMESTAMP_FORMAT.format(
@@ -1430,7 +1434,20 @@ public class CloudWatchMetricsService implements Resettable {
         return false;
     }
 
+    /**
+     * SetAlarmState as a client calls it: the state holds until the evaluator's next evaluation period
+     * ({@link AlarmEvaluator} skips the alarm for its period after this), as on AWS
+     * (the hold is capped, see {@link MetricAlarm#stateHeld}).
+     */
+    public void forceAlarmState(String alarmName, String stateValue, String stateReason, String stateReasonData, String region) {
+        setAlarmState(alarmName, stateValue, stateReason, stateReasonData, region, true);
+    }
+
     public void setAlarmState(String alarmName, String stateValue, String stateReason, String stateReasonData, String region) {
+        setAlarmState(alarmName, stateValue, stateReason, stateReasonData, region, false);
+    }
+
+    private void setAlarmState(String alarmName, String stateValue, String stateReason, String stateReasonData, String region, boolean forced) {
         List<String> states = List.of("INSUFFICIENT_DATA", "ALARM", "OK");
         if (stateValue == null || !states.contains(stateValue)) {
             throw SmithyValidationErrors.validationError(stateValue == null ? SmithyValidationErrors.notNull("stateValue")
@@ -1450,14 +1467,23 @@ public class CloudWatchMetricsService implements Resettable {
             throw SmithyValidationErrors.validationError(dataViolation);
         }
         List<AlarmSnsNotifier.Notification> notifications = List.of();
+        boolean forcedChange = false;
         synchronized (this) {
             String key = region + "::" + alarmName;
             Alarm alarm = alarmStore.get(key)
                     .orElseThrow(() -> new AwsException("ResourceNotFound", null, 404));
 
+            long nowSeconds = Instant.now().getEpochSecond();
+            if (!forced && alarm instanceof MetricAlarm held && held.stateHeld(nowSeconds)) {
+                return; // a SetAlarmState landed after the evaluator read this alarm
+            }
             String oldState = alarm.getStateValue();
+            if (forced) {
+                alarm.setStateForcedTimestamp(nowSeconds);
+            }
             changeState(alarm, region, stateValue, stateReason, stateReasonData);
             if (!stateValue.equals(oldState)) {
+                forcedChange = forced;
                 evaluateComposites(region, Set.of(alarmName));
             }
             LOG.infov("SetAlarmState: {0} -> {1}", alarmName, stateValue);
@@ -1468,6 +1494,15 @@ public class CloudWatchMetricsService implements Resettable {
         if (alarmSnsNotifier != null) {
             alarmSnsNotifier.publish(notifications);
         }
+        if (forcedChange) {
+            for (BiConsumer<String, String> listener : forcedStateListeners) {
+                listener.accept(alarmName, region);
+            }
+        }
+    }
+
+    void onForcedState(BiConsumer<String, String> listener) {
+        forcedStateListeners.add(listener);
     }
 
     /**

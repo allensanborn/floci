@@ -108,6 +108,8 @@ public class AlarmEvaluator {
         this.handlers = handlers;
         this.queries = queries;
         this.nanoTime = nanoTime;
+        // SetAlarmState invokes the new state's actions on a change, as AWS does; the hold only skips evaluation
+        metricsService.onForcedState((name, region) -> dispatchWhileInAlarm(name, Double.NaN, region));
     }
 
     @PostConstruct
@@ -226,6 +228,10 @@ public class AlarmEvaluator {
         }
         String region = alarm.getRegion();
         int period = alarm.getPeriod();
+        if (alarm.stateHeld(Instant.now().getEpochSecond())) {
+            // SetAlarmState holds until the next evaluation; its actions fired once, from the listener
+            return;
+        }
         int evaluationPeriods = alarm.getEvaluationPeriods();
         int range = evaluationRange(evaluationPeriods);
         long nowBucket = (Instant.now().getEpochSecond() / period) * period;
@@ -320,11 +326,15 @@ public class AlarmEvaluator {
             metricsService.setAlarmState(alarm.getAlarmName(), newState, reason, null, region);
         }
 
-        if ("ALARM".equals(newState)) {
-            Optional<MetricAlarm> current = metricsService.enabledMetricAlarm(alarm.getAlarmName(), region);
-            if (current.isPresent()) {
-                dispatch(current.get(), latestValue, region);
-            }
+        // Read back rather than trust the local newState: a concurrent SetAlarmState can hold the
+        // write above, and dispatch must follow what actually landed, not what this tick computed.
+        dispatchWhileInAlarm(alarm.getAlarmName(), latestValue, region);
+    }
+
+    private void dispatchWhileInAlarm(String alarmName, double metricValue, String region) {
+        Optional<MetricAlarm> current = metricsService.enabledMetricAlarm(alarmName, region);
+        if (current.isPresent() && "ALARM".equals(current.get().getStateValue())) {
+            dispatch(current.get(), metricValue, region);
         }
     }
 
