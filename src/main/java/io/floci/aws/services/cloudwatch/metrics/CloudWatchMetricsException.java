@@ -46,6 +46,10 @@ class CloudWatchMetricsException extends AwsException {
                 message, 400);
     }
 
+    static CloudWatchMetricsException invalidFormat() {
+        return new CloudWatchMetricsException("InvalidFormat", "InvalidFormatFault", null, 400);
+    }
+
     @Override
     public String jsonType() {
         return jsonType;
