@@ -4,6 +4,8 @@ import io.floci.aws.core.common.AwsException;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.List;
 import java.util.Set;
@@ -190,23 +192,27 @@ class Ec2ImageCatalogTest {
         assertTrue(image.systemd());
     }
 
-    @Test
-    void ubuntuCloudAmd64AndUbuntu2604CloudEntriesBootSystemdGuestsWithoutPublicParameters() {
-        for (String id : List.of("2404-cloud-amd64", "2604-cloud-amd64", "2604-cloud-arm64")) {
-            String arch = id.substring(id.indexOf("cloud-") + 6);
-            String ver = id.startsWith("24") ? "24.04" : "26.04";
-            ResolvedAmiImage image = amiImageResolver.resolveImage("ami-ubuntu" + id);
-            assertEquals("floci/ami-ubuntu:" + ver + "-" + arch, image.dockerImage());
-            assertEquals("linux/" + arch, image.dockerPlatform());
-            assertEquals(ResolvedAmiImage.SYSTEMD_RUNTIME, image.guestRuntime());
-            assertTrue(image.cloudInit());
-            assertTrue(imageCatalog.findByIdOrAlias("ami-ubuntu" + id).orElseThrow()
-                    .publicParameterNames().isEmpty());
-            // The plain entry still boots the Docker-library image without systemd.
-            ResolvedAmiImage plain = amiImageResolver.resolveImage("ami-ubuntu" + id.replace("cloud-", ""));
-            assertEquals("public.ecr.aws/docker/library/ubuntu:" + ver, plain.dockerImage());
-            assertFalse(plain.systemd());
-        }
+    @ParameterizedTest
+    @CsvSource({
+        "ami-ubuntu2404-cloud-amd64, ami-ubuntu2404-amd64, floci/ami-ubuntu:24.04-amd64, linux/amd64, public.ecr.aws/docker/library/ubuntu:24.04, 'Canonical, Ubuntu, 24.04, amd64 noble image'",
+        "ami-ubuntu2604-cloud-amd64, ami-ubuntu2604-amd64, floci/ami-ubuntu:26.04-amd64, linux/amd64, public.ecr.aws/docker/library/ubuntu:26.04, 'Canonical, Ubuntu, 26.04, amd64 resolute image'",
+        "ami-ubuntu2604-cloud-arm64, ami-ubuntu2604-arm64, floci/ami-ubuntu:26.04-arm64, linux/arm64, public.ecr.aws/docker/library/ubuntu:26.04, 'Canonical, Ubuntu, 26.04, arm64 resolute image'",
+        "ami-ubuntu2404-cloud-arm64, ami-ubuntu2404-arm64, floci/ami-ubuntu:24.04-arm64, linux/arm64, public.ecr.aws/docker/library/ubuntu:24.04, 'Canonical, Ubuntu, 24.04, arm64 noble image'"
+    })
+    void ubuntuCloudEntriesBootSystemdGuestsWithoutPublicParameters(String cloudId, String plainId,
+            String dockerImage, String platform, String plainDockerImage, String description) {
+        ResolvedAmiImage image = amiImageResolver.resolveImage(cloudId);
+        assertEquals(dockerImage, image.dockerImage());
+        assertEquals(platform, image.dockerPlatform());
+        assertEquals(ResolvedAmiImage.SYSTEMD_RUNTIME, image.guestRuntime());
+        assertTrue(image.cloudInit());
+        Ec2ImageCatalog.CatalogImage entry = imageCatalog.findByIdOrAlias(cloudId).orElseThrow();
+        assertTrue(entry.publicParameterNames().isEmpty());
+        assertEquals(description, entry.description);
+        // The plain entry still boots the Docker-library image without systemd.
+        ResolvedAmiImage plain = amiImageResolver.resolveImage(plainId);
+        assertEquals(plainDockerImage, plain.dockerImage());
+        assertFalse(plain.systemd());
     }
 
     @Test

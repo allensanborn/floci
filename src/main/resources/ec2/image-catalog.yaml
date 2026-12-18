@@ -151,7 +151,7 @@ images:
     dockerImage: floci/ami-ubuntu:24.04-arm64
     name: ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-arm64-server-20260515
     rootVolumeType: gp3
-    description: Canonical, Ubuntu, 24.04 LTS cloud image
+    description: Canonical, Ubuntu, 24.04, arm64 noble image
     ownerId: "099720109477"
     imageOwnerAlias: amazon
     architecture: arm64
@@ -166,7 +166,7 @@ images:
     dockerImage: floci/ami-ubuntu:24.04-amd64
     name: ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20260515
     rootVolumeType: gp3
-    description: Canonical, Ubuntu, 24.04 LTS cloud image
+    description: Canonical, Ubuntu, 24.04, amd64 noble image
     ownerId: "099720109477"
     imageOwnerAlias: amazon
     architecture: x86_64
@@ -181,7 +181,7 @@ images:
     dockerImage: floci/ami-ubuntu:26.04-amd64
     name: ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-20260604
     rootVolumeType: gp3
-    description: Canonical, Ubuntu, 26.04 LTS cloud image
+    description: Canonical, Ubuntu, 26.04, amd64 resolute image
     ownerId: "099720109477"
     imageOwnerAlias: amazon
     architecture: x86_64
@@ -196,7 +196,7 @@ images:
     dockerImage: floci/ami-ubuntu:26.04-arm64
     name: ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-arm64-server-20260604
     rootVolumeType: gp3
-    description: Canonical, Ubuntu, 26.04 LTS cloud image
+    description: Canonical, Ubuntu, 26.04, arm64 resolute image
     ownerId: "099720109477"
     imageOwnerAlias: amazon
     architecture: arm64

@@ -131,7 +131,9 @@ public final class AmiImageTool {
             staged.aliases = image.catalogAliases == null ? List.of() : List.copyOf(image.catalogAliases);
             staged.dockerImage = image.docker.image;
             staged.name = image.aws.name;
-            staged.description = "Canonical, Ubuntu, " + image.version + " LTS cloud image";
+            // Canonical's form: "Canonical, Ubuntu, 24.04, amd64 noble image"; the codename sits in the AMI name.
+            staged.description = "Canonical, Ubuntu, " + image.version + ", " + image.architecture + " "
+                    + image.aws.name.replaceFirst(".*/ubuntu-([a-z]+)-.*", "$1") + " image";
             staged.ownerId = image.aws.ownerId;
             staged.imageOwnerAlias = "amazon";
             staged.architecture = awsArchitecture(image.architecture);

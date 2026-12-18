@@ -92,6 +92,7 @@ class AmiImageToolTest {
         assertTrue(catalogText.contains("ami-ubuntu2404-cloud-arm64"));
         assertTrue(catalogText.contains("guestRuntime: \"systemd\""));
         assertTrue(catalogText.contains("cloudInit: true"));
+        assertTrue(catalogText.contains("description: \"Canonical, Ubuntu, 24.04, arm64 noble image\""));
         assertTrue(catalogText.contains("imageOwnerAlias: \"amazon\""));
         assertTrue(catalogText.contains("custom-output/ubuntu-24.04-arm64/provenance.yaml"));
     }
