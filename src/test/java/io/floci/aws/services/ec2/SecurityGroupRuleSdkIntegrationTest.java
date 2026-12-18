@@ -14,6 +14,8 @@ import software.amazon.awssdk.services.ec2.model.SecurityGroupRule;
 import software.amazon.awssdk.services.ec2.model.SecurityGroupRuleDescription;
 import software.amazon.awssdk.services.ec2.model.SecurityGroupRuleRequest;
 import software.amazon.awssdk.services.ec2.model.SecurityGroupRuleUpdate;
+import software.amazon.awssdk.services.ec2.model.Tag;
+import software.amazon.awssdk.services.ec2.model.TagDescription;
 
 import java.util.List;
 import java.util.UUID;
@@ -144,6 +146,22 @@ class SecurityGroupRuleSdkIntegrationTest {
                 .ipPermissions().getFirst();
         assertEquals(443, permission.fromPort());
         assertTrue(permission.ipRanges().stream().anyMatch(range -> "10.0.0.0/32".equals(range.cidrIp())));
+    }
+
+    @Test
+    void modifyingATaggedRuleKeepsItsTags() {
+        String groupId = newGroup();
+        String ruleId = ec2().authorizeSecurityGroupIngress(r -> r.groupId(groupId)
+                .ipPermissions(tcp(80, "10.0.0.0/32", null))).securityGroupRules().getFirst().securityGroupRuleId();
+        ec2().createTags(r -> r.resources(ruleId).tags(Tag.builder().key("owner").value("team").build()));
+
+        ec2().modifySecurityGroupRules(r -> r.groupId(groupId).securityGroupRules(SecurityGroupRuleUpdate.builder()
+                .securityGroupRuleId(ruleId).securityGroupRule(SecurityGroupRuleRequest.builder()
+                        .ipProtocol("tcp").fromPort(443).toPort(443).cidrIpv4("10.0.0.0/32").build()).build()));
+
+        List<String> keys = ec2().describeTags(r -> r.filters(f -> f.name("resource-id").values(ruleId)))
+                .tags().stream().map(TagDescription::key).toList();
+        assertEquals(List.of("owner"), keys);
     }
 
     @Test

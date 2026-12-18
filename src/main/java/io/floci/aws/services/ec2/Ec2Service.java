@@ -11592,7 +11592,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     /**
      * Replaces a rule with the one the update spells out, keeping its id, as ModifySecurityGroupRules
      * does: a field the update omits keeps the rule's value. The replacement is checked against the
-     * group's other rules before the old one goes. Returns whether the rule is an egress rule.
+     * group's other rules before the old one goes.
      */
     private RuleReshape planReshape(String region, String groupId, Map<String, String> update, String member) {
         SecurityGroupRule old = securityGroupRules.get(key(region, update.get("SecurityGroupRuleId"))).orElseThrow();
@@ -11608,7 +11608,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                     + ".ReferencedGroupId", 400);
         }
         String held = heldSourceKey(old);
-        if (!named.isEmpty() && held != null && !held.equals(named.getFirst())) {
+        if (held != null && !held.equals(named.getFirst())) {
             throw new AwsException("InvalidParameterValue", "Invalid value '" + update.get(named.getFirst())
                     + "' for " + member + "." + named.getFirst() + ": the security group rule '"
                     + old.getSecurityGroupRuleId() + "' names " + held + ", and a modification cannot change the"
@@ -11718,8 +11718,14 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         SecurityGroupRule old = plan.old();
         SecurityGroupRule fresh = plan.fresh();
         IpPermission perm = plan.perm();
+        // A modified rule keeps its id, so it keeps its tags; only a rule that goes away takes them with it.
+        List<Tag> kept = tags.get(key(region, old.getSecurityGroupRuleId())).orElse(null);
         removeRuleFromGroup(region, old);
         fresh.setSecurityGroupRuleId(old.getSecurityGroupRuleId());
+        fresh.setTags(new ArrayList<>(old.getTags()));
+        if (kept != null) {
+            tags.put(key(region, old.getSecurityGroupRuleId()), kept);
+        }
         SecurityGroup group = getRequiredSecurityGroup(region, groupId);
         List<IpPermission> next = new ArrayList<>(old.isEgress() ? group.getIpPermissionsEgress() : group.getIpPermissions());
         next.add(perm);
