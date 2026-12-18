@@ -9,7 +9,6 @@ import io.floci.aws.core.common.AwsPartition;
 import io.floci.aws.core.common.AwsPartitions;
 import io.floci.aws.core.common.AwsRegions;
 import io.floci.aws.core.common.CidrCanonicalizer;
-import io.floci.aws.core.common.ContainerTeardown;
 import io.floci.aws.core.common.Digests;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.PaginatedResult;
@@ -17,7 +16,6 @@ import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.RequestScopes;
-import io.floci.aws.core.common.Resettable;
 import io.floci.aws.core.common.ServicePrincipals;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.common.XmlBuilder;
@@ -27,6 +25,7 @@ import io.floci.aws.core.resource.ResourceProvider;
 import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.ec2.Ec2InstanceTypeCatalog.CatalogDisk;
 import io.floci.aws.services.ec2.Ec2InstanceTypeCatalog.CatalogInstanceType;
 import io.floci.aws.services.ec2.model.Address;
 import io.floci.aws.services.ec2.model.BlockDeviceMapping;
@@ -116,6 +115,8 @@ import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.model.InstanceProfile;
 import io.floci.aws.services.ram.RamService;
 import io.floci.aws.services.resourcegroups.ResourceGroupsService;
+import io.floci.core.docker.ContainerTeardown;
+import io.floci.core.lifecycle.Resettable;
 import io.floci.core.storage.InMemoryStorage;
 import io.floci.core.storage.StorageBackend;
 import jakarta.annotation.PostConstruct;
@@ -179,6 +180,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -2360,7 +2362,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             }
             List<NetworkAclEntry> next = new ArrayList<>(acl.getEntries());
             next.removeIf(e -> e.getRuleNumber() == ruleNumber && e.isEgress() == egress);
-            NetworkAclEntry entry = naclEntry(ruleNumber, protocol, ruleAction, egress, cidrBlock);
+            NetworkAclEntry entry = naclEntry(ruleNumber, protocol, ruleAction, egress, canonicalizeIpv4Cidr(cidrBlock));
             entry.setIpv6CidrBlock(ipv6CidrBlock);
             // The model documents an ICMP type and code as having no effect on any other protocol,
             // so only ICMP and ICMPv6 entries keep one for DescribeNetworkAcls to return.
@@ -7197,8 +7199,10 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      */
     public List<Map<String, String>> terminateInstances(String region, List<String> instanceIds, boolean dryRun) {
         ensureDefaultResources(region);
+        // AWS fails the whole request on one bad id and terminates none, so resolve every id
+        // before touching any: a mid-batch throw would leave earlier instances terminated.
+        instanceIds.forEach(id -> requireEc2ManagedInstance(region, id, "terminated"));
         if (dryRun) {
-            instanceIds.forEach(id -> requireEc2ManagedInstance(region, id, "terminated"));
             throw dryRunOperation();
         }
         List<Map<String, String>> result = new ArrayList<>();
@@ -7930,13 +7934,53 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
 
     private Instance getRequiredAssociatedInstance(String region, String associationId) {
         for (Instance inst : instances.scan(k -> true)) {
-            if (region.equals(inst.getRegion()) && inst.getIamInstanceProfileArn() != null
-                    && associationId.equals(iamInstanceProfileAssociationId(inst.getInstanceId()))) {
+            if (associatedBy(inst, region, associationId)) {
                 return inst;
             }
         }
         throw new AwsException("InvalidAssociationID.NotFound",
                 "An invalid association-id of '" + associationId + "' was given", 400);
+    }
+
+    /**
+     * The ARN of the instance the IAM instance profile association {@code associationId} links, held in the caller's
+     * account and Region, a pre-multi-account instance the default account's, read in place without changing it;
+     * empty for an association it does not hold.
+     */
+    Optional<String> iamInstanceProfileAssociationInstanceArn(String region, String associationId) {
+        if (associationId == null || associationId.isBlank()) {
+            return Optional.empty();
+        }
+        String account = callerAccountId();
+        return AccountAwareStorageBackend.readAllInAccount(instances, account, k -> true).stream()
+                .filter(inst -> associatedBy(inst, region, associationId)).findFirst()
+                .map(inst -> AwsArnUtils.Arn.of("ec2", region, account, "instance/" + inst.getInstanceId()).toString());
+    }
+
+    /**
+     * The ARN of the subnet the network ACL association {@code associationId} links, held in the caller's account and
+     * Region, a pre-multi-account network ACL the default account's, read in place without changing it; empty for an
+     * association it does not hold.
+     */
+    Optional<String> networkAclAssociationSubnetArn(String region, String associationId) {
+        if (associationId == null || associationId.isBlank()) {
+            return Optional.empty();
+        }
+        String account = callerAccountId();
+        return AccountAwareStorageBackend.readAllInAccount(networkAcls, account, k -> true).stream()
+                .filter(acl -> region.equals(acl.getRegion()))
+                .flatMap(acl -> acl.getAssociations().stream())
+                .filter(association -> associationId.equals(association.getNetworkAclAssociationId())
+                        && association.getSubnetId() != null)
+                .findFirst()
+                .map(association -> AwsArnUtils.Arn.of("ec2", region, account, "subnet/" + association.getSubnetId())
+                        .toString());
+    }
+
+    /** Whether {@code inst}, of {@code region}, holds a profile through the association {@code associationId}. */
+    private static boolean associatedBy(Instance inst, String region, String associationId) {
+        return region.equals(inst.getRegion()) && inst.getIamInstanceProfileArn() != null
+                && associationId.equals(iamInstanceProfileAssociationId(inst.getInstanceId()));
     }
 
     private IamInstanceProfileAssociation association(Instance inst, String profileArn, String state) {
@@ -15600,8 +15644,9 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      * AWS stores an IPv4 CIDR block in canonical form, with every host bit zeroed. The CreateRoute
      * reference states it for DestinationCidrBlock: "We modify the specified CIDR block to its
      * canonical form; for example, if you specify 100.68.0.18/18, we modify it to 100.68.0.0/18."
-     * CreateVpc and CreateSubnet store their CidrBlock the same way, so all three callers run the
-     * requested block through this once, before anything is stored or compared.
+     * CreateVpc, CreateSubnet and CreateNetworkAclEntry store their CidrBlock the same way, so
+     * each of them, and ReplaceNetworkAclEntry, runs the requested block through this once, before
+     * anything is stored or compared.
      *
      * <p>For routes, that is what lets CreateRoute, ReplaceRoute and DeleteRoute agree on "same
      * destination": two spellings of the same network collide as duplicates instead of coexisting
@@ -16230,14 +16275,29 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
 
     /**
      * The peering connections {@code caller} sees from {@code region} ({@link #visibleToAccount},
-     * {@link #visibleFromRegion}), those under {@code ids} when it names any, read across every account's store.
+     * {@link #visibleFromRegion}), those under {@code ids} when it names any, each read by its id from whichever
+     * account's store holds it, and otherwise every account's store scanned.
      */
     private Stream<VpcPeeringConnection> visibleVpcPeeringConnections(String caller, String region,
                                                                       Collection<String> ids) {
-        return allVpcPeeringConnections().stream()
-                .filter(pcx -> visibleToAccount(pcx, caller))
-                .filter(pcx -> visibleFromRegion(pcx, region))
-                .filter(pcx -> ids.isEmpty() || ids.contains(pcx.getVpcPeeringConnectionId()));
+        Stream<VpcPeeringConnection> named = ids.isEmpty() ? allVpcPeeringConnections().stream()
+                : new LinkedHashSet<>(ids).stream().flatMap(this::storedVpcPeeringConnections);
+        return named.filter(pcx -> visibleToAccount(pcx, caller))
+                .filter(pcx -> visibleFromRegion(pcx, region));
+    }
+
+    /**
+     * The peering connection stored under {@code id}, in whichever account's store holds it, read with one lookup per
+     * account and without moving an entry stored before accounts were kept apart, as a read must not.
+     */
+    private Stream<VpcPeeringConnection> storedVpcPeeringConnections(String id) {
+        if (vpcPeeringConnections instanceof AccountAwareStorageBackend<?> rawAccountAware) {
+            @SuppressWarnings("unchecked")
+            AccountAwareStorageBackend<VpcPeeringConnection> accountAware =
+                    (AccountAwareStorageBackend<VpcPeeringConnection>) rawAccountAware;
+            return accountAware.findAllAccountEntries(id).stream().map(AccountAwareStorageBackend.AccountEntry::value);
+        }
+        return vpcPeeringConnections.get(id).stream();
     }
 
     /**
@@ -17342,7 +17402,10 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             throw new AwsException("MissingParameter", "The request must contain the parameter SubnetId", 400);
         }
         Subnet subnet = requireSubnet(region, subnetId);
-        String type = ipAddressType == null || ipAddressType.isBlank() ? "ipv4" : ipAddressType;
+        // AWS: unspecified follows the subnet's families (both -> dualstack, IPv6 only -> ipv6).
+        boolean subnetHasIpv6 = !associatedIpv6Blocks(subnet).isEmpty();
+        String subnetType = subnet.getCidrBlock() == null ? "ipv6" : subnetHasIpv6 ? "dualstack" : "ipv4";
+        String type = ipAddressType == null || ipAddressType.isBlank() ? subnetType : ipAddressType;
         if (!INSTANCE_CONNECT_ENDPOINT_IP_TYPES.contains(type)) {
             throw new AwsException("InvalidParameterValue",
                     "Value (" + type + ") for parameter IpAddressType is invalid.", 400);
@@ -17409,7 +17472,11 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         endpoint.setClientToken(token);
         endpoint.setCreationTags(InstanceConnectEndpoint.copyTags(tagList == null ? List.of() : tagList));
         synchronized (privateIpAllocationLock) {
-            endpoint.setPrivateIpAddress(assignPrivateIp(region, subnetId));
+            // An IPv6-only subnet has no IPv4 range, so no IPv4 address is taken (assignPrivateIp
+            // would hand out one from the synthetic fallback range, outside the subnet).
+            if (subnet.getCidrBlock() != null) {
+                endpoint.setPrivateIpAddress(assignPrivateIp(region, subnetId));
+            }
             instanceConnectEndpoints.put(key(region, id), endpoint);
         }
         if (tagList != null && !tagList.isEmpty()) {
@@ -18411,6 +18478,28 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         Stream<CatalogInstanceType> types = instanceTypeNames.isEmpty()
                 ? instanceTypeCatalog.instanceTypes().stream()
                 : instanceTypeNames.stream().distinct().map(instanceTypeCatalog::find).flatMap(Optional::stream);
+        List<List<String>> nameFilters = filterValues(filters, "instance-type");
+        if (!nameFilters.isEmpty()) {
+            types = types.filter(type -> everyFilterAdmits(nameFilters, type.instanceType));
+        }
+        List<List<String>> currentGeneration = filterValues(filters, "current-generation");
+        List<List<String>> burstable = filterValues(filters, "burstable-performance-supported");
+        if (!currentGeneration.isEmpty() || !burstable.isEmpty()) {
+            types = types.filter(type ->
+                    everyFilterAdmits(currentGeneration, Boolean.toString(type.isCurrentGeneration()))
+                    && everyFilterAdmits(burstable, Boolean.toString(type.supportsBurstablePerformance())));
+        }
+        types = filterByNetworkLimit(types, filterValues(filters, "network-info.maximum-network-cards"),
+                CatalogInstanceType::maximumNetworkCards);
+        types = filterByNetworkLimit(types, filterValues(filters, "network-info.maximum-network-interfaces"),
+                CatalogInstanceType::maximumNetworkInterfaces);
+        List<List<String>> ipv4Capacity = filterValues(filters, "network-info.ipv4-addresses-per-interface");
+        List<List<String>> transitEncryption = filterValues(filters, "network-info.encryption-in-transit-supported");
+        if (!ipv4Capacity.isEmpty() || !transitEncryption.isEmpty()) {
+            types = types.filter(type ->
+                    everyFilterAdmits(ipv4Capacity, type.ipv4AddressesPerInterface.toString())
+                    && everyFilterAdmits(transitEncryption, type.encryptionInTransitSupported.toString()));
+        }
         for (List<String> values : filterValues(filters, "processor-info.supported-architecture")) {
             types = types.filter(type -> type.supportedArchitectures.stream()
                     .anyMatch(architecture -> matchesFilterValue(values, architecture)));
@@ -18432,7 +18521,35 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                         && everyFilterAdmits(totalSize, sizeGB > 0 ? Integer.toString(sizeGB) : null);
             });
         }
+        List<List<String>> nvmeSupport = filterValues(filters, "instance-storage-info.nvme-support");
+        if (!nvmeSupport.isEmpty()) {
+            types = types.filter(type -> everyFilterAdmits(nvmeSupport, type.instanceStoreNvmeSupport));
+        }
+        types = filterByDiskAttribute(types, filterValues(filters, "instance-storage-info.disk.count"),
+                disk -> Integer.toString(disk.count()));
+        types = filterByDiskAttribute(types, filterValues(filters, "instance-storage-info.disk.size-in-gb"),
+                disk -> Integer.toString(disk.sizeInGB()));
+        types = filterByDiskAttribute(types, filterValues(filters, "instance-storage-info.disk.type"), CatalogDisk::type);
         return types.map(CatalogInstanceType::toResponseMap).collect(Collectors.toList());
+    }
+
+    private static Stream<CatalogInstanceType> filterByNetworkLimit(Stream<CatalogInstanceType> types,
+            List<List<String>> filters, ToIntFunction<CatalogInstanceType> limit) {
+        if (filters.isEmpty()) {
+            return types;
+        }
+        return types.filter(type -> everyFilterAdmits(filters, Integer.toString(limit.applyAsInt(type))));
+    }
+
+    private static Stream<CatalogInstanceType> filterByDiskAttribute(Stream<CatalogInstanceType> types,
+            List<List<String>> filters, Function<CatalogDisk, String> attribute) {
+        for (List<String> values : filters) {
+            if (values != null && !values.isEmpty()) {
+                types = types.filter(type -> type.disks.stream()
+                        .anyMatch(disk -> matchesFilterValue(values, attribute.apply(disk))));
+            }
+        }
+        return types;
     }
 
     public PaginatedResult<Map<String, String>> describeInstanceTypeOfferings(String region, List<String> instanceTypeNames,

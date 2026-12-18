@@ -4,6 +4,7 @@ import io.floci.aws.services.iam.IamAuthorizedActions;
 import tools.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -14,13 +15,23 @@ import java.util.Optional;
  * runs as. That is the operation's action on each resource it names ({@link RequestResources#ofBody}), or on
  * {@code *} when it names none, as the filter falls back to, with the tags it carries where the action takes them;
  * {@code iam:PassRole} on each role it passes ({@link PassedRoles}), with {@code iam:PassedToService}; and the
- * service's tagging action on what it creates, for each set of tags it carries ({@link TagOnCreate}). A regeneration
- * of any of those tables moves the call and the direct request together.
+ * service's tagging action on what it creates, for each set of tags it carries ({@link TagOnCreate}). An operation AWS
+ * authorizes by actions its request's parts each take is checked as each of them instead ({@link #partChecks}), and
+ * each action the operation needs beside its own as the request sets it is checked too ({@link #companionChecks}). A
+ * regeneration of any of those tables moves the call and the direct request together.
  */
 public final class RequestChecks {
 
-    /** One action on one resource, with the condition keys the request gives it. */
-    public record Check(String action, String resource, Map<String, List<String>> context) {
+    /**
+     * One action on one resource, with the condition keys the request gives it, and the part of the request it checks
+     * ({@link RequestResources.Target#element}), a DynamoDB transaction's item or a PartiQL statement, whose own keys
+     * only its service's reader reads; null for a check of the request itself.
+     */
+    public record Check(String action, String resource, Map<String, List<String>> context, JsonNode part) {
+
+        public Check(String action, String resource, Map<String, List<String>> context) {
+            this(action, resource, context, null);
+        }
     }
 
     private RequestChecks() {
@@ -62,8 +73,12 @@ public final class RequestChecks {
         List<Map<String, List<String>>> contexts = tagging.filter(TagOnCreate.Tagging::requestTags)
                 .map(TagOnCreate::requestTagContexts).filter(found -> !found.isEmpty()).orElse(List.of(Map.of()));
         List<Check> checks = new ArrayList<>();
-        for (String resource : resources) {
-            contexts.forEach(context -> checks.add(new Check(action, resource, Map.copyOf(context))));
+        if (RequestResources.checkedByParts(operation)) {
+            checks.addAll(partChecks(operation, action, body, contexts, partition, region, accountId, stored));
+        } else {
+            for (String resource : resources) {
+                contexts.forEach(context -> checks.add(new Check(action, resource, Map.copyOf(context))));
+            }
         }
         checks.addAll(passedRoles(operation, body, partition, region, accountId, roles));
         for (String tagAction : tagging.map(TagOnCreate.Tagging::actions).orElse(List.of())) {
@@ -75,7 +90,123 @@ public final class RequestChecks {
             checks.addAll(tagChecks(operation, body, tagging.get(), scoped.action(), scoped.sets(), resources,
                     partition, region, accountId));
         }
+        checks.addAll(companionChecks(operation, body, contexts, resources, partition, region, accountId));
         return List.copyOf(checks);
+    }
+
+    /**
+     * The checks of an operation AWS authorizes by actions its request's parts each take, as the filter makes them:
+     * each part's action on what it names ({@link RequestResources#targetsOfBody}), KMS's ReEncrypt as
+     * {@code kms:ReEncryptFrom} on its source key and {@code kms:ReEncryptTo} on its destination key, each of a
+     * DynamoDB transaction's items as the action of its kind on its table, and each PartiQL statement as the action of
+     * its verb on what it names, that part carried for its own keys. A request naming nothing of any is checked as the
+     * operation's own action on {@code *}, with each action the table checks on the same resources
+     * ({@link RequestResources#checkedWith}). The operation's own action, where it is one of those, is checked with
+     * {@code contexts}, the keys its request's tags give it. A part taking a key of whether the parts are checked on
+     * the same resource ({@code kms:ReEncryptOnSameKey}) has it from the resources of all of them.
+     */
+    private static List<Check> partChecks(String operation, String action, JsonNode body,
+                                          List<Map<String, List<String>>> contexts, String partition, String region,
+                                          String accountId, StoredResourceArns stored) {
+        List<RequestResources.Target> targets = RequestResources.targetsOfBody(operation, body, partition, region,
+                accountId, stored);
+        if (targets.isEmpty()) {
+            targets = RequestResources.checkedWith(operation, action).stream()
+                    .map(checked -> new RequestResources.Target(checked, List.of("*"), null)).toList();
+        }
+        List<List<String>> partResources = targets.stream().map(RequestResources.Target::resources).toList();
+        List<Check> checks = new ArrayList<>();
+        for (RequestResources.Target target : targets) {
+            boolean ownAction = target.action().equals(action) && target.element() == null;
+            List<Map<String, List<String>>> partContexts = IamConditionContextResolver.withSameResourceKeys(
+                    ownAction ? contexts : List.of(Map.of()), target.action(), partResources);
+            for (String resource : target.resources()) {
+                partContexts.forEach(context -> checks.add(new Check(target.action(), resource, Map.copyOf(context),
+                        target.element())));
+            }
+        }
+        return checks;
+    }
+
+    /**
+     * The checks of each action the generated table gives the operation beside its own ({@link
+     * IamAuthorizedActions.Companion}), as the filter makes them for the same request, read from its JSON body: one
+     * the table gives every request of the operation ({@code cloudwatch:ListMetrics} beside a QueryMetrics), and one a
+     * member calls for where the request names it, or gives it one of the companion's values at a path into the body:
+     * a CreateSecret naming {@code AddReplicaRegions} needs {@code secretsmanager:ReplicateSecretToRegions}. Each is
+     * checked on what the operation is checked on, those of its own types among them, or that the operation creates,
+     * where it takes types of its own, and what the request names at its paths where it reads them, none being none to
+     * check; with {@code contexts}, the keys the request's tags give the operation's own action. One the table checks
+     * on {@code *} is so checked, with the keys the request gives it. A member sent in a header, a query parameter or a
+     * label of a URI is none a body sets, and a value only a copy's source or the caller carries is none either.
+     */
+    private static List<Check> companionChecks(String operation, JsonNode body,
+                                               List<Map<String, List<String>>> contexts, List<String> resources,
+                                               String partition, String region, String accountId) {
+        List<Check> checks = new ArrayList<>();
+        for (IamAuthorizedActions.Companion companion : IamAuthorizedActions.companions(operation)) {
+            if (companion.member() == null && !companion.always() || companion.source() || companion.copied()
+                    || !setIn(companion, body)) {
+                continue;
+            }
+            if (companion.anyResource()) {
+                Map<String, List<String>> keys = new LinkedHashMap<>();
+                companion.keys().forEach((key, given) -> {
+                    List<String> values = given.value() != null ? List.of(given.value())
+                            : IamConditionContextResolver.bodyValues(given.member(), body);
+                    if (!values.isEmpty()) {
+                        keys.put(key, values);
+                    }
+                });
+                checks.add(new Check(companion.action(), "*", Map.copyOf(keys)));
+                continue;
+            }
+            List<String> on = !companion.on().isEmpty()
+                    ? RequestResources.namedIn(companion.action(), companion.types(), companion.on(), body)
+                    : companion.types().isEmpty() ? resources
+                    : RequestResources.ofTypes(operation, companion.types(), resources, body, partition, region,
+                            accountId);
+            for (String resource : on) {
+                contexts.forEach(context -> checks.add(new Check(companion.action(), resource, Map.copyOf(context))));
+            }
+        }
+        return checks;
+    }
+
+    /**
+     * Whether a JSON request {@code body} sets what {@code companion} is needed for, as the filter reads a request; a
+     * member sent in a header is no member of a body.
+     */
+    private static boolean setIn(IamAuthorizedActions.Companion companion, JsonNode body) {
+        if (companion.always()) {
+            return true;
+        }
+        return companion.readsPath()
+                ? companion.givenIn(IamConditionContextResolver.bodyValues(companion.member(), body))
+                : body != null && body.has(companion.member());
+    }
+
+    /**
+     * The action whose keys the request's members carry {@code check}, one of those {@link #of} gives a request for
+     * {@code operation}, is given, as the filter gives them: the operation's own action its own, as each action the
+     * operation needs beside it on what it acts on is, each action a request checked by parts takes as a whole its
+     * own, and one checked on {@code *} beside the operation its own. Empty for a part's check, a passed role's and a
+     * tagging action's, which have the keys their check gives them.
+     */
+    public static Optional<String> requestKeysOf(String operation, Check check) {
+        if (check.part() != null) {
+            return Optional.empty();
+        }
+        int colon = operation.indexOf(':');
+        String action = IamAuthorizedActions.actionFor(operation.substring(0, colon), operation.substring(colon + 1));
+        if (check.action().equals(action) || RequestResources.checkedByParts(operation) && RequestResourceMembers
+                .table().checkedAs().getOrDefault(operation, Map.of()).containsKey(check.action())) {
+            return Optional.of(check.action());
+        }
+        return IamAuthorizedActions.companions(operation).stream()
+                .filter(companion -> companion.action().equals(check.action()))
+                .findFirst()
+                .map(companion -> companion.anyResource() ? check.action() : action);
     }
 
     /** {@code tagAction} for each of {@code sets}, on the resources each goes to. */

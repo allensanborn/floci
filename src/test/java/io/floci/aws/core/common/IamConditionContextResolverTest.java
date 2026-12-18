@@ -5,6 +5,9 @@ import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.dynamodb.DynamoDbFacade;
 import io.floci.aws.services.dynamodb.DynamoDbService;
+import io.floci.aws.services.dynamodb.backend.DynamoDbItemAccess;
+import io.floci.aws.services.dynamodb.backend.DynamoDbOperations.Scope;
+import io.floci.aws.services.dynamodb.backend.DynamoDbTableAccess;
 import io.floci.aws.services.dynamodb.backend.NativeDynamoDbBackend;
 import io.floci.aws.services.dynamodb.model.KeySchemaElement;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
@@ -195,6 +198,32 @@ class IamConditionContextResolverTest {
         when(async.getHeaderString("X-Amzn-Bedrock-GuardrailVersion")).thenReturn("DRAFT");
         when(async.getHeaderString("X-Amzn-Bedrock-Service-Tier")).thenReturn("flex");
         assertNull(resolver.resolve("bedrock", "bedrock:InvokeModel", async));
+    }
+
+    /**
+     * Bedrock's control plane and agents read the keys the user guide and the reference give the request's members of
+     * at those members' paths: {@code bedrock:DataRetentionMode} the mode PutAccountDataRetention sets and
+     * CreateProject's {@code dataRetention.mode}, none where the request sets no mode, as the guide's example's
+     * {@code Null} condition expects; {@code bedrock:TrustedAccessProgramOptIn} the {@code optIn} an enrollment
+     * stores; and {@code bedrock:InlineAgentName} the {@code agentName} of the agent InvokeInlineAgent invokes, not a
+     * collaborator's.
+     */
+    @Test
+    void bedrockReadsTheRetentionModeTheOptInAndTheInlineAgentNameAtTheirPaths() throws Exception {
+        assertEquals(Map.of("bedrock:DataRetentionMode", List.of("none")), resolver.resolve("bedrock",
+                "bedrock:PutAccountDataRetention", webRequest("PUT", "/data-retention", "{\"mode\":\"none\"}")));
+        assertEquals(Map.of("bedrock:DataRetentionMode", List.of("aws_review")), resolver.resolve("bedrock",
+                "bedrock:CreateProject", webRequest("POST", "/projects",
+                        "{\"name\":\"p\",\"dataRetention\":{\"mode\":\"aws_review\"}}")));
+        Map<String, List<String>> unset = resolver.resolve("bedrock", "bedrock:UpdateProject",
+                webRequest("POST", "/projects/proj_1", "{\"name\":\"renamed\"}"));
+        assertTrue(unset == null || !unset.containsKey("bedrock:DataRetentionMode"), String.valueOf(unset));
+        assertEquals(Map.of("bedrock:TrustedAccessProgramOptIn", List.of("enabled")), resolver.resolve("bedrock",
+                "bedrock:PutTrustedAccessProgramAccountEnrollment", webRequest("PUT",
+                        "/trusted-access-programs/openai-zdr/account-enrollment", "{\"optIn\":\"enabled\"}")));
+        assertEquals(Map.of("bedrock:InlineAgentName", List.of("AgentName-123")), resolver.resolve("bedrock",
+                "bedrock:InvokeInlineAgent", webRequest("POST", "/agents/s1",
+                        "{\"agentName\":\"AgentName-123\",\"collaborators\":[{\"agentName\":\"helper\"}]}")));
     }
 
     /** A SageMaker Runtime invocation is checked with the model its target model header names. */
@@ -2113,6 +2142,96 @@ class IamConditionContextResolverTest {
                 assertEquals(primary.get("dynamodb:Attributes"), remaining.get(i).get("dynamodb:Attributes"));
             }
         }
+    }
+
+    /**
+     * A JSON request sent as a role gives its check the sets a direct request's do: one for each return mode a write
+     * asks for, each with the item's leading keys, its table found in the Region given.
+     */
+    @Test
+    void aJsonRequestGivesASetOfKeysForEachReturnMode() {
+        when(dynamoDbService.findTable("FgacTable", "us-east-1")).thenReturn(Optional.of(fgacTable()));
+        JsonNode update = json("{\"TableName\":\"FgacTable\",\"Key\":{\"PK\":{\"S\":\"USER_alice\"}},"
+                + "\"ReturnValues\":\"UPDATED_NEW\",\"ReturnValuesOnConditionCheckFailure\":\"ALL_OLD\"}");
+
+        List<Map<String, List<String>>> contexts = resolver.jsonRequestContexts("dynamodb:UpdateItem", update,
+                "arn:aws:dynamodb:us-east-1:000000000000:table/FgacTable", "us-east-1", "000000000000");
+
+        assertEquals(List.of(List.of("UPDATED_NEW"), List.of("ALL_OLD")),
+                contexts.stream().map(context -> context.get("dynamodb:ReturnValues")).toList());
+        contexts.forEach(context -> assertEquals(List.of("USER_alice"), context.get("dynamodb:LeadingKeys")));
+    }
+
+    /**
+     * Each side of a ReEncrypt sent as a role is given the encryption context of its own side, as the request
+     * condition key table reads it: {@code kms:ReEncryptFrom} the source's, {@code kms:ReEncryptTo} the destination's.
+     */
+    @Test
+    void aJsonReEncryptGivesEachSideItsOwnEncryptionContext() {
+        JsonNode reEncrypt = json("""
+                {"CiphertextBlob":"AAAA","SourceEncryptionContext":{"classification":"public"},
+                 "DestinationKeyId":"arn:aws:kms:us-east-1:000000000000:key/2222",
+                 "DestinationEncryptionContext":{"classification":"restricted"}}""");
+
+        assertEquals(List.of("public"), resolver.jsonRequestContexts("kms:ReEncryptFrom", reEncrypt, "*",
+                "us-east-1", "000000000000").getFirst().get("kms:EncryptionContext:classification"));
+        assertEquals(List.of("restricted"), resolver.jsonRequestContexts("kms:ReEncryptTo", reEncrypt, "*",
+                "us-east-1", "000000000000").getFirst().get("kms:EncryptionContext:classification"));
+    }
+
+    /**
+     * A request sent on a caller's behalf finds its table in the caller's account, whatever account the thread runs
+     * as: a table of an account other than the default one gives the item's leading keys to the request and to a
+     * transaction's item alike.
+     */
+    @Test
+    void aJsonRequestFindsItsTableInTheCallersAccount() {
+        DynamoDbTableAccess tables = mock(DynamoDbTableAccess.class);
+        when(tables.findTable(new Scope("111111111111", "us-east-1"), "FgacTable"))
+                .thenReturn(Optional.of(fgacTable()));
+        when(dynamoDbFacadeInstance.get()).thenReturn(new DynamoDbFacade(mock(DynamoDbItemAccess.class), tables,
+                new RegionResolver("us-east-1", "000000000000")));
+        String item = "{\"TableName\":\"FgacTable\",\"Item\":{\"PK\":{\"S\":\"USER_alice\"}}}";
+
+        assertEquals(List.of("USER_alice"), resolver.jsonRequestContexts("dynamodb:PutItem", json(item),
+                "arn:aws:dynamodb:us-east-1:111111111111:table/FgacTable", "us-east-1", "111111111111")
+                .getFirst().get("dynamodb:LeadingKeys"));
+        assertEquals(List.of("USER_alice"), resolver.jsonPartConditions("dynamodb:PutItem",
+                "dynamodb:TransactWriteItems", json(item), "us-east-1", "111111111111").get("dynamodb:LeadingKeys"));
+    }
+
+    /**
+     * A PutEvents sent as a role gives each of its entries a set of its own, as a direct PutEvents' entries are each
+     * checked: an entry's {@code events:source} and {@code events:detail-type} hold its values alone.
+     */
+    @Test
+    void aJsonPutEventsGivesEachEntryItsOwnSource() {
+        JsonNode putEvents = json("""
+                {"Entries":[{"Source":"allowed.source","DetailType":"first","Detail":"{}"},
+                            {"Source":"other.source","DetailType":"second","Detail":"{}"}]}""");
+
+        List<Map<String, List<String>>> contexts = resolver.jsonRequestContexts("events:PutEvents", putEvents, "*",
+                "us-east-1", "000000000000");
+
+        assertEquals(List.of(List.of("allowed.source"), List.of("other.source")),
+                contexts.stream().map(context -> context.get("events:source")).toList());
+        assertEquals(List.of(List.of("first"), List.of("second")),
+                contexts.stream().map(context -> context.get("events:detail-type")).toList());
+    }
+
+    /** A batch sent as a role gives the check of each table the keys of its own entries alone. */
+    @Test
+    void aJsonBatchGivesTheCheckOfATableItsOwnEntriesKeys() {
+        when(dynamoDbService.findTable("FgacTable", "us-east-1")).thenReturn(Optional.of(fgacTable()));
+        JsonNode batch = json("""
+                {"RequestItems":{"FgacTable":[{"PutRequest":{"Item":{"PK":{"S":"USER_alice"}}}}],
+                 "OtherTable":[{"PutRequest":{"Item":{"PK":{"S":"USER_bob"}}}}]}}""");
+
+        List<Map<String, List<String>>> contexts = resolver.jsonRequestContexts("dynamodb:BatchWriteItem", batch,
+                "arn:aws:dynamodb:us-east-1:000000000000:table/FgacTable", "us-east-1", "000000000000");
+
+        assertEquals(1, contexts.size());
+        assertEquals(List.of("USER_alice"), contexts.getFirst().get("dynamodb:LeadingKeys"));
     }
 
     @Test
