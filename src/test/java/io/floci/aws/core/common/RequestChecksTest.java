@@ -47,11 +47,98 @@ class RequestChecksTest {
                         "{\"applicationId\":\"a\",\"executionRoleArn\":\"" + role + "\",\"tags\":{\"team\":\"data\"}}"));
     }
 
-    /** An operation whose passed roles are read by hand, from a request of its own, is refused rather than misread. */
+    /**
+     * A create whose tags need several tagging actions is checked for each with the tags, on the resource the page
+     * granting them names, as the Aurora User Guide has for a data group: "To add tags when you create a data group,
+     * grant rds:AddTagsToResource and rds:AddTagsToDataGroup on *". The create itself is checked on its cluster.
+     */
     @Test
-    void anOperationPassingRolesReadByHandIsNotReadFromABody() {
+    void aCreateWhoseTagsNeedSeveralTaggingActionsIsCheckedForEach() throws Exception {
+        Map<String, List<String>> tagged = Map.of("aws:RequestTag/team", List.of("data"), "aws:TagKeys", List.of("team"));
+        List<RequestChecks.Check> checks = checks("rds:CreateDataGroup", "{\"DBClusterIdentifier\":\"c\","
+                + "\"DataGroupIdentifier\":\"g\",\"Tags\":[{\"Key\":\"team\",\"Value\":\"data\"}]}");
+        assertEquals(List.of("rds:CreateDataGroup", "rds:AddTagsToDataGroup", "rds:AddTagsToResource"),
+                checks.stream().map(RequestChecks.Check::action).distinct().toList());
+        assertEquals(List.of(tagged), checks.stream().map(RequestChecks.Check::context).distinct().toList());
+        assertEquals(List.of("arn:aws:rds:us-east-1:000000000000:cluster:c"), checks.stream()
+                .filter(check -> check.action().equals("rds:CreateDataGroup")).map(RequestChecks.Check::resource)
+                .toList());
+        assertEquals(List.of("*", "*"), checks.stream().filter(check -> !check.action().equals("rds:CreateDataGroup"))
+                .map(RequestChecks.Check::resource).toList());
+    }
+
+    /**
+     * An option group's role is read from a body as from a request of its own: the value of each option's
+     * {@code IAM_ROLE_ARN} setting, and not that of a setting of another name beside it.
+     */
+    @Test
+    void anOptionGroupPassesTheRoleItsIamRoleSettingHoldsFromABody() throws Exception {
+        String role = "arn:aws:iam::000000000000:role/r";
+        assertEquals(List.of(role), checks("rds:ModifyOptionGroup", "{\"OptionGroupName\":\"g\",\"OptionsToInclude\":[{"
+                + "\"OptionName\":\"SQLSERVER_AUDIT\",\"OptionSettings\":[{\"Name\":\"S3_BUCKET_ARN\","
+                + "\"Value\":\"arn:aws:iam::000000000000:role/bucket\"},{\"Name\":\"IAM_ROLE_ARN\",\"Value\":\"" + role
+                + "\"}]}]}").stream().filter(check -> check.action().equals("iam:PassRole"))
+                .map(RequestChecks.Check::resource).toList());
+    }
+
+    /**
+     * A create whose tags need either of two tagging actions is refused rather than misread, since no list of checks
+     * that must all pass says either: CreateLogGroup's API reference has "you must have either the logs:TagResource or
+     * logs:TagLogGroup permission". One carrying no tags needs neither.
+     */
+    @Test
+    void aCreateWhoseTagsNeedEitherOfTwoTaggingActionsIsNotReadFromABody() throws Exception {
         assertThrows(IllegalArgumentException.class,
-                () -> checks("pipes:CreatePipe", "{\"Name\":\"p\",\"RoleArn\":\"arn:aws:iam::000000000000:role/r\"}"));
+                () -> checks("logs:CreateLogGroup", "{\"logGroupName\":\"g\",\"tags\":{\"team\":\"data\"}}"));
+        assertEquals(List.of("logs:CreateLogGroup"), checks("logs:CreateLogGroup", "{\"logGroupName\":\"g\"}").stream()
+                .map(RequestChecks.Check::action).toList());
+    }
+
+    /**
+     * A transaction is checked as each of its items' actions on that item's table, as the DynamoDB developer guide's
+     * "Using IAM with DynamoDB transactions" has it: "Permissions for Put, Update, Delete, and Get actions are governed
+     * by the permissions used for the underlying PutItem, UpdateItem, DeleteItem, and GetItem operations". Each check
+     * carries its item, for the keys only DynamoDB's reader reads.
+     */
+    @Test
+    void aTransactionIsCheckedAsEachOfItsItemsActions() throws Exception {
+        JsonNode body = MAPPER.readTree("{\"TransactItems\":[{\"Put\":{\"TableName\":\"a\",\"Item\":{}}},"
+                + "{\"Delete\":{\"TableName\":\"b\",\"Key\":{}}}]}");
+        String tables = "arn:aws:dynamodb:us-east-1:000000000000:table/";
+        assertEquals(List.of(
+                        new RequestChecks.Check("dynamodb:PutItem", tables + "a", Map.of(),
+                                body.at("/TransactItems/0/Put")),
+                        new RequestChecks.Check("dynamodb:DeleteItem", tables + "b", Map.of(),
+                                body.at("/TransactItems/1/Delete"))),
+                RequestChecks.of("dynamodb:TransactWriteItems", body, "aws", "us-east-1", "000000000000", null));
+    }
+
+    /**
+     * A ReEncrypt is checked as {@code kms:ReEncryptFrom} on its source key and {@code kms:ReEncryptTo} on its
+     * destination key, each with {@code kms:ReEncryptOnSameKey} saying whether the two are one key.
+     */
+    @Test
+    void aReEncryptIsCheckedAsReEncryptFromAndReEncryptTo() throws Exception {
+        String from = "arn:aws:kms:us-east-1:000000000000:key/1111";
+        String to = "arn:aws:kms:us-east-1:000000000000:key/2222";
+        Map<String, List<String>> differentKeys = Map.of("kms:ReEncryptOnSameKey", List.of("false"));
+        assertEquals(List.of(new RequestChecks.Check("kms:ReEncryptFrom", from, differentKeys),
+                        new RequestChecks.Check("kms:ReEncryptTo", to, differentKeys)),
+                checks("kms:ReEncrypt", "{\"CiphertextBlob\":\"AAAA\",\"SourceKeyId\":\"" + from
+                        + "\",\"DestinationKeyId\":\"" + to + "\"}"));
+    }
+
+    /**
+     * An operation checked as its own action and another's on the same resources is checked as both, the other on what
+     * the request names too: a Secrets Manager ValidateResourcePolicy needs {@code secretsmanager:PutResourcePolicy}.
+     */
+    @Test
+    void anOperationCheckedAsItsOwnActionAndAnotherIsCheckedAsBoth() throws Exception {
+        String secret = "arn:aws:secretsmanager:us-east-1:000000000000:secret:s-AbCdEf";
+        assertEquals(List.of(new RequestChecks.Check("secretsmanager:ValidateResourcePolicy", secret, Map.of()),
+                        new RequestChecks.Check("secretsmanager:PutResourcePolicy", secret, Map.of())),
+                checks("secretsmanager:ValidateResourcePolicy", "{\"SecretId\":\"" + secret
+                        + "\",\"ResourcePolicy\":\"{}\"}"));
     }
 
     /** An operation the request-resource table does not read needs nothing here. */

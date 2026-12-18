@@ -3,8 +3,6 @@ package io.floci.aws.services.dynamodb;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
-import io.floci.aws.core.storage.PersistentStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.services.dynamodb.NativeDynamoDbTableService.CreateTableRequest;
 import io.floci.aws.services.dynamodb.NativeDynamoDbTableService.GsiThroughputUpdate;
 import io.floci.aws.services.dynamodb.NativeDynamoDbTableService.OnDemandThroughput;
@@ -18,6 +16,8 @@ import io.floci.aws.services.dynamodb.model.KinesisStreamingDestination;
 import io.floci.aws.services.dynamodb.model.StreamDescription;
 import io.floci.aws.services.dynamodb.model.TableDefinition;
 import io.floci.aws.services.kinesis.KinesisService;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageBackend;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -124,7 +124,7 @@ class NativeDynamoDbTableServiceTest {
     private static UpdateTableRequest updateRequest(List<GsiThroughputUpdate> gsiUpdates,
                                                     List<String> replicaUpdates, TableSettings settings) {
         return new UpdateTableRequest(TABLE, null, List.of(), List.of(), List.of(), gsiUpdates,
-                List.of(), List.of(), List.of(), List.of(), replicaUpdates, settings, null);
+                List.of(), List.of(), List.of(), List.of(), replicaUpdates, settings, null, false);
     }
 
     private void assertValidationFailure(Executable call, String message) {
@@ -176,7 +176,7 @@ class NativeDynamoDbTableServiceTest {
                 List.of(new AttributeDefinition("id", "S")), 5L, 5L, REGION);
         dynamoDbService.tagResource(table.getTableArn(), Map.of("stage", "prod", "team", "web"), REGION);
 
-        dynamoDbService.putCreationTags(table, Map.of("team", "data", "env", "test"));
+        dynamoDbService.putCreationTags(table, Map.of("team", "data", "env", "test"), REGION);
 
         assertEquals(Map.of("stage", "prod", "team", "web", "env", "test"), table.getTags());
     }

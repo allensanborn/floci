@@ -2,10 +2,17 @@ package io.floci.aws.services.athena;
 
 import io.floci.aws.core.common.AwsException;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -22,14 +29,33 @@ import java.util.regex.Pattern;
  * truncated to milliseconds, the precision of Trino's result. A value without an offset is read in
  * the session's time zone, which the macros pin to UTC, Athena's: floci-duck's sessions default to
  * UTC only because its container does. {@code with_timezone} is DuckDB's {@code timezone} with its
- * arguments in Trino's order. A wall time a zone has twice, when its clocks go back, is the earlier
+ * arguments in Trino's order. A zone written as an offset up to fourteen hours ({@code +09:00}), which
+ * DuckDB's ICU refuses, is taken off the wall time by arithmetic instead. A wall time a zone has twice, when its clocks go back, is the earlier
  * instant on Trino and the later on DuckDB, so the macro first reads the wall time three hours before
  * and adds the three hours back: that is the earlier instant when it shows the asked wall time, and
  * otherwise DuckDB's own reading stands (a wall time the zone skips is the same instant on both).
+ * {@code AT TIME ZONE} and {@code at_timezone} go through a macro named {@code timezone}, the function
+ * DuckDB turns the operator into, which hides DuckDB's own (still reachable as
+ * {@code system.main.timezone}). DuckDB reads a timestamp without a zone as the zone's wall time; Trino
+ * reads it in the session's zone, UTC, and shows that instant in the asked zone, so the macro casts it to
+ * a zoned timestamp first. DuckDB keeps no zone on a value, so the answer is the zone's wall time as a
+ * zoned timestamp in UTC: {@code date}, {@code hour} and the like read it as Trino reads its zoned
+ * result, the type is Trino's, and zone {@code UTC} is exact, while any other zone shows as UTC and the
+ * instant is off by its offset. A date is refused as on Trino; a time, which Trino takes, is refused too.
  * {@code to_iso8601} writes a date as it is, a timestamp with milliseconds and a zoned timestamp with
- * a {@code Z} after them: the session is UTC and DuckDB keeps no zone on a value, so UTC is the only
- * zone it can show. Both refuse an argument of a type Trino has no such function for, which DuckDB
- * would otherwise cast. DuckDB keeps
+ * a {@code Z} after them: the session is UTC and DuckDB keeps no zone on a value. A zone travels as the
+ * value's type instead, one of floci-duck's zoned timestamp types ({@link ZonedTimestampTypes}), which
+ * {@link #translate} casts a value written with a literal zone to: {@code to_iso8601} reads the zone from
+ * that type, and {@code floci_to_iso8601_zoned} writes the zone's wall time and its offset, {@code Z} when
+ * that is zero, as Trino does. For a zone that is computed, {@link #translate} hands the zone over where the
+ * argument itself names it; such a value that reaches {@code to_iso8601} through a column is still written
+ * in UTC, and so is one whose zone is off UTC by a fraction of a minute, as zones were before standard time.
+ * {@code floci_date} and {@code floci_try_date} are the cast to {@code DATE}, which reads a value of a zoned
+ * type on the zone's calendar, as Trino does, and which those types have no cast of their own for.
+ * {@code floci_date_part}, {@code floci_date_trunc} and {@code floci_varchar} are {@code date_part},
+ * {@code date_trunc} and the cast to {@code VARCHAR} for a value of a zoned type, read on the zone's clock, and
+ * DuckDB's own for any other value. {@code to_iso8601} and {@code with_timezone} refuse an argument of a type
+ * Trino has no such function for, which DuckDB would otherwise cast. DuckDB keeps
  * macros and views apart, so a Glue table named like one of them still gets its view.
  *
  * <p>{@link #translate} rewrites, outside string literals, quoted identifiers and comments:
@@ -43,8 +69,20 @@ import java.util.regex.Pattern;
  *       which can name any member, a bracketed {@code ["a\"b"]} included. A path with a wildcard
  *       keeps its JSONPath form, and the macros still turn a computed path's bracketed members
  *       ({@code $["a b"]}) into DuckDB's {@code $."a b"}.</li>
+ *   <li>{@code date_parse(string, format)} with a literal MySQL-style format, into DuckDB's {@code strptime} with
+ *       the format's specifiers spelled as DuckDB does ({@code %i} for minutes is {@code %M}, {@code %M} for the
+ *       month name is {@code %B}, ...), cut to milliseconds.</li>
  *   <li>a multi-argument {@code UNNEST} source, which DuckDB's one-argument {@code unnest} rejects, into a
  *       lateral subquery holding one {@code unnest} per array (see {@link #multiArgumentUnnest}).</li>
+ *   <li>{@code extract(dow FROM x)}, into DuckDB's {@code isodow} (see {@link #withIsoWeekdays});</li>
+ *   <li>a {@code with_timezone} or {@code from_iso8601_timestamp} that names its zone in a literal, into a
+ *       cast of it to that zone's type (see {@link #withZoneTypes});</li>
+ *   <li>in a statement with such a cast, what reads a value on its zone's clock, {@code hour(x)},
+ *       {@code date_trunc} and a cast to {@code DATE} or {@code VARCHAR} among them, into the macro that reads a
+ *       zoned type (see {@link #zonedRead});</li>
+ *   <li>a {@code to_iso8601} whose argument is {@code with_timezone}, {@code from_iso8601_timestamp},
+ *       {@code at_timezone} or {@code AT TIME ZONE} itself, into a call that is also given the zone (see
+ *       {@link #zonedToIso8601}).</li>
  * </ul>
  *
  * <p>It also reads a query string's statement, by the same lexical rules, for
@@ -56,9 +94,21 @@ final class TrinoSqlCompatibility {
     private static final String JSON_PATH = "regexp_replace(p, '\\[\\s*\"([^\"]*)\"\\s*\\]', '.\"\\1\"', 'g')";
     private static final String ISO_8601_MILLIS = "%Y-%m-%dT%H:%M:%S.%g";
     private static final String PLAIN_TIMESTAMP_TYPES = "'TIMESTAMP', 'TIMESTAMP_S', 'TIMESTAMP_MS', 'TIMESTAMP_NS'";
+    private static final String ZONED_TIMESTAMP_TYPE = "'TIMESTAMP WITH TIME ZONE'";
     private static final String WALL_TIME = "CAST(t AS TIMESTAMP)";
+    private static final String DUCKDB_TIMEZONE = "system.main.timezone";
     private static final String EARLIER_INSTANT =
-            "timezone(z, " + WALL_TIME + " - INTERVAL 3 HOUR) + INTERVAL 3 HOUR";
+            DUCKDB_TIMEZONE + "(z, " + WALL_TIME + " - INTERVAL 3 HOUR) + INTERVAL 3 HOUR";
+    private static final String INSTANT = "CAST(i AS TIMESTAMP WITH TIME ZONE)";
+    private static final String ZONE_OFFSET = "floci_zone_offset(z, " + INSTANT + ")";
+    private static final String HAS_ZONE_TYPE = "floci_is_zone_type(typeof(t))";
+    private static final String TYPE_NAME =
+            "(CASE WHEN " + HAS_ZONE_TYPE + " THEN 'timestamp with time zone' ELSE lower(typeof(t)) END)";
+    private static final String ZONE_DATE = "floci_zone_date(CAST(t AS TIMESTAMP WITH TIME ZONE), typeof(t))";
+    private static final String ZONED_VALUE = "CAST(t AS TIMESTAMP WITH TIME ZONE), floci_type_zone(typeof(t))";
+    private static final String NAMED_ZONE_OFFSET = "CAST(epoch(" + DUCKDB_TIMEZONE
+            + "(CASE WHEN floci_offset_seconds(z) IS NULL THEN z ELSE 'UTC' END, i)) - epoch(" + DUCKDB_TIMEZONE
+            + "('UTC', i)) AS BIGINT)";
 
     static final String FUNCTION_MACROS = String.join("\n",
             "SET TimeZone = 'UTC';",
@@ -73,19 +123,79 @@ final class TrinoSqlCompatibility {
                     + " WHEN json_type(json_extract(j, " + JSON_PATH + ")) = 'OBJECT'"
                     + " THEN len(json_keys(j, " + JSON_PATH + ")) ELSE 0 END AS BIGINT);",
             "CREATE OR REPLACE MACRO is_json_scalar(j) AS json_type(json(j)) NOT IN ('OBJECT', 'ARRAY');",
+            "CREATE OR REPLACE MACRO floci_two_digit_year(t) AS list_transform([t], lambda floci_t:"
+                    + " CASE WHEN year(floci_t) = 1969 THEN floci_t + INTERVAL 100 YEAR ELSE floci_t END)[1];",
             "CREATE OR REPLACE MACRO from_iso8601_timestamp(s) AS date_trunc('millisecond', CAST(regexp_replace(s, "
                     + "'^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2})($|[Z+-])', '\\1:00\\2')"
                     + " AS TIMESTAMP WITH TIME ZONE));",
+            "CREATE OR REPLACE MACRO floci_offset_seconds(z) AS CASE"
+                    + " WHEN regexp_full_match(z, '[+-](0\\d|1[0-3]):[0-5]\\d|[+-]14:00')"
+                    + " THEN (CASE WHEN substr(z, 1, 1) = '-' THEN -1 ELSE 1 END)"
+                    + " * (TRY_CAST(substr(z, 2, 2) AS BIGINT) * 3600 + TRY_CAST(substr(z, 5, 2) AS BIGINT) * 60) END;",
+            "CREATE OR REPLACE MACRO floci_zone_offset(z, i) AS coalesce(floci_offset_seconds(z), CASE WHEN "
+                    + NAMED_ZONE_OFFSET + " % 60 <> 0 THEN 0 ELSE " + NAMED_ZONE_OFFSET + " END);",
+            "CREATE OR REPLACE MACRO floci_iso8601_zone(s) AS coalesce(nullif(regexp_extract(s, "
+                    + "'T[^+-]*([+-]\\d{2}:\\d{2})$', 1), ''), 'UTC');",
+            "CREATE OR REPLACE MACRO floci_to_iso8601_zoned(i, z) AS strftime(" + INSTANT + " + to_seconds("
+                    + ZONE_OFFSET + "), '" + ISO_8601_MILLIS + "') || CASE WHEN " + ZONE_OFFSET + " = 0 THEN 'Z'"
+                    + " ELSE (CASE WHEN " + ZONE_OFFSET + " < 0 THEN '-' ELSE '+' END) || printf('%02d:%02d', abs("
+                    + ZONE_OFFSET + ") // 3600, abs(" + ZONE_OFFSET + ") % 3600 // 60) END;",
+            "CREATE OR REPLACE MACRO floci_type_zone(n) AS replace(replace(replace(replace(replace(replace("
+                    + "substr(n, 6), '__', chr(1)), '_s', '/'), '_m', '-'), '_p', '+'), '_c', ':'), chr(1), '_');",
+            "CREATE OR REPLACE MACRO floci_is_zone_type(n) AS lower(substr(n, 1, 5)) = 'tstz_';",
+            "CREATE OR REPLACE MACRO floci_zone_date(i, n) AS CAST(CAST(i + to_seconds("
+                    + "floci_zone_offset(floci_type_zone(rtrim(n, '[]')), i)) AS TIMESTAMP) AS DATE);",
+            "CREATE OR REPLACE MACRO floci_date(t) AS CASE WHEN " + HAS_ZONE_TYPE
+                    + " THEN " + ZONE_DATE + " ELSE CAST(t AS DATE) END;",
+            "CREATE OR REPLACE MACRO floci_try_date(t) AS CASE WHEN " + HAS_ZONE_TYPE
+                    + " THEN " + ZONE_DATE + " ELSE TRY_CAST(t AS DATE) END;",
+            "CREATE OR REPLACE MACRO floci_zone_time(i, z) AS i + to_seconds(floci_zone_offset(z, i));",
+            "CREATE OR REPLACE MACRO floci_zone_part(p, i, z) AS " + withInstantAndZone(
+                    let("floci_o", "floci_zone_offset(floci_z, floci_i)", "CASE p WHEN 'timezone_hour' THEN floci_o // 3600"
+                            + " WHEN 'timezone_minute' THEN floci_o % 3600 // 60"
+                            + " ELSE date_part(p, floci_i + to_seconds(floci_o)) END")) + ";",
+            "CREATE OR REPLACE MACRO floci_date_part(p, t) AS CASE WHEN " + HAS_ZONE_TYPE
+                    + " THEN floci_zone_part(p, " + ZONED_VALUE + ") ELSE date_part(p, t) END;",
+            "CREATE OR REPLACE MACRO floci_zone_text(i, z) AS " + withInstantAndZone(
+                    let("floci_w", "floci_zone_time(floci_i, floci_z)", "strftime(floci_w, CASE"
+                            + " WHEN microsecond(floci_w) % 1000 = 0 THEN '%Y-%m-%d %H:%M:%S.%g '"
+                            + " ELSE '%Y-%m-%d %H:%M:%S.%f ' END) || floci_z")) + ";",
+            "CREATE OR REPLACE MACRO floci_varchar(t) AS CASE WHEN " + HAS_ZONE_TYPE
+                    + " THEN floci_zone_text(" + ZONED_VALUE + ") ELSE CAST(t AS VARCHAR) END;",
             "CREATE OR REPLACE MACRO with_timezone(t, z) AS CASE"
                     + " WHEN typeof(t) NOT IN (" + PLAIN_TIMESTAMP_TYPES + ", 'DATE', '\"NULL\"')"
-                    + " THEN error('FUNCTION_NOT_FOUND: Unexpected parameters (' || lower(typeof(t))"
+                    + " THEN error('FUNCTION_NOT_FOUND: Unexpected parameters (' || " + TYPE_NAME
                     + " || ', varchar) for function with_timezone."
                     + " Expected: with_timezone(timestamp(p), varchar(x))')"
-                    + " WHEN timezone(z, " + EARLIER_INSTANT + ") = " + WALL_TIME + " THEN " + EARLIER_INSTANT
-                    + " ELSE timezone(z, " + WALL_TIME + ") END;",
+                    + " WHEN floci_offset_seconds(z) IS NOT NULL"
+                    + " THEN " + DUCKDB_TIMEZONE + "('UTC', " + WALL_TIME + ") - to_seconds(floci_offset_seconds(z))"
+                    + " WHEN " + DUCKDB_TIMEZONE + "(z, " + EARLIER_INSTANT + ") = " + WALL_TIME
+                    + " THEN " + EARLIER_INSTANT
+                    + " ELSE " + DUCKDB_TIMEZONE + "(z, " + WALL_TIME + ") END;",
+            "CREATE OR REPLACE MACRO floci_trunc_start(w, o, z) AS CASE WHEN floci_zone_time(w - o, z) = w"
+                    + " THEN w - o ELSE with_timezone(CAST(w AS TIMESTAMP), z) END;",
+            "CREATE OR REPLACE MACRO floci_trunc_shift(p, i, z) AS " + withInstantAndZone(
+                    let("floci_o", "to_seconds(floci_zone_offset(floci_z, floci_i))",
+                            let("floci_w", "date_trunc(p, floci_i + floci_o)",
+                                    "floci_trunc_start(floci_w, floci_o, floci_z) - floci_i"))) + ";",
+            "CREATE OR REPLACE MACRO floci_zone_trunc(p, t) AS " + let("floci_t", "t", "floci_t + floci_trunc_shift(p, "
+                    + "CAST(floci_t AS TIMESTAMP WITH TIME ZONE), floci_type_zone(typeof(floci_t)))") + ";",
+            "CREATE OR REPLACE MACRO floci_date_trunc(p, t) AS CASE WHEN " + HAS_ZONE_TYPE
+                    + " THEN floci_zone_trunc(p, t) WHEN FALSE THEN t ELSE date_trunc(p, t) END;",
+            "CREATE OR REPLACE MACRO timezone(z, t) AS CASE"
+                    + " WHEN typeof(t) IN ('TIME', 'TIME WITH TIME ZONE')"
+                    + " THEN error('NOT_SUPPORTED: AT TIME ZONE is not bridged for a time value')"
+                    + " WHEN typeof(t) NOT IN (" + PLAIN_TIMESTAMP_TYPES + ", " + ZONED_TIMESTAMP_TYPE + ", '\"NULL\"')"
+                    + " AND NOT " + HAS_ZONE_TYPE
+                    + " THEN error('TYPE_MISMATCH: Type of value must be a time or timestamp with or without"
+                    + " time zone (actual ' || lower(typeof(t)) || ')')"
+                    + " ELSE " + DUCKDB_TIMEZONE + "('UTC', " + DUCKDB_TIMEZONE
+                    + "(z, CAST(t AS TIMESTAMP WITH TIME ZONE))) END;",
+            "CREATE OR REPLACE MACRO at_timezone(t, z) AS timezone(z, t);",
             "CREATE OR REPLACE MACRO to_iso8601(t) AS CASE"
                     + " WHEN typeof(t) = 'DATE' THEN strftime(CAST(t AS DATE), '%Y-%m-%d')"
-                    + " WHEN typeof(t) = 'TIMESTAMP WITH TIME ZONE'"
+                    + " WHEN " + HAS_ZONE_TYPE + " THEN floci_to_iso8601_zoned(t, floci_type_zone(typeof(t)))"
+                    + " WHEN typeof(t) = " + ZONED_TIMESTAMP_TYPE
                     + " THEN strftime(CAST(t AS TIMESTAMP WITH TIME ZONE), '" + ISO_8601_MILLIS + "') || 'Z'"
                     + " WHEN typeof(t) IN (" + PLAIN_TIMESTAMP_TYPES + ", '\"NULL\"')"
                     + " THEN strftime(" + WALL_TIME + ", '" + ISO_8601_MILLIS + "')"
@@ -96,6 +206,72 @@ final class TrinoSqlCompatibility {
 
     private static final List<String> CAST_FUNCTIONS = List.of("TRY_CAST", "CAST");
     private static final List<String> PATH_FUNCTIONS = List.of("JSON_EXTRACT_SCALAR", "JSON_EXTRACT", "JSON_SIZE");
+    private static final String DATE_PARSE = "DATE_PARSE";
+    private static final String DATE = "DATE";
+    private static final String DATE_TRUNC = "DATE_TRUNC";
+    private static final String EXTRACT = "EXTRACT";
+    /**
+     * The functions that read a field of a date and time which its zone changes, each named as DuckDB's
+     * {@code date_part} names the field. {@code second} and {@code millisecond} are the same in every zone.
+     */
+    private static final List<String> ZONED_FIELDS = List.of("YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR",
+            "MINUTE", "TIMEZONE_HOUR", "TIMEZONE_MINUTE");
+    /** The fields {@code extract} reads too, which DuckDB has no function named like. */
+    private static final Set<String> ZONED_EXTRACT_FIELDS = Set.of("ISODOW", "DOY");
+    private static final String DOW = "DOW";
+    private static final Pattern VARCHAR_TYPE = Pattern.compile("(?i)VARCHAR\\s*(?:\\(\\s*\\d+\\s*\\))?");
+    /** Words after which a name with a column list is a table's or an alias's, so {@code date (...)} is no call. */
+    private static final Set<String> RELATION_KEYWORDS = Set.of("INTO", "TABLE", "EXISTS", "AS");
+    /** A table in a {@code FROM} clause, up to where its alias would follow. */
+    private static final Pattern RELATION_BEFORE_ALIAS = Pattern.compile(
+            "(?is)(?:\\b(?:FROM|JOIN)\\s+|,\\s*)((?:\"(?:[^\"]|\"\")*\"|\\w+)(?:\\s*\\.\\s*(?:\"(?:[^\"]|\"\")*\"|\\w+))*)$");
+    /** A window's sort key, and the direction and place of NULLs after it. */
+    private static final Pattern SORT_KEY = Pattern.compile("(?is)(.*?)((?:\\s*(?<![.\\w])(?:ASC|DESC))?"
+            + "(?:\\s*(?<![.\\w])NULLS\\s+(?:FIRST|LAST))?\\s*)");
+    private static final Pattern ARRAY_TYPE = Pattern.compile("(?is)ARRAY\\s*(?:\\((.*)\\)|<(.*)>)");
+    /** Trino's MySQL-style date format specifiers but {@code %f}, each as DuckDB's {@code strptime} spells it. */
+    private static final Map<Character, String> MYSQL_TO_DUCKDB_SPECIFIERS = Map.ofEntries(
+            Map.entry('a', "%a"), Map.entry('b', "%b"), Map.entry('c', "%-m"), Map.entry('d', "%d"),
+            Map.entry('e', "%-d"), Map.entry('H', "%H"), Map.entry('h', "%I"), Map.entry('I', "%I"),
+            Map.entry('i', "%M"), Map.entry('j', "%j"), Map.entry('k', "%-H"), Map.entry('l', "%-I"),
+            Map.entry('M', "%B"), Map.entry('m', "%m"), Map.entry('p', "%p"), Map.entry('r', "%I:%M:%S %p"),
+            Map.entry('S', "%S"), Map.entry('s', "%S"), Map.entry('T', "%H:%M:%S"), Map.entry('v', "%V"),
+            Map.entry('W', "%A"), Map.entry('x', "%G"), Map.entry('Y', "%Y"), Map.entry('y', "%y"),
+            Map.entry('%', "%%"));
+    /** The specifiers Trino's {@code date_parse} refuses. */
+    private static final String REFUSED_DATE_SPECIFIERS = "wUuVXD";
+    /** The specifiers that read a part of the date, not of the time of day. */
+    private static final String DATE_SPECIFIERS = "abcdejMmvWxYy";
+    private static final String TO_ISO8601 = "TO_ISO8601";
+    private static final String FROM_ISO8601_TIMESTAMP = "FROM_ISO8601_TIMESTAMP";
+    /** The functions whose result Trino shows in a zone their arguments name. */
+    private static final List<String> ZONE_PRODUCERS = List.of("WITH_TIMEZONE", FROM_ISO8601_TIMESTAMP);
+    private static final Pattern ZONE_NAME = Pattern.compile("[A-Za-z0-9_/+:-]+");
+    private static final String UTC = "UTC";
+    /**
+     * The names Athena shows as {@code UTC}, in any letter case. It refuses {@code Etc/Z}, {@code Etc/Zulu} and
+     * {@code Etc/Greenwich}.
+     */
+    private static final Set<String> UTC_NAMES = Set.of(UTC, "UT", "UCT", "Z", "ZULU", "UNIVERSAL", "GREENWICH",
+            "GMT", "GMT0", "ETC/UTC", "ETC/UT", "ETC/UCT", "ETC/UNIVERSAL", "ETC/GMT", "ETC/GMT0");
+    private static final String ETC_GMT = "ETC/GMT";
+    /** An offset alone or after a name for UTC: {@code +9}, {@code +09}, {@code +09:00} or, alone, {@code +0900}. */
+    private static final Pattern ZONE_OFFSET_NAME = Pattern.compile("(?:(ETC/GMT|ETC/UTC|ETC/UT|GMT|UTC|UT)(?![+-]\\d{4}))?"
+            + "([+-])(?:(\\d)|(\\d{2})(?::?([0-5]\\d))?)");
+    private static final Pattern ISO_8601_OFFSET = Pattern.compile("T[^+-]*([+-]\\d{2}:\\d{2})$");
+    private static final String UNNEST = "UNNEST";
+    private static final List<String> AS = List.of("AS");
+    private static final List<String> FROM = List.of("FROM");
+    private static final List<String> ORDER_BY = List.of("ORDER", "BY");
+    private static final List<String> RANGE = List.of("RANGE");
+    /** Words a window frame's bound follows, so a parenthesis after one opens no call. */
+    private static final Set<String> FRAME_KEYWORDS = Set.of("RANGE", "BETWEEN", "AND");
+    private static final List<String> INTERVAL = List.of("INTERVAL");
+    private static final List<String> GROUP_BY = List.of("GROUP", "BY");
+    private static final List<String> AT_TIME_ZONE = List.of("AT", "TIME", "ZONE");
+    /** Words that make the text around an {@code AT TIME ZONE} more than its operand or its zone. */
+    private static final Set<String> OPERATOR_KEYWORDS = Set.of("AND", "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN",
+            "ESCAPE", "CASE", "WHEN", "THEN", "ELSE", "END");
     /** Words that can follow a {@code FROM} source without naming it, so never an alias given without {@code AS}. */
     private static final Set<String> CLAUSE_KEYWORDS = Set.of("WHERE", "ON", "USING", "JOIN", "CROSS", "INNER",
             "LEFT", "RIGHT", "FULL", "NATURAL", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION",
@@ -111,11 +287,39 @@ final class TrinoSqlCompatibility {
     private TrinoSqlCompatibility() {
     }
 
-    /** {@code sql} with Trino's cast types, literal JSON paths and multi-argument UNNEST in DuckDB's syntax. */
+    /**
+     * {@code body} with {@code name} standing for {@code value}, which is written once: a macro repeats the text
+     * of its argument, so calls inside calls would otherwise grow the query past what DuckDB plans in time.
+     */
+    private static String let(String name, String value, String body) {
+        return "list_transform([" + value + "], lambda " + name + ": " + body + ")[1]";
+    }
+
+    /**
+     * A macro's {@code body} with its {@code i} and {@code z} as {@code floci_i} and {@code floci_z}. One name
+     * each, not a struct of both: DuckDB takes the field of such a struct for a column in a grouped query.
+     */
+    private static String withInstantAndZone(String body) {
+        return let("floci_i", "i", let("floci_z", "z", body));
+    }
+
+    /**
+     * {@code sql} with Trino's cast types, literal JSON paths and multi-argument UNNEST in DuckDB's syntax, with
+     * each value written with a literal zone cast to that zone's type, and with each {@code to_iso8601} of a
+     * value written with any other zone given that zone.
+     */
     static String translate(String sql) {
         if (sql == null) {
             return null;
         }
+        Set<String> zones = new HashSet<>();
+        String typed = withZoneTypes(withIsoWeekdays(sql), zones);
+        String read = zones.isEmpty() ? typed : withZonedReads(typed);
+        return translateSyntax(withZonedToIso8601(read, false));
+    }
+
+    /** {@code sql} with Trino's cast types, literal JSON paths and multi-argument UNNEST in DuckDB's syntax. */
+    private static String translateSyntax(String sql) {
         StringBuilder out = new StringBuilder(sql.length());
         int i = 0;
         while (i < sql.length()) {
@@ -140,6 +344,11 @@ final class TrinoSqlCompatibility {
                 continue;
             }
             String inner = sql.substring(open + 1, close);
+            if (DATE_PARSE.equals(function)) {
+                out.append(translateDateParse(inner, sql.substring(i, close + 1)));
+                i = close + 1;
+                continue;
+            }
             out.append(sql, i, open + 1)
                     .append(CAST_FUNCTIONS.contains(function) ? translateCast(inner) : translatePathCall(inner))
                     .append(')');
@@ -394,22 +603,324 @@ final class TrinoSqlCompatibility {
     }
 
     private static String translateCast(String inner) {
-        int as = lastTopLevelAs(inner);
+        int as = lastTopLevel(inner, i -> keywordsEnd(inner, i, AS) > i);
         if (as < 0) {
-            return translate(inner);
+            return translateSyntax(inner);
         }
-        return translate(inner.substring(0, as)) + inner.substring(as, as + 2) + " "
+        return translateSyntax(inner.substring(0, as)) + inner.substring(as, as + 2) + " "
                 + translateType(withoutComments(inner.substring(as + 2)).trim());
+    }
+
+    /**
+     * {@code sql}, which names a zone type, with each call and cast that Trino answers by a value's own zone as
+     * the macro that reads a value of such a type there (see {@link #zonedRead}). Any other statement keeps them
+     * as written, since no value of it can have such a type and DuckDB turns a plain {@code CAST(ts AS DATE) = d}
+     * into a range of {@code ts} that skips row groups, which it does not do for the {@code floci_date} macro.
+     */
+    private static String withZonedReads(String sql) {
+        return rewriteOutsideLiterals(sql, i -> zonedRead(sql, i));
+    }
+
+    /**
+     * The call starting at {@code i} as the macro that reads a value of a zone's type in that zone, and any
+     * other value as the call itself does; null for anything else:
+     * <ul>
+     *   <li>{@code date(x)} and a cast to {@code DATE} or {@code VARCHAR} (see {@link #zonedCast});</li>
+     *   <li>{@code hour(x)} and the other {@link #ZONED_FIELDS}, and {@code extract(hour FROM x)}, as
+     *       {@code floci_date_part('hour', x)};</li>
+     *   <li>{@code date_trunc(unit, x)} as {@code floci_date_trunc(unit, x)}, whose result has the zone's type
+     *       too. No function can name its result's type after an argument's, but a {@code CASE} takes the zone's
+     *       type when one of its branches has it, so the macro holds a branch that is never taken and is
+     *       {@code x} itself. The zone's midnight may be skipped or repeated by a clock change: the result is
+     *       then the first instant of the day, or the midnight with the offset {@code x} has.</li>
+     *   <li>the sort key of a window whose frame is a {@code RANGE} of an interval (see {@link #rangeSortKey}).</li>
+     * </ul>
+     */
+    private static Rewrite zonedRead(String sql, int i) {
+        if (keywordsEnd(sql, i, ORDER_BY) > i) {
+            return rangeSortKey(sql, i);
+        }
+        for (String function : CAST_FUNCTIONS) {
+            int close = callClose(sql, i, function);
+            if (close >= 0) {
+                String cast = zonedCast(function, argumentsOf(sql, i, function, close));
+                return cast == null ? null : new Rewrite(cast, close + 1);
+            }
+        }
+        int close = callClose(sql, i, EXTRACT);
+        if (close >= 0) {
+            String read = zonedExtract(argumentsOf(sql, i, EXTRACT, close));
+            return read == null ? null : new Rewrite(read, close + 1);
+        }
+        close = callClose(sql, i, DATE_TRUNC);
+        if (close >= 0) {
+            return namesRelation(sql, i, close) ? null
+                    : new Rewrite("floci_date_trunc(" + withZonedReads(argumentsOf(sql, i, DATE_TRUNC, close)) + ")",
+                            close + 1);
+        }
+        close = callClose(sql, i, DATE);
+        if (close >= 0) {
+            return namesRelation(sql, i, close) ? null
+                    : new Rewrite("floci_date(" + withZonedReads(argumentsOf(sql, i, DATE, close)) + ")", close + 1);
+        }
+        for (String field : ZONED_FIELDS) {
+            close = callClose(sql, i, field);
+            if (close >= 0) {
+                return namesRelation(sql, i, close) ? null
+                        : new Rewrite(datePart(field, argumentsOf(sql, i, field, close)), close + 1);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The {@code ORDER BY} starting at {@code i}, up to its {@code RANGE}, when it sorts a window whose frame
+     * reaches an interval away; null for any other. DuckDB compares such a frame's bounds with the key through a
+     * cast that floci-duck's zone types have not, so an interval of nothing is added to the key: that gives a
+     * zoned key DuckDB's own zoned type and the same instant, and any other key an interval can be added to the
+     * value it had.
+     */
+    private static Rewrite rangeSortKey(String sql, int i) {
+        int start = keywordsEnd(sql, i, ORDER_BY);
+        int length = matchingParen("(" + sql.substring(start), 0) - 1;
+        if (length < 0) {
+            return null;
+        }
+        String rest = sql.substring(start, start + length);
+        int range = lastTopLevel(rest, at -> keywordsEnd(rest, at, RANGE) > at);
+        if (range < 0 || !holdsInterval(rest.substring(range))) {
+            return null;
+        }
+        Matcher key = SORT_KEY.matcher(withoutComments(rest.substring(0, range)));
+        if (!key.matches() || key.group(1).isBlank()) {
+            return null;
+        }
+        return new Rewrite(sql.substring(i, start) + " (" + withZonedReads(key.group(1).strip())
+                + ") + INTERVAL '0' SECOND" + key.group(2), start + range);
+    }
+
+    /** Whether {@code bounds} writes an {@code INTERVAL}, in parentheses or not, other than as a function's argument. */
+    private static boolean holdsInterval(String bounds) {
+        int i = 0;
+        while (i < bounds.length()) {
+            int skipped = skipLiteralOrComment(bounds, i);
+            if (skipped > i) {
+                i = skipped;
+                continue;
+            }
+            if (keywordsEnd(bounds, i, INTERVAL) > i) {
+                return true;
+            }
+            if (bounds.charAt(i) == '(') {
+                String before = lastWord(withoutComments(bounds.substring(0, i)).stripTrailing());
+                if (!before.isEmpty() && !FRAME_KEYWORDS.contains(before)) {
+                    i = matchingParen(bounds, i);
+                }
+            }
+            i++;
+        }
+        return false;
+    }
+
+    /** The text between the parentheses of the call of {@code function} that starts at {@code i}. */
+    private static String argumentsOf(String sql, int i, String function, int close) {
+        return sql.substring(skipSpaceAndComments(sql, i + function.length()) + 1, close);
+    }
+
+    /**
+     * {@code sql} with {@code dow}, as a field of {@code extract}, as DuckDB's {@code isodow}: Trino numbers the
+     * days from Monday, 1, to Sunday, 7, where DuckDB's {@code dow} gives 0 for Sunday.
+     */
+    private static String withIsoWeekdays(String sql) {
+        return rewriteOutsideLiterals(sql, i -> {
+            if (callClose(sql, i, EXTRACT) < 0) {
+                return null;
+            }
+            int start = skipSpaceAndComments(sql, skipSpaceAndComments(sql, i + EXTRACT.length()) + 1);
+            int end = identifierEnd(sql, start);
+            return DOW.equalsIgnoreCase(sql.substring(start, end))
+                    ? new Rewrite(sql.substring(i, start) + "isodow", end)
+                    : null;
+        });
+    }
+
+    /** {@code extract(field FROM x)}, given what its parentheses hold, as {@link #datePart}; null for any other form. */
+    private static String zonedExtract(String inner) {
+        int start = skipSpaceAndComments(inner, 0);
+        int end = identifierEnd(inner, start);
+        int from = skipSpaceAndComments(inner, end);
+        int value = keywordsEnd(inner, from, FROM);
+        String field = inner.substring(start, end).toUpperCase(Locale.ROOT);
+        return value > from && (ZONED_FIELDS.contains(field) || ZONED_EXTRACT_FIELDS.contains(field))
+                ? datePart(field, inner.substring(value))
+                : null;
+    }
+
+    private static String datePart(String field, String value) {
+        return "floci_date_part('" + field.toLowerCase(Locale.ROOT) + "', " + withZonedReads(value).stripLeading() + ")";
+    }
+
+    /** A cast to {@code VARCHAR} or {@code DATE} as the macro that reads a zone's type; null for any other cast. */
+    private static String zonedCast(String function, String inner) {
+        int as = lastTopLevel(inner, i -> keywordsEnd(inner, i, AS) > i);
+        if (as >= 0 && VARCHAR_TYPE.matcher(withoutComments(inner.substring(as + 2)).strip()).matches()) {
+            return "floci_varchar(" + withZonedReads(inner.substring(0, as)) + ")";
+        }
+        return dateCast(function, inner);
+    }
+
+    /**
+     * A {@code CAST} or {@code TRY_CAST} to {@code DATE} as a call of the {@code floci_date} or
+     * {@code floci_try_date} macro, which reads a value of a zone's type in that zone; null for a cast to any
+     * other type. A cast is planned by the types alone, and floci-duck's zone types have none to {@code DATE}.
+     * {@code date(x)} is the same cast to DuckDB's parser, so no macro of that name is ever called and it is
+     * rewritten too. A cast to an array of {@code DATE}, at any depth, tells by the type of the whole value
+     * whether its elements have a zone's type, and reads each one in that zone if so. Any other value keeps the
+     * cast to the array type, since it may be no list at all: a JSON value is cast to one as a whole. The lambda
+     * over a list of that one value is there to write the value once.
+     */
+    private static String dateCast(String function, String inner) {
+        int as = lastTopLevel(inner, i -> keywordsEnd(inner, i, AS) > i);
+        if (as < 0) {
+            return null;
+        }
+        String type = withoutComments(inner.substring(as + 2)).trim();
+        int depth = 0;
+        Matcher array = ARRAY_TYPE.matcher(type);
+        while (array.matches()) {
+            type = (array.group(1) == null ? array.group(2) : array.group(1)).trim();
+            depth++;
+            array = ARRAY_TYPE.matcher(type);
+        }
+        if (!DATE.equalsIgnoreCase(type)) {
+            return null;
+        }
+        String value = withZonedReads(inner.substring(0, as));
+        if (depth == 0) {
+            return ("CAST".equals(function) ? "floci_date(" : "floci_try_date(") + value + ")";
+        }
+        String dimensions = "[]".repeat(depth);
+        StringBuilder dates = new StringBuilder();
+        String element = "CAST(floci_a AS TIMESTAMP WITH TIME ZONE" + dimensions + ")";
+        for (int level = 1; level <= depth; level++) {
+            dates.append("list_transform(").append(element).append(", lambda floci_e").append(level).append(": ");
+            element = "floci_e" + level;
+        }
+        dates.append("floci_zone_date(").append(element).append(", typeof(floci_a))").append(")".repeat(depth));
+        return "list_transform([" + value + "], lambda floci_a: CASE WHEN floci_is_zone_type(typeof(floci_a)) THEN "
+                + dates + " ELSE " + function + "(floci_a AS DATE" + dimensions + ") END)[1]";
+    }
+
+    /**
+     * Whether the {@code date (...)} that starts at {@code i} and closes at {@code close} names a relation and
+     * its columns, not the function and its argument: after a dot or a closing parenthesis, after one of
+     * {@link #RELATION_KEYWORDS}, after a table it is the alias of, or before the {@code AS (} of a CTE.
+     */
+    private static boolean namesRelation(String sql, int i, int close) {
+        String before = withoutComments(sql.substring(0, i)).stripTrailing();
+        if (before.endsWith(".") || before.endsWith(")") || RELATION_KEYWORDS.contains(lastWord(before))) {
+            return true;
+        }
+        Matcher table = RELATION_BEFORE_ALIAS.matcher(before);
+        if (table.find() && !OPERATOR_KEYWORDS.contains(table.group(1).toUpperCase(Locale.ROOT))) {
+            return true;
+        }
+        int after = skipSpaceAndComments(sql, close + 1);
+        int body = keywordsEnd(sql, after, AS) > after ? skipSpaceAndComments(sql, keywordsEnd(sql, after, AS)) : -1;
+        return body >= 0 && body < sql.length() && sql.charAt(body) == '(';
+    }
+
+    /** The word {@code text} ends with, in upper case; empty when it ends with something else. */
+    private static String lastWord(String text) {
+        int start = text.length();
+        while (start > 0 && isIdentifierChar(text.charAt(start - 1))) {
+            start--;
+        }
+        return text.substring(start).toUpperCase(Locale.ROOT);
     }
 
     private static String translatePathCall(String inner) {
         List<String> arguments = splitTopLevel(inner, true);
         if (arguments.size() != 2) {
-            return translate(inner);
+            return translateSyntax(inner);
         }
         String path = arguments.get(1);
         String pointer = jsonPointerLiteral(path.trim());
-        return translate(arguments.get(0)) + "," + (pointer == null ? translate(path) : " " + pointer);
+        return translateSyntax(arguments.get(0)) + "," + (pointer == null ? translateSyntax(path) : " " + pointer);
+    }
+
+    /**
+     * {@code date_parse(string, format)} with a literal MySQL-style format as {@code strptime} with DuckDB's, cut to
+     * milliseconds, the precision of Trino's result. DuckDB's {@code strptime} takes only a constant format, so a
+     * format that is computed is left as written for DuckDB to reject. Trino reads a format as Joda does: a
+     * specifier it does not know is its letter ({@code %z} matches a {@code z}), {@code %w}, {@code %U}, {@code %u},
+     * {@code %V}, {@code %X} and {@code %D} fail the call, a two-digit year is one from 1970 to 2069 where DuckDB's
+     * is one from 1969 to 2068, and a time without a date is on 1970-01-01 where DuckDB's is on 1900-01-01, which is
+     * as far before as Trino's is after. The string is written once, bound by a lambda where it is read twice, so
+     * nested calls grow the query linearly.
+     */
+    private static String translateDateParse(String inner, String call) {
+        List<String> arguments = splitTopLevel(inner, true);
+        String format = arguments.size() == 2 ? withoutComments(arguments.get(1)).strip() : "";
+        if (!isStringLiteral(format)) {
+            return call.substring(0, call.indexOf('(') + 1) + translateSyntax(inner) + ")";
+        }
+        String input = translateSyntax(arguments.get(0));
+        String mysqlFormat = format.substring(1, format.length() - 1).replace("''", "'");
+        Character refused = firstSpecifier(mysqlFormat, REFUSED_DATE_SPECIFIERS);
+        if (refused != null) {
+            return "CASE WHEN (" + input + ") IS NULL THEN NULL ELSE CAST(error('INVALID_FUNCTION_ARGUMENT: %"
+                    + refused + " not supported in date format string') AS TIMESTAMP) END";
+        }
+        String parsed = parsedToMillis("strptime", input, duckDbTimeFormat(mysqlFormat, "%f"));
+        if (firstSpecifier(mysqlFormat, "f") != null) {
+            parsed = "list_transform([" + input + "], lambda floci_s: coalesce("
+                    + parsedToMillis("try_strptime", "floci_s", duckDbTimeFormat(mysqlFormat, "%f")) + ", "
+                    + parsedToMillis("strptime", "floci_s", duckDbTimeFormat(mysqlFormat, "%n")) + "))[1]";
+        }
+        if (firstSpecifier(mysqlFormat, "y") != null) {
+            return "floci_two_digit_year(" + parsed + ")";
+        }
+        return firstSpecifier(mysqlFormat, DATE_SPECIFIERS) != null ? parsed : "(" + parsed + " + INTERVAL 70 YEAR)";
+    }
+
+    private static String parsedToMillis(String function, String input, String duckFormat) {
+        return "date_trunc('millisecond', " + function + "(" + input + ", '" + duckFormat.replace("'", "''") + "'))";
+    }
+
+    /**
+     * A MySQL-style date format in the specifiers DuckDB's {@code strptime} reads, with {@code %f} as
+     * {@code fraction}: DuckDB's {@code %f} reads up to six digits and {@code %n} up to nine, but only into a
+     * nanosecond timestamp, which ends in 2262.
+     */
+    private static String duckDbTimeFormat(String format, String fraction) {
+        StringBuilder out = new StringBuilder(format.length() + 8);
+        int i = 0;
+        while (i < format.length()) {
+            char c = format.charAt(i);
+            if (c != '%') {
+                out.append(c);
+                i++;
+                continue;
+            }
+            if (i + 1 < format.length()) {
+                char specifier = format.charAt(i + 1);
+                out.append(specifier == 'f' ? fraction
+                        : MYSQL_TO_DUCKDB_SPECIFIERS.getOrDefault(specifier, String.valueOf(specifier)));
+            }
+            i += 2;
+        }
+        return out.toString();
+    }
+
+    /** The first specifier in {@code format} among {@code specifiers}, {@code %%} being a literal percent, or null. */
+    private static Character firstSpecifier(String format, String specifiers) {
+        for (int i = 0; i + 1 < format.length(); i++) {
+            if (format.charAt(i) == '%' && specifiers.indexOf(format.charAt(++i)) >= 0) {
+                return format.charAt(i);
+            }
+        }
+        return null;
     }
 
     /** The text replacing a construct, and the index just past the construct it replaces. */
@@ -447,23 +958,18 @@ final class TrinoSqlCompatibility {
      * single-argument {@code UNNEST} of a {@code MAP} fails on DuckDB too).
      */
     private static Rewrite multiArgumentUnnest(String sql, int i) {
-        // A name ending in unnest, or a qualified one (schema.unnest), is some other function.
-        if (!sql.regionMatches(true, i, "UNNEST", 0, 6)
-                || i > 0 && (isIdentifierChar(sql.charAt(i - 1)) || sql.charAt(i - 1) == '.')) {
-            return null;
-        }
-        int open = skipSpaceAndComments(sql, i + 6);
-        int close = open < sql.length() && sql.charAt(open) == '(' ? matchingParen(sql, open) : -1;
+        int close = callClose(sql, i, UNNEST);
         if (close < 0) {
             return null;
         }
+        int open = skipSpaceAndComments(sql, i + UNNEST.length());
         List<String> arrays = splitTopLevel(sql.substring(open + 1, close), true);
         if (arrays.size() < 2) {
             return null;
         }
         // The alias, after an optional AS; without AS, a word that ends the source is not one.
         int aliasStart = skipSpaceAndComments(sql, close + 1);
-        boolean as = sql.regionMatches(true, aliasStart, "AS", 0, 2) && identifierEnd(sql, aliasStart) == aliasStart + 2;
+        boolean as = keywordsEnd(sql, aliasStart, AS) > aliasStart;
         if (as) {
             aliasStart = skipSpaceAndComments(sql, aliasStart + 2);
         }
@@ -486,10 +992,364 @@ final class TrinoSqlCompatibility {
         StringBuilder lateral = new StringBuilder("LATERAL (SELECT ");
         for (int k = 0; k < arrays.size(); k++) {
             lateral.append(k > 0 ? ", " : "").append("unnest(")
-                    .append(translate(withoutComments(arrays.get(k))).strip()).append(')');
+                    .append(translateSyntax(withoutComments(arrays.get(k))).strip()).append(')');
         }
         return new Rewrite(lateral.append(") AS ").append(alias).append(" (").append(String.join(", ", columns))
                 .append(')').toString(), columnsClose + 1);
+    }
+
+    /**
+     * {@code sql} with each {@code with_timezone} and {@code from_iso8601_timestamp} call that names its zone in
+     * a literal cast to that zone's type (see {@link ZonedTimestampTypes}).
+     *
+     * <p>Trino's zoned timestamp carries its zone, which every later use of the value reads: {@code to_iso8601},
+     * {@code date}, how the result shows it. DuckDB's holds the instant alone, and floci-duck lets a type carry
+     * the zone instead, through a CTE, a subquery, an aggregate, a set operation and into the result's columns.
+     * No function can give its result a type by an argument's value, so the cast is written here, for a zone the
+     * text shows:
+     * <ul>
+     *   <li>{@code with_timezone(x, 'Asia/Tokyo')}: the zone, a name or an offset;</li>
+     *   <li>{@code from_iso8601_timestamp('2026-12-02T17:22:50+09:00')}: the {@code +hh:mm} or {@code -hh:mm}
+     *       that ends the literal.</li>
+     * </ul>
+     * The zone is named as Athena shows it (see {@link #canonicalZone}), in the call as well, since DuckDB does
+     * not know every name Athena does. UTC gets no cast, since that is how a value without a zone type is shown,
+     * and neither does a zone that is computed: such a value keeps the instant and is shown in UTC. Each zone
+     * that gets one is added to {@code zones}.
+     */
+    private static String withZoneTypes(String sql, Set<String> zones) {
+        return rewriteOutsideLiterals(sql, i -> zoneTyped(sql, i, zones));
+    }
+
+    /** The call of a {@link #ZONE_PRODUCERS} function starting at {@code i}, cast to the type of the zone it names. */
+    private static Rewrite zoneTyped(String sql, int i, Set<String> zones) {
+        for (String name : ZONE_PRODUCERS) {
+            int close = callClose(sql, i, name);
+            if (close < 0) {
+                continue;
+            }
+            int open = skipSpaceAndComments(sql, i + name.length());
+            String arguments = sql.substring(open + 1, close);
+            String literal = zoneLiteral(name, arguments);
+            String zone = literal == null ? null : canonicalZone(literal);
+            if (zone != null && !FROM_ISO8601_TIMESTAMP.equals(name)) {
+                int at = lastLiteral(arguments);
+                arguments = arguments.substring(0, at) + "'" + zone + "'" + arguments.substring(at + literal.length() + 2);
+            }
+            String call = sql.substring(i, open + 1) + withZoneTypes(arguments, zones) + ")";
+            boolean typed = zone != null && !UTC.equals(zone);
+            if (typed) {
+                zones.add(zone);
+            }
+            return new Rewrite(typed ? "CAST(" + call + " AS " + ZonedTimestampTypes.aliasFor(zone) + ")" : call,
+                    close + 1);
+        }
+        return null;
+    }
+
+    /**
+     * The zone a call of the {@link #ZONE_PRODUCERS} function {@code name} with {@code arguments} names in a
+     * literal, as written; null when it names none.
+     */
+    private static String zoneLiteral(String name, String arguments) {
+        List<String> values = splitTopLevel(arguments, true).stream()
+                .map(argument -> withoutComments(argument).strip())
+                .toList();
+        boolean parsed = FROM_ISO8601_TIMESTAMP.equals(name);
+        if (values.size() != (parsed ? 1 : 2) || !isStringLiteral(values.getLast())) {
+            return null;
+        }
+        String text = values.getLast().substring(1, values.getLast().length() - 1);
+        Matcher offset = ISO_8601_OFFSET.matcher(text);
+        String zone = !parsed ? text : offset.find() ? offset.group(1) : "";
+        return ZONE_NAME.matcher(zone).matches() ? zone : null;
+    }
+
+    /** Index of the last string literal of {@code text}, comments aside; -1 when it has none. */
+    private static int lastLiteral(String text) {
+        int last = -1;
+        int i = 0;
+        while (i < text.length()) {
+            if (text.charAt(i) == '\'') {
+                last = i;
+            }
+            i = Math.max(i + 1, skipLiteralOrComment(text, i));
+        }
+        return last;
+    }
+
+    /**
+     * {@code zone} by the name Athena shows it under: {@code UTC} for each of {@link #UTC_NAMES} and an offset of
+     * zero, and {@code +09:00} for every spelling of that offset, {@code UTC+9}, {@code +0900} and
+     * {@code Etc/GMT-9} among them, the last with the sign reversed. Any other name is as the zone
+     * database spells it, and as written when this JVM does not know it.
+     */
+    private static String canonicalZone(String zone) {
+        String upper = zone.toUpperCase(Locale.ROOT);
+        if (UTC_NAMES.contains(upper)) {
+            return UTC;
+        }
+        Matcher offset = ZONE_OFFSET_NAME.matcher(upper);
+        if (!offset.matches()) {
+            return ZonedTimestampTypes.databaseSpelling(zone).orElse(zone);
+        }
+        String hours = offset.group(3) == null ? offset.group(4) : "0" + offset.group(3);
+        String time = hours + ":" + (offset.group(5) == null ? "00" : offset.group(5));
+        if ("00:00".equals(time)) {
+            return UTC;
+        }
+        boolean east = "+".equals(offset.group(2)) != ETC_GMT.equals(offset.group(1));
+        return (east ? "+" : "-") + time;
+    }
+
+    /** An expression giving an instant, and one giving the zone it is to be written in. */
+    private record ZonedValue(String instant, String zone) {
+    }
+
+    /**
+     * The {@code to_iso8601} call starting at {@code i} whose argument is written with its zone, rewritten to
+     * write the value in that zone; null for anything else.
+     *
+     * <p>Trino's zoned timestamp carries its zone and {@code to_iso8601} writes the zone's wall time and offset:
+     *
+     * <pre>to_iso8601(with_timezone(TIMESTAMP '2026-12-04 15:00:00', 'Asia/Tokyo'))  2026-12-04T15:00:00.000+09:00</pre>
+     *
+     * DuckDB's holds the instant alone, so the {@code to_iso8601} macro can only write UTC. Where the argument
+     * itself names the zone, the call becomes {@code floci_to_iso8601_zoned(instant, zone)}, which is given both:
+     * <ul>
+     *   <li>{@code with_timezone(x, z)}: zone {@code z}, a literal or any other expression;</li>
+     *   <li>{@code from_iso8601_timestamp(s)}: the {@code +hh:mm} or {@code -hh:mm} that ends {@code s}, and
+     *       otherwise UTC;</li>
+     *   <li>{@code at_timezone(x, z)} and {@code x AT TIME ZONE z}: zone {@code z}, and for the instant the same
+     *       value at zone {@code UTC}, the one zone at which the {@code timezone} macro's answer is the instant
+     *       itself rather than the zone's wall time.</li>
+     * </ul>
+     * Comments and parentheses around the argument are dropped first. The operator form is taken only when the
+     * text on each side of its last {@code AT TIME ZONE} is one operand (see {@link #isOperand}), since the
+     * operator binds tighter than any other: {@code a + b AT TIME ZONE z} zones {@code b} alone.
+     *
+     * <p>Any other argument is left to the {@code to_iso8601} macro, which writes UTC: a column, an alias, or a
+     * producer under another function or operator ({@code with_timezone(x, z) + INTERVAL '1' DAY}).
+     *
+     * <p>In a grouped query the argument may be a grouping expression, outside which DuckDB lets no column be
+     * named. So there the call is rewritten only where the rewrite names none: {@code with_timezone} with a
+     * literal zone, which keeps the expression as written, and {@code from_iso8601_timestamp} of a literal. The
+     * call is in a grouped query when {@code enclosingGrouped} says the text around {@code sql} is, or when a
+     * {@code GROUP BY} of {@code sql} governs it (see {@link #groupedAt}).
+     */
+    private static Rewrite zonedToIso8601(String sql, int i, boolean enclosingGrouped) {
+        int close = callClose(sql, i, TO_ISO8601);
+        if (close < 0) {
+            return null;
+        }
+        int open = skipSpaceAndComments(sql, i + TO_ISO8601.length());
+        boolean grouped = enclosingGrouped || groupedAt(sql, i);
+        ZonedValue value = zonedValue(withoutEnclosingParentheses(withoutComments(sql.substring(open + 1, close))),
+                grouped);
+        if (value == null) {
+            return null;
+        }
+        return new Rewrite("floci_to_iso8601_zoned(" + withZonedToIso8601(value.instant(), grouped) + ", "
+                + withZonedToIso8601(value.zone(), grouped) + ")", close + 1);
+    }
+
+    /**
+     * {@code sql} with each {@code to_iso8601} that {@link #zonedToIso8601} rewrites given its zone;
+     * {@code grouped} says whether {@code sql} is text taken from inside a grouped query.
+     */
+    private static String withZonedToIso8601(String sql, boolean grouped) {
+        return rewriteOutsideLiterals(sql, i -> zonedToIso8601(sql, i, grouped));
+    }
+
+    /** {@code sql} with what {@code rewrite} gives at each position outside literals and comments, null for none. */
+    private static String rewriteOutsideLiterals(String sql, IntFunction<Rewrite> rewrite) {
+        StringBuilder out = new StringBuilder(sql.length());
+        int i = 0;
+        while (i < sql.length()) {
+            int skipped = skipLiteralOrComment(sql, i);
+            if (skipped > i) {
+                out.append(sql, i, skipped);
+                i = skipped;
+                continue;
+            }
+            Rewrite rewritten = rewrite.apply(i);
+            if (rewritten != null) {
+                out.append(rewritten.text());
+                i = rewritten.end();
+                continue;
+            }
+            out.append(sql.charAt(i));
+            i++;
+        }
+        return out.toString();
+    }
+
+    /**
+     * Whether a {@code GROUP BY} of {@code sql} governs the position {@code at}: one written outside every
+     * parenthesis, or inside parentheses that enclose {@code at} too. That is the query the position is in and
+     * each query around it, whose columns a subquery may name, and not a subquery beside or below it.
+     */
+    private static boolean groupedAt(String sql, int at) {
+        Deque<Integer> open = new ArrayDeque<>();
+        int i = 0;
+        while (i < sql.length()) {
+            int skipped = skipLiteralOrComment(sql, i);
+            if (skipped > i) {
+                i = skipped;
+                continue;
+            }
+            char c = sql.charAt(i);
+            if (c == '(') {
+                open.push(i);
+            } else if (c == ')' && !open.isEmpty()) {
+                open.pop();
+            } else if (keywordsEnd(sql, i, GROUP_BY) > i && (open.isEmpty() || encloses(sql, open.peek(), at))) {
+                return true;
+            }
+            i++;
+        }
+        return false;
+    }
+
+    /** Whether the parenthesis opening at {@code open} holds the position {@code at}; one never closed does. */
+    private static boolean encloses(String sql, int open, int at) {
+        int close = matchingParen(sql, open);
+        return open < at && (close < 0 || at < close);
+    }
+
+    /** Whether {@code text} is one string literal. */
+    private static boolean isStringLiteral(String text) {
+        return text.startsWith("'") && closedQuote(text, 0) && skipQuoted(text, 0) == text.length();
+    }
+
+    /**
+     * The instant and the zone of {@code expression} when it is written with its zone, and when the two name no
+     * column a {@code grouped} statement's grouping expression might leave out; null otherwise.
+     */
+    private static ZonedValue zonedValue(String expression, boolean grouped) {
+        List<String> withTimezone = callArguments(expression, "WITH_TIMEZONE");
+        if (withTimezone != null) {
+            return withTimezone.size() == 2 && (!grouped || isStringLiteral(withTimezone.get(1)))
+                    ? new ZonedValue(expression, withTimezone.get(1))
+                    : null;
+        }
+        List<String> parsed = callArguments(expression, FROM_ISO8601_TIMESTAMP);
+        if (parsed != null) {
+            return parsed.size() == 1 && (!grouped || isStringLiteral(parsed.get(0)))
+                    ? new ZonedValue(expression, "floci_iso8601_zone(" + parsed.get(0) + ")")
+                    : null;
+        }
+        if (grouped) {
+            return null;
+        }
+        List<String> atTimezone = callArguments(expression, "AT_TIMEZONE");
+        if (atTimezone != null) {
+            return atTimezone.size() == 2
+                    ? new ZonedValue("at_timezone(" + atTimezone.get(0) + ", 'UTC')", atTimezone.get(1))
+                    : null;
+        }
+        int at = lastTopLevel(expression, i -> keywordsEnd(expression, i, AT_TIME_ZONE) > i);
+        if (at < 0) {
+            return null;
+        }
+        String operand = expression.substring(0, at).strip();
+        String zone = expression.substring(keywordsEnd(expression, at, AT_TIME_ZONE)).strip();
+        return isOperand(operand) && isOperand(zone)
+                ? new ZonedValue("at_timezone(" + operand + ", 'UTC')", zone)
+                : null;
+    }
+
+    /**
+     * The arguments of {@code expression}, each stripped, when it is one call of the function {@code name} and
+     * none of them is empty; null otherwise.
+     */
+    private static List<String> callArguments(String expression, String name) {
+        int close = callClose(expression, 0, name);
+        if (close < 0 || close < expression.length() - 1) {
+            return null;
+        }
+        int open = skipSpaceAndComments(expression, name.length());
+        List<String> arguments = splitTopLevel(expression.substring(open + 1, close), true).stream()
+                .map(String::strip).toList();
+        return arguments.stream().noneMatch(String::isEmpty) ? arguments : null;
+    }
+
+    /**
+     * Index of the {@code )} that closes a call of the function {@code name} whose name starts at {@code i}, or
+     * -1 when none starts there. A name that ends a longer one, or a qualified one ({@code schema.unnest}), is
+     * some other function; spaces and comments may stand between the name and its {@code (}.
+     */
+    private static int callClose(String sql, int i, String name) {
+        if (!sql.regionMatches(true, i, name, 0, name.length())
+                || i > 0 && (isIdentifierChar(sql.charAt(i - 1)) || sql.charAt(i - 1) == '.')) {
+            return -1;
+        }
+        int open = skipSpaceAndComments(sql, i + name.length());
+        return open < sql.length() && sql.charAt(open) == '(' ? matchingParen(sql, open) : -1;
+    }
+
+    /** {@code expression} stripped, and without the parentheses that enclose all of it. */
+    private static String withoutEnclosingParentheses(String expression) {
+        String inner = expression.strip();
+        while (inner.startsWith("(") && matchingParen(inner, 0) == inner.length() - 1) {
+            inner = inner.substring(1, inner.length() - 1).strip();
+        }
+        return inner;
+    }
+
+    /**
+     * Index just past the {@code keywords} that start at {@code i}, or {@code i} when they do not start there:
+     * whole words in that order, in either case, with spaces or comments between one and the next.
+     */
+    private static int keywordsEnd(String text, int i, List<String> keywords) {
+        int end = i;
+        for (String keyword : keywords) {
+            int start = end == i ? i : skipSpaceAndComments(text, end);
+            boolean spaced = end == i ? i == 0 || !isIdentifierChar(text.charAt(i - 1)) : start > end;
+            if (!spaced || !text.regionMatches(true, start, keyword, 0, keyword.length())) {
+                return i;
+            }
+            end = start + keyword.length();
+        }
+        return end < text.length() && isIdentifierChar(text.charAt(end)) ? i : end;
+    }
+
+    /**
+     * Whether comment-free {@code text} can only be one operand of {@code AT TIME ZONE}: outside its literals,
+     * quoted names, parentheses and square brackets it holds names, dots and spaces alone, and no word that is
+     * an operator or part of a {@code CASE}. So a literal ({@code TIMESTAMP '...'}, {@code 'Asia/Tokyo'}), a
+     * column, a call, an array element ({@code created[1]}) and another {@code AT TIME ZONE} are, and
+     * {@code a + b} is not.
+     */
+    private static boolean isOperand(String text) {
+        if (text.isEmpty()) {
+            return false;
+        }
+        int i = 0;
+        while (i < text.length()) {
+            char c = text.charAt(i);
+            int skipped = skipLiteralOrComment(text, i);
+            if (skipped > i) {
+                i = skipped;
+            } else if (c == '(' || c == '[') {
+                int close = matchingClose(text, i, c, c == '(' ? ')' : ']');
+                if (close < 0) {
+                    return false;
+                }
+                i = close + 1;
+            } else if (isIdentifierChar(c)) {
+                int end = identifierEnd(text, i);
+                if (OPERATOR_KEYWORDS.contains(text.substring(i, end).toUpperCase(Locale.ROOT))) {
+                    return false;
+                }
+                i = end;
+            } else if (Character.isWhitespace(c) || c == '.') {
+                i++;
+            } else {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -627,8 +1487,12 @@ final class TrinoSqlCompatibility {
         return name.replace("~", "~0").replace("/", "~1");
     }
 
-    /** A Trino type name in DuckDB's syntax. */
+    /** A Trino type name in DuckDB's syntax, whose types with a time zone take no precision. */
     static String translateType(String type) {
+        Matcher multiWord = MULTI_WORD_TYPE.matcher(type);
+        if (multiWord.matches() && multiWord.group(2) != null && multiWord.group(3) == null) {
+            return multiWord.group(1) + type.substring(multiWord.end(2));
+        }
         int open = firstGenericOpen(type);
         if (open < 0) {
             return type;
@@ -686,7 +1550,7 @@ final class TrinoSqlCompatibility {
         if (i > 0 && isIdentifierChar(sql.charAt(i - 1))) {
             return null;
         }
-        for (List<String> names : List.of(CAST_FUNCTIONS, PATH_FUNCTIONS)) {
+        for (List<String> names : List.of(CAST_FUNCTIONS, PATH_FUNCTIONS, List.of(DATE_PARSE))) {
             for (String name : names) {
                 if (sql.regionMatches(true, i, name, 0, name.length())) {
                     int j = i + name.length();
@@ -703,6 +1567,14 @@ final class TrinoSqlCompatibility {
     }
 
     private static int matchingParen(String sql, int open) {
+        return matchingClose(sql, open, '(', ')');
+    }
+
+    /**
+     * Index of the {@code closer} that closes the {@code opener} at {@code open}, counting the pairs nested in
+     * between and passing over literals and comments, or -1.
+     */
+    private static int matchingClose(String sql, int open, char opener, char closer) {
         int depth = 0;
         int i = open;
         while (i < sql.length()) {
@@ -712,9 +1584,9 @@ final class TrinoSqlCompatibility {
                 continue;
             }
             char c = sql.charAt(i);
-            if (c == '(') {
+            if (c == opener) {
                 depth++;
-            } else if (c == ')' && --depth == 0) {
+            } else if (c == closer && --depth == 0) {
                 return i;
             }
             i++;
@@ -722,25 +1594,23 @@ final class TrinoSqlCompatibility {
         return -1;
     }
 
-    /** Index of the last {@code AS} keyword outside parentheses, literals and comments, or -1. */
-    private static int lastTopLevelAs(String inner) {
+    /** The last index outside parentheses, literals and comments at which {@code startsAt} holds, or -1. */
+    private static int lastTopLevel(String text, IntPredicate startsAt) {
         int depth = 0;
         int found = -1;
         int i = 0;
-        while (i < inner.length()) {
-            int skipped = skipLiteralOrComment(inner, i);
+        while (i < text.length()) {
+            int skipped = skipLiteralOrComment(text, i);
             if (skipped > i) {
                 i = skipped;
                 continue;
             }
-            char c = inner.charAt(i);
+            char c = text.charAt(i);
             if (c == '(') {
                 depth++;
             } else if (c == ')') {
                 depth--;
-            } else if (depth == 0 && inner.regionMatches(true, i, "AS", 0, 2)
-                    && (i == 0 || !isIdentifierChar(inner.charAt(i - 1)))
-                    && (i + 2 == inner.length() || !isIdentifierChar(inner.charAt(i + 2)))) {
+            } else if (depth == 0 && startsAt.test(i)) {
                 found = i;
             }
             i++;

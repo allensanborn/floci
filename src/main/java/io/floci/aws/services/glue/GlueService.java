@@ -12,7 +12,6 @@ import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.storage.RegionScopedStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.core.storage.StorageOperations;
 import io.floci.aws.services.glue.model.Classifier;
@@ -50,6 +49,7 @@ import io.floci.aws.services.glue.schemaregistry.model.SchemaId;
 import io.floci.aws.services.glue.schemaregistry.model.SchemaVersion;
 import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.resourcegroupstagging.ResourceGroupsTaggingService;
+import io.floci.core.storage.StorageBackend;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -512,9 +512,23 @@ public class GlueService {
     }
 
     public Page<Table> getTables(String databaseName, Integer maxResults, String nextToken) {
+        return getTables(databaseName, null, maxResults, nextToken);
+    }
+
+    public Page<Table> getTables(String databaseName, String expression, Integer maxResults, String nextToken) {
+        getDatabase(databaseName);
+        GlueTableExpression filter = GlueTableExpression.compile(expression);
         String prefix = normalizeName(databaseName) + ":";
-        Page<Table> page = paginate(() -> tableStore.scan(key -> key.startsWith(prefix)),
-                maxResults, nextToken, 100, Table::getName, "glue-tables:" + prefix);
+        String namespace = filter == null
+                ? "glue-tables:" + prefix
+                : "glue-tables-expr:" + prefix + filter.tokenScope();
+        Page<Table> page = paginate(() -> {
+            List<Table> tables = tableStore.scan(key -> key.startsWith(prefix));
+            if (filter == null) {
+                return tables;
+            }
+            return tables.stream().filter(table -> filter.matches(table.getName())).toList();
+        }, maxResults, nextToken, 100, Table::getName, namespace);
         return new Page<>(page.items().stream().map(this::withResolvedSchemaReference).toList(), page.nextToken());
     }
 

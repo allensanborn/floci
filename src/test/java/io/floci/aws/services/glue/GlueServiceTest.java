@@ -4,10 +4,7 @@ import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
-import io.floci.aws.core.storage.InMemoryStorage;
-import io.floci.aws.core.storage.PersistentStorage;
 import io.floci.aws.core.storage.RegionScopedStorage;
-import io.floci.aws.core.storage.StorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.glue.model.AuthenticationConfiguration;
 import io.floci.aws.services.glue.model.Classifier;
@@ -44,6 +41,9 @@ import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.resourcegroupstagging.ResourceGroupsTaggingService;
 import io.floci.aws.testing.InMemoryStorageFactory;
 import io.floci.aws.testing.ParkingStore;
+import io.floci.core.storage.InMemoryStorage;
+import io.floci.core.storage.PersistentStorage;
+import io.floci.core.storage.StorageBackend;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -363,6 +363,100 @@ class GlueServiceTest {
         assertEquals("alpha", first.items().getFirst().getName());
         assertEquals("id", first.items().getFirst().getStorageDescriptor().getColumns().getFirst().getName());
         verify(schemaRegistryService, times(1)).getSchemaVersion(any(), any(), any(), anyBoolean(), any());
+    }
+
+    @Test
+    void getTablesWithExpressionFiltersBeforePaginating() {
+        for (String name : List.of("alpha", "beta", "bravo")) {
+            glueService.createTable("db1", paginationTable(name));
+        }
+
+        GlueService.Page<Table> first = glueService.getTables("db1", "b.*", 1, null);
+        assertEquals(List.of("beta"), first.items().stream().map(Table::getName).toList());
+        assertNotNull(first.nextToken());
+
+        GlueService.Page<Table> second = glueService.getTables("db1", "b.*", 1, first.nextToken());
+        assertEquals(List.of("bravo"), second.items().stream().map(Table::getName).toList());
+        assertNull(second.nextToken());
+
+        GlueService.Page<Table> none = glueService.getTables("db1", "z.*", 10, null);
+        assertTrue(none.items().isEmpty());
+        assertNull(none.nextToken());
+
+        GlueService.Page<Table> exact = glueService.getTables("db1", "beta", 10, null);
+        assertEquals(List.of("beta"), exact.items().stream().map(Table::getName).toList());
+
+        assertEquals(List.of("alpha", "beta", "bravo"),
+                glueService.getTables("db1", "", 10, null).items().stream().map(Table::getName).toList());
+        assertEquals(List.of("alpha", "beta", "bravo"),
+                glueService.getTables("db1", null, 10, null).items().stream().map(Table::getName).toList());
+    }
+
+    @Test
+    void getTablesWithExpressionResolvesOnlyReturnedSchemas() {
+        schemaRegistryService.createRegistry("r1", null, null, REGION);
+        schemaRegistryService.createSchema(new RegistryId("r1", null),
+                "users", "AVRO", "BACKWARD", null, AVRO_V1, null, REGION);
+        for (String name : List.of("alpha", "beta", "bravo")) {
+            Table table = tableReferencing("r1", "users", null, null);
+            table.setName(name);
+            glueService.createTable("db1", table);
+        }
+        clearInvocations(schemaRegistryService);
+
+        GlueService.Page<Table> first = glueService.getTables("db1", "b.*", 1, null);
+        assertEquals(List.of("beta"), first.items().stream().map(Table::getName).toList());
+        verify(schemaRegistryService, times(1)).getSchemaVersion(any(), any(), any(), anyBoolean(), any());
+    }
+
+    @Test
+    void getTablesWithInvalidExpressionThrowsInvalidInput() {
+        for (String invalid : List.of("[unclosed", "a".repeat(2049), "((a{100}){100}){100}")) {
+            AwsException ex = assertThrows(AwsException.class,
+                    () -> glueService.getTables("db1", invalid, 10, null));
+            assertEquals("InvalidInputException", ex.getErrorCode());
+            assertEquals(400, ex.getHttpStatus());
+        }
+    }
+
+    @Test
+    void getTablesWithHexEscapeRepeatMatchesTable() {
+        String longName = "a".repeat(200);
+        glueService.createTable("db1", paginationTable(longName));
+
+        assertEquals(List.of(longName),
+                glueService.getTables("db1", "\\x{61}{200}", 10, null)
+                        .items().stream().map(Table::getName).toList());
+        assertEquals(List.of(longName),
+                glueService.getTables("db1", "\\x61{200}", 10, null)
+                        .items().stream().map(Table::getName).toList());
+    }
+
+    @Test
+    void getTablesRejectsNextTokenWhenExpressionChanges() {
+        for (String name : List.of("alpha", "beta", "bravo")) {
+            glueService.createTable("db1", paginationTable(name));
+        }
+        GlueService.Page<Table> filteredFirst = glueService.getTables("db1", "b.*", 1, null);
+        assertNotNull(filteredFirst.nextToken());
+
+        AwsException changedFilter = assertThrows(AwsException.class,
+                () -> glueService.getTables("db1", "a.*", 1, filteredFirst.nextToken()));
+        assertEquals("InvalidInputException", changedFilter.getErrorCode());
+        assertEquals(400, changedFilter.getHttpStatus());
+
+        AwsException clearedFilter = assertThrows(AwsException.class,
+                () -> glueService.getTables("db1", null, 1, filteredFirst.nextToken()));
+        assertEquals("InvalidInputException", clearedFilter.getErrorCode());
+        assertEquals(400, clearedFilter.getHttpStatus());
+
+        GlueService.Page<Table> unfilteredFirst = glueService.getTables("db1", null, 1, null);
+        assertNotNull(unfilteredFirst.nextToken());
+
+        AwsException addedFilter = assertThrows(AwsException.class,
+                () -> glueService.getTables("db1", "b.*", 1, unfilteredFirst.nextToken()));
+        assertEquals("InvalidInputException", addedFilter.getErrorCode());
+        assertEquals(400, addedFilter.getHttpStatus());
     }
 
     @Test

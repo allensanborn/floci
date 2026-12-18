@@ -215,9 +215,10 @@ public class GlueJsonHandler {
                 Integer maxResults = Pagination.parseMaxResults(request, "MaxResults", "InvalidInputException");
                 String nextToken = Pagination.parseNextToken(request, "NextToken", "InvalidInputException");
                 String dbName = JsonNodes.asText(request.get("DatabaseName"));
+                String expression = Pagination.parseNextToken(request, "Expression", "InvalidInputException");
                 String catalogId = JsonNodes.asText(request.path("CatalogId"), null);
                 GlueService.Page<Table> page = catalogService.isDefaultCatalog(catalogId)
-                        ? glueService.getTables(dbName, maxResults, nextToken)
+                        ? glueService.getTables(dbName, expression, maxResults, nextToken)
                         : catalogService.getTables(catalogId, dbName, maxResults, nextToken, region);
                 List<Table> tables = page.items().stream().map(GlueService::withReadDefaults).toList();
                 yield Response.ok(pageResponse("TableList", tables, page.nextToken())).build();
@@ -507,17 +508,7 @@ public class GlueJsonHandler {
                         : null;
                 String catalogId = JsonNodes.asText(request.path("CatalogId"), null);
                 glueService.validateBatchDeleteConnectionNames(names);
-                AwsException refusal = null;
-                try {
-                    if (!isDefaultOrExistingCatalog("BatchDeleteConnection", catalogId, region)) {
-                        refusal = catalogRefusal("BatchDeleteConnection", catalogId, false);
-                    }
-                } catch (AwsException e) {
-                    if (!"EntityNotFoundException".equals(e.getErrorCode())) {
-                        throw e;
-                    }
-                    refusal = e;
-                }
+                AwsException refusal = nonDefaultCatalogRefusal("BatchDeleteConnection", catalogId, region);
                 if (refusal != null) {
                     Map<String, GlueService.ErrorDetail> errors = new LinkedHashMap<>();
                     for (String name : names) {
@@ -754,10 +745,24 @@ public class GlueJsonHandler {
             return;
         }
         String catalogId = JsonNodes.asText(request.path("CatalogId"), null);
-        if (isDefaultOrExistingCatalog(action, catalogId, region)) {
-            return;
+        AwsException refusal = nonDefaultCatalogRefusal(action, catalogId, region);
+        if (refusal != null) {
+            throw refusal;
         }
-        throw catalogRefusal(action, catalogId, false);
+    }
+
+    private AwsException nonDefaultCatalogRefusal(String action, String catalogId, String region) {
+        try {
+            if (isDefaultOrExistingCatalog(action, catalogId, region)) {
+                return null;
+            }
+            return catalogRefusal(action, catalogId, false);
+        } catch (AwsException e) {
+            if (!"EntityNotFoundException".equals(e.getErrorCode())) {
+                throw e;
+            }
+            return e;
+        }
     }
 
     private boolean isDefaultOrExistingCatalog(String action, String catalogId, String region) {
