@@ -1,16 +1,14 @@
 package io.floci.aws.services.cloudformation;
 
-import io.floci.aws.testing.AwsTestClients;
 import io.floci.aws.testing.CfnStackWaits;
+import io.floci.aws.testing.CfnTestStack;
 import io.quarkus.test.junit.QuarkusTest;
 import org.junit.jupiter.api.Test;
-import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.cloudformation.CloudFormationClient;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import software.amazon.awssdk.services.ec2.Ec2Client;
 import software.amazon.awssdk.services.ec2.model.SecurityGroupRule;
 
 import java.util.List;
-import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -21,28 +19,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 @QuarkusTest
 class CloudFormationSecurityGroupProtocolAliasUpdateIntegrationTest {
 
+    @RegisterExtension
+    final CfnTestStack stack = new CfnTestStack("cfn-sg-proto");
+
     @Test
     void anInlineRuleChangingFromTcpToSixStaysOneRule() {
-        String stackName = "cfn-sg-proto-" + UUID.randomUUID();
-        CloudFormationClient cfn = AwsTestClients.create(CloudFormationClient.builder(), "test", Region.US_EAST_1);
-        Ec2Client ec2 = AwsTestClients.create(Ec2Client.builder(), "test", Region.US_EAST_1);
-        try {
-            cfn.createStack(r -> r.stackName(stackName).templateBody(template("tcp")));
-            String groupId = CfnStackWaits.awaitStatus(cfn, stackName, "CREATE_COMPLETE").outputs().getFirst()
-                    .outputValue();
+        String groupId = CfnStackWaits.output(stack.create(template("tcp")), "GroupId");
 
-            cfn.updateStack(r -> r.stackName(stackName).templateBody(template("6")));
-            CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_COMPLETE");
+        stack.update(template("6"), "UPDATE_COMPLETE");
 
-            List<SecurityGroupRule> ingress = ec2.describeSecurityGroupRules(r -> r.filters(f -> f.name("group-id").values(groupId)))
-                    .securityGroupRules().stream().filter(x -> !x.isEgress()).toList();
-            assertEquals(1, ingress.size());
-            assertEquals(22, ingress.getFirst().fromPort());
-        } finally {
-            cfn.deleteStack(r -> r.stackName(stackName));
-            ec2.close();
-            cfn.close();
-        }
+        List<SecurityGroupRule> ingress = stack.client(Ec2Client.builder())
+                .describeSecurityGroupRules(r -> r.filters(f -> f.name("group-id").values(groupId)))
+                .securityGroupRules().stream().filter(x -> !x.isEgress()).toList();
+        assertEquals(1, ingress.size());
+        assertEquals(22, ingress.getFirst().fromPort());
     }
 
     private static String template(String protocol) {

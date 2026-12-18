@@ -8,6 +8,7 @@ import io.floci.aws.services.ec2.model.IpPermission;
 import io.floci.aws.services.ec2.model.IpRange;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import io.floci.aws.services.ec2.model.Tag;
+import io.floci.aws.testing.IpPermissions;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatcher;
@@ -483,7 +484,7 @@ class Ec2SecurityGroupCfnProvisionerTest {
         group.getIpPermissions().add(external);
         SecurityGroup afterUpdate = group("sg-1", "web", "web tier", "vpc-1");
         afterUpdate.getIpPermissions().add(external);
-        afterUpdate.getIpPermissions().add(tcp(8080, "0.0.0.0/0"));
+        afterUpdate.getIpPermissions().add(IpPermissions.tcp(8080, "0.0.0.0/0"));
         when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of()))
                 .thenReturn(List.of(group), List.of(afterUpdate));
 
@@ -519,7 +520,7 @@ class Ec2SecurityGroupCfnProvisionerTest {
     void aFailedStepPutsAReusedGroupBackBeforeTheFailurePropagates() throws Exception {
         StackResource r = createdWeb();
         SecurityGroup afterUpdate = webBeforeUpdate();
-        afterUpdate.getIpPermissions().add(tcp(8080, "0.0.0.0/0"));
+        afterUpdate.getIpPermissions().add(IpPermissions.tcp(8080, "0.0.0.0/0"));
         when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of()))
                 .thenReturn(List.of(webBeforeUpdate()), List.of(afterUpdate));
         when(ec2.describeTags(eq("us-east-1"), any())).thenReturn(List.of(tagEntry("sg-1", "team", "core")));
@@ -537,7 +538,7 @@ class Ec2SecurityGroupCfnProvisionerTest {
     void aFailedAuthorizeRevokesTheRuleThatLandedAndNotTheOneItNeverAdded() throws Exception {
         StackResource r = createdWeb();
         SecurityGroup afterUpdate = webBeforeUpdate();
-        afterUpdate.getIpPermissions().add(tcp(8080, "0.0.0.0/0"));
+        afterUpdate.getIpPermissions().add(IpPermissions.tcp(8080, "0.0.0.0/0"));
         when(ec2.describeSecurityGroups("us-east-1", List.of("sg-1"), List.of(), Map.of()))
                 .thenReturn(List.of(webBeforeUpdate()), List.of(afterUpdate));
         when(ec2.describeTags(eq("us-east-1"), any())).thenReturn(List.of(tagEntry("sg-1", "team", "core")));

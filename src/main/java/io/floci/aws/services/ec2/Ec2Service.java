@@ -11283,9 +11283,15 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         synchronized (lockFor(key(region, groupId))) {
             for (String ruleId : ruleIds) {
                 SecurityGroupRule rule = securityGroupRules.get(key(region, ruleId)).orElse(null);
-                if (rule == null || !groupId.equals(rule.getGroupId()) || rule.isEgress() != egress) {
+                if (rule == null || !groupId.equals(rule.getGroupId())) {
                     throw new AwsException("InvalidSecurityGroupRuleId.NotFound",
                             "The security group rule ID '" + ruleId + "' does not exist", 400);
+                }
+                if (rule.isEgress() != egress) {
+                    String action = egress ? "egress" : "ingress";
+                    throw new AwsException("InvalidParameterValue", "The security group rule ID '" + ruleId
+                            + "' is an " + (egress ? "ingress" : "egress") + " rule and may not be specified in a revoke-security-group-"
+                            + action + " request.", 400);
                 }
                 rules.add(rule);
             }
@@ -11518,13 +11524,23 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     private void modifySecurityGroupRules(String region, String groupId, List<Map<String, String>> ruleUpdates,
                                           boolean dryRun, boolean clearOmitted) {
         ensureDefaultResources(region);
+        List<Map<String, String>> reshaped = ruleUpdates.stream().filter(Ec2Service::changesRuleShape).toList();
+        Set<Boolean> reshapedDirections = new HashSet<>();
         synchronized (attachmentTopologyLock(region)) {
             synchronized (lockFor(key(region, groupId))) {
-                SecurityGroup group = getRequiredSecurityGroup(region, groupId);
-                List<RuleDescriptionUpdate> updates = requireRuleDescriptionUpdates(region, groupId, ruleUpdates, clearOmitted);
+                getRequiredSecurityGroup(region, groupId);
+                Set<String> reshapedIds = reshaped.stream().map(u -> u.get("SecurityGroupRuleId"))
+                        .collect(Collectors.toSet());
+                List<RuleDescriptionUpdate> updates = requireRuleDescriptionUpdates(region, groupId, ruleUpdates,
+                        clearOmitted).stream()
+                        .filter(u -> !reshapedIds.contains(u.rule().getSecurityGroupRuleId())).toList();
                 if (dryRun) {
                     throw dryRunOperation();
                 }
+                for (Map<String, String> update : reshaped) {
+                    reshapedDirections.add(reshapeRule(region, groupId, update));
+                }
+                SecurityGroup group = getRequiredSecurityGroup(region, groupId);
                 for (RuleDescriptionUpdate update : updates) {
                     SecurityGroupRule rule = update.rule();
                     rule.setDescription(update.description());
@@ -11536,6 +11552,72 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 }
             }
         }
+        reshapedDirections.forEach(egress -> reconcileAfterRuleRemoval(region, groupId, egress));
+    }
+
+    private static final List<String> RULE_SHAPE_KEYS = List.of("IpProtocol", "FromPort", "ToPort", "CidrIpv4",
+            "CidrIpv6", "PrefixListId", "ReferencedGroupId");
+
+    private static boolean changesRuleShape(Map<String, String> update) {
+        return RULE_SHAPE_KEYS.stream().anyMatch(update::containsKey);
+    }
+
+    /**
+     * Replaces a rule with the one the update spells out, keeping its id, as ModifySecurityGroupRules
+     * does: a field the update omits keeps the rule's value. The replacement is checked against the
+     * group's other rules before the old one goes. Returns whether the rule is an egress rule.
+     */
+    private boolean reshapeRule(String region, String groupId, Map<String, String> update) {
+        SecurityGroupRule old = securityGroupRules.get(key(region, update.get("SecurityGroupRuleId"))).orElseThrow();
+        IpPermission perm = new IpPermission();
+        perm.setIpProtocol(update.getOrDefault("IpProtocol", old.getIpProtocol()));
+        perm.setFromPort(update.containsKey("FromPort") ? Integer.valueOf(update.get("FromPort")) : old.getFromPort());
+        perm.setToPort(update.containsKey("ToPort") ? Integer.valueOf(update.get("ToPort")) : old.getToPort());
+        String description = update.containsKey("Description") ? update.get("Description") : old.getDescription();
+        boolean newSource = update.containsKey("CidrIpv4") || update.containsKey("CidrIpv6")
+                || update.containsKey("PrefixListId") || update.containsKey("ReferencedGroupId");
+        String cidr4 = newSource ? update.get("CidrIpv4") : old.getCidrIpv4();
+        String cidr6 = newSource ? update.get("CidrIpv6") : old.getCidrIpv6();
+        String prefixList = newSource ? update.get("PrefixListId") : old.getPrefixListId();
+        String peer = newSource ? update.get("ReferencedGroupId")
+                : old.getReferencedGroupInfo() == null ? null : old.getReferencedGroupInfo().getGroupId();
+        if (cidr4 != null) {
+            perm.getIpRanges().add(new IpRange(cidr4, description));
+        }
+        if (cidr6 != null) {
+            perm.getIpv6Ranges().add(new Ipv6Range(cidr6, description));
+        }
+        if (prefixList != null) {
+            perm.getPrefixListIds().add(new PrefixListId(prefixList, description));
+        }
+        if (peer != null) {
+            UserIdGroupPair pair = new UserIdGroupPair();
+            pair.setGroupId(peer);
+            pair.setDescription(description);
+            perm.getUserIdGroupPairs().add(pair);
+        }
+        canonicalize(perm);
+        requireNoDuplicateCidrRules(List.of(), List.of(perm));
+        canonicalizeCidrs(List.of(perm));
+        SecurityGroup group = getRequiredSecurityGroup(region, groupId);
+        resolveGroupReferences(region, group.getVpcId(), perm);
+        SecurityGroupRule fresh = buildRules(groupId, perm, old.isEgress()).getFirst();
+        if (!ruleKey(fresh).equals(ruleKey(old))) {
+            rejectDuplicates(region, groupId, List.of(fresh), old.isEgress());
+        }
+        removeRuleFromGroup(region, old);
+        fresh.setSecurityGroupRuleId(old.getSecurityGroupRuleId());
+        group = getRequiredSecurityGroup(region, groupId);
+        List<IpPermission> next = new ArrayList<>(old.isEgress() ? group.getIpPermissionsEgress() : group.getIpPermissions());
+        next.add(perm);
+        if (old.isEgress()) {
+            group.setIpPermissionsEgress(next);
+        } else {
+            group.setIpPermissions(next);
+        }
+        securityGroupRules.put(key(region, fresh.getSecurityGroupRuleId()), fresh);
+        securityGroups.put(key(region, groupId), group);
+        return old.isEgress();
     }
 
     private List<RuleDescriptionUpdate> requireRuleDescriptionUpdates(String region, String groupId,
@@ -11582,6 +11664,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             SecurityGroup sg = getRequiredSecurityGroup(region, groupId);
             List<SecurityGroupRule> held = heldRules(region, groupId, egress);
             List<IpPermission> perms = egress ? sg.getIpPermissionsEgress() : sg.getIpPermissions();
+            // Resolve every permission before changing any, so an unknown one leaves the rest untouched.
+            List<RuleDescriptionUpdate> updates = new ArrayList<>();
             for (IpPermission requested : permissions) {
                 canonicalize(requested);
                 IpPermission perm = withCanonicalCidrs(requested);
@@ -11590,10 +11674,14 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                     SecurityGroupRule rule = held.stream().filter(r -> ruleKey(r).equals(ruleKey(named)))
                             .findFirst().orElseThrow(() -> new AwsException("InvalidPermission.NotFound",
                                     "The specified rule does not exist in this security group.", 400));
-                    rule.setDescription(named.getDescription());
-                    securityGroupRules.put(key(region, rule.getSecurityGroupRuleId()), rule);
-                    describeRecordedPeer(perms, rule);
+                    updates.add(new RuleDescriptionUpdate(rule, named.getDescription()));
                 }
+            }
+            for (RuleDescriptionUpdate update : updates) {
+                SecurityGroupRule rule = update.rule();
+                rule.setDescription(update.description());
+                securityGroupRules.put(key(region, rule.getSecurityGroupRuleId()), rule);
+                describeRecordedPeer(perms, rule);
             }
             securityGroups.put(key(region, groupId), sg);
         }

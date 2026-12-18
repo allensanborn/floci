@@ -1,16 +1,14 @@
 package io.floci.aws.services.cloudformation;
 
-import io.floci.aws.testing.AwsTestClients;
 import io.floci.aws.testing.CfnStackWaits;
+import io.floci.aws.testing.CfnTestStack;
 import io.quarkus.test.junit.QuarkusTest;
 import org.junit.jupiter.api.Test;
-import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.cloudformation.CloudFormationClient;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import software.amazon.awssdk.services.ec2.Ec2Client;
 import software.amazon.awssdk.services.ec2.model.SecurityGroupRule;
 
 import java.util.List;
-import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -22,28 +20,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 @QuarkusTest
 class CloudFormationSecurityGroupPeerRuleUpdateIntegrationTest {
 
+    @RegisterExtension
+    final CfnTestStack stack = new CfnTestStack("cfn-sg-peer");
+
     @Test
     void aPeerRuleWithoutAnOwnerSurvivesADescriptionOnlyUpdate() {
-        String stackName = "cfn-sg-peer-" + UUID.randomUUID();
-        CloudFormationClient cfn = AwsTestClients.create(CloudFormationClient.builder(), "test", Region.US_EAST_1);
-        Ec2Client ec2 = AwsTestClients.create(Ec2Client.builder(), "test", Region.US_EAST_1);
-        try {
-            cfn.createStack(r -> r.stackName(stackName).templateBody(template("v1")));
-            String groupId = CfnStackWaits.awaitStatus(cfn, stackName, "CREATE_COMPLETE").outputs().getFirst()
-                    .outputValue();
+        String groupId = CfnStackWaits.output(stack.create(template("v1")), "GroupId");
 
-            cfn.updateStack(r -> r.stackName(stackName).templateBody(template("v2")));
-            CfnStackWaits.awaitStatus(cfn, stackName, "UPDATE_COMPLETE");
+        stack.update(template("v2"), "UPDATE_COMPLETE");
 
-            List<SecurityGroupRule> peers = ec2.describeSecurityGroupRules(r -> r.filters(f -> f.name("group-id").values(groupId)))
-                    .securityGroupRules().stream().filter(x -> x.referencedGroupInfo() != null && !x.isEgress()).toList();
-            assertEquals(1, peers.size());
-            assertEquals("v2", peers.getFirst().description());
-        } finally {
-            cfn.deleteStack(r -> r.stackName(stackName));
-            ec2.close();
-            cfn.close();
-        }
+        List<SecurityGroupRule> peers = stack.client(Ec2Client.builder())
+                .describeSecurityGroupRules(r -> r.filters(f -> f.name("group-id").values(groupId)))
+                .securityGroupRules().stream().filter(x -> x.referencedGroupInfo() != null && !x.isEgress()).toList();
+        assertEquals(1, peers.size());
+        assertEquals("v2", peers.getFirst().description());
     }
 
     private static String template(String version) {

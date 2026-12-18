@@ -4202,8 +4202,12 @@ public class Ec2QueryHandler {
                     .elem("groupId", rule.getGroupId())
                     .elem("isEgress", String.valueOf(rule.isEgress()))
                     .elem("ipProtocol", rule.getIpProtocol());
-            if (rule.getFromPort() != null) xml.elem("fromPort", String.valueOf(rule.getFromPort()));
-            if (rule.getToPort() != null) xml.elem("toPort", String.valueOf(rule.getToPort()));
+            if (rule.getFromPort() != null) {
+                xml.elem("fromPort", String.valueOf(rule.getFromPort()));
+            }
+            if (rule.getToPort() != null) {
+                xml.elem("toPort", String.valueOf(rule.getToPort()));
+            }
             xml.elem("cidrIpv4", rule.getCidrIpv4())
                     .elem("cidrIpv6", rule.getCidrIpv6())
                     .elem("prefixListId", rule.getPrefixListId())
@@ -4248,8 +4252,13 @@ public class Ec2QueryHandler {
             if (ruleId == null) break;
             Map<String, String> update = new LinkedHashMap<>();
             update.put("SecurityGroupRuleId", ruleId);
-            String desc = p.getFirst("SecurityGroupRule." + i + ".SecurityGroupRule.Description");
-            if (desc != null) update.put("Description", desc);
+            for (String field : List.of("Description", "IpProtocol", "FromPort", "ToPort", "CidrIpv4", "CidrIpv6",
+                    "PrefixListId", "ReferencedGroupId")) {
+                String value = p.getFirst("SecurityGroupRule." + i + ".SecurityGroupRule." + field);
+                if (value != null) {
+                    update.put(field, value);
+                }
+            }
             updates.add(update);
         }
         service.modifySecurityGroupRules(region, groupId, updates, dryRun(p));

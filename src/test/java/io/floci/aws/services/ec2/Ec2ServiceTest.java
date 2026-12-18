@@ -71,6 +71,7 @@ import io.floci.aws.services.ec2.model.VpcEndpointSubnetConfiguration;
 import io.floci.aws.services.ec2.net.Cidr4;
 import io.floci.aws.services.ec2.net.VpcNetworkManager;
 import io.floci.aws.services.ec2.portforward.Ec2PortForwardManager;
+import io.floci.aws.testing.IpPermissions;
 import io.floci.aws.testing.ParkingStore;
 import io.floci.core.storage.InMemoryStorage;
 import io.floci.core.storage.StorageBackend;
@@ -12348,6 +12349,25 @@ class Ec2ServiceTest {
                 .getFirst().getIpPermissions().getFirst().getUserIdGroupPairs();
         assertEquals("changed", pairs.get(0).getDescription());
         assertEquals("theirs", pairs.get(1).getDescription());
+    }
+
+    @Test
+    void ruleDescriptionUpdateWithALaterUnknownRuleChangesNoEarlierOne() {
+        Ec2Service service = mockModeService();
+        String vpcId = service.createVpc("us-east-1", "10.81.0.0/16", false).getVpcId();
+        String groupId = service.createSecurityGroup("us-east-1", "tf", "x", vpcId).getGroupId();
+        IpPermission held = IpPermissions.tcp(80, "10.1.0.0/16");
+        held.getIpRanges().getFirst().setDescription("first");
+        service.authorizeSecurityGroupIngress("us-east-1", groupId, List.of(held));
+        IpPermission rename = IpPermissions.tcp(80, "10.1.0.0/16");
+        rename.getIpRanges().getFirst().setDescription("changed");
+
+        assertThrows(AwsException.class, () -> service.updateSecurityGroupRuleDescriptionsIngress(
+                "us-east-1", groupId, List.of(rename, IpPermissions.tcp(81, "10.9.0.0/16"))));
+
+        assertEquals("first", service.describeSecurityGroupRules("us-east-1", List.of(groupId), List.of()).stream()
+                .filter(rule -> !rule.isEgress()).findFirst().orElseThrow().getDescription());
+        assertEquals("first", permissionsOf(service, groupId, false).getFirst().getIpRanges().getFirst().getDescription());
     }
 
     private static UserIdGroupPair pair(String groupId, String owner, String description) {

@@ -72,7 +72,7 @@ public class Ec2SecurityGroupRuleCfnProvisioner implements CfnResourceProvisione
         // Authorize first, revoke second. The other order leaves the group with neither rule when
         // the new authorization fails, and rollback keeps the old physical id without recreating
         // its permission, so the stack settles as UPDATE_ROLLBACK_COMPLETE minus a valid rule.
-        String previousRuleId = r.getPhysicalId();
+        String previousRuleId = ctx.isUpdate() ? ctx.priorPhysicalId() : null;
 
         boolean hasPrevious = previousRuleId != null && previousRuleId.startsWith("sgr-");
         // An identical re-provision keeps its rule: authorizing it again would be a duplicate.

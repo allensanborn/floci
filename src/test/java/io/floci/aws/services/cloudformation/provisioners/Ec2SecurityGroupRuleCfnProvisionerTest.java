@@ -54,13 +54,17 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
     private final Ec2SecurityGroupRuleCfnProvisioner provisioner = new Ec2SecurityGroupRuleCfnProvisioner(ec2);
     private final ObjectMapper mapper = JacksonConfig.jsonMapper();
 
-    private ProvisionContext ctx() {
+    private ProvisionContext ctx(StackResource resource) {
+        return ctx(resource.getPhysicalId());
+    }
+
+    private ProvisionContext ctx(String priorPhysicalId) {
         CloudFormationTemplateEngine engine = mock(CloudFormationTemplateEngine.class);
         when(engine.resolve(any())).thenAnswer(inv -> {
             JsonNode node = inv.getArgument(0);
             return node == null ? null : JsonNodes.asText(node);
         });
-        return new ProvisionContext(engine, "us-east-1", "000000000000", "my-stack");
+        return new ProvisionContext(engine, "us-east-1", "000000000000", "my-stack", priorPhysicalId);
     }
 
     private StackResource resource(String type, String logicalId) {
@@ -97,7 +101,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("CidrIp", "10.0.0.0/16")
                 .put("Description", "https from vpc");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         assertEquals("sgr-abc", r.getPhysicalId());
         assertEquals("sgr-abc", r.getAttributes().get("Id"));
@@ -124,7 +128,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("GroupId", "sg-123").put("IpProtocol", "tcp").put("FromPort", 443).put("ToPort", 443)
                 .put("CidrIp", "10.0.0.5/16").put("Description", "new text");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         assertEquals("sgr-old", r.getPhysicalId());
         verify(ec2).updateSecurityGroupRuleDescriptionsIngress(eq("us-east-1"), eq("sg-123"), anyList());
@@ -146,7 +150,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
         ObjectNode props = mapper.createObjectNode()
                 .put("GroupId", "sg-123").put("IpProtocol", "tcp").put("FromPort", 443).put("ToPort", 443)
                 .put("CidrIp", "10.0.0.5/16").put("Description", "new text");
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         assertTrue(provisioner.rollbackUpdate(r));
 
@@ -169,13 +173,30 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
         ObjectNode props = mapper.createObjectNode()
                 .put("GroupId", "sg-123").put("IpProtocol", "tcp").put("FromPort", 443).put("ToPort", 443)
                 .put("CidrIp", "10.0.0.5/16").put("Description", "new text");
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         provisioner.completeUpdate(r);
 
         assertFalse(provisioner.rollbackUpdate(r), "the commit spent the snapshot, so a later rollback has nothing to undo");
         verify(ec2, never()).modifySecurityGroupRules("us-east-1", "sg-123",
                 List.of(Map.of("SecurityGroupRuleId", "sgr-old", "Description", "old text")));
+    }
+
+    @Test
+    void aCreateIgnoresAPhysicalIdTheStackDidNotCarryIntoThisUpdate() {
+        when(ec2.authorizeSecurityGroupIngress(eq("us-east-1"), eq("sg-123"), anyList()))
+                .thenReturn(List.of(rule("sgr-new")));
+        StackResource r = resource(INGRESS, "WebIngress");
+        r.setPhysicalId("sgr-stale");
+        ObjectNode props = mapper.createObjectNode()
+                .put("GroupId", "sg-123").put("IpProtocol", "tcp").put("FromPort", 443).put("ToPort", 443)
+                .put("CidrIp", "10.0.0.0/16");
+
+        provisioner.provision(r, props, ctx((String) null));
+
+        assertEquals("sgr-new", r.getPhysicalId());
+        verify(ec2, never()).deleteSecurityGroupRule(anyString(), anyString());
+        verify(ec2, never()).deleteSupersededRule(anyString(), anyString(), any());
     }
 
     @Test
@@ -195,7 +216,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("GroupId", "sg-123").put("IpProtocol", "tcp").put("FromPort", 443).put("ToPort", 443)
                 .put("CidrIp", "10.0.0.0/16");
 
-        assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx()));
+        assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx(r)));
         verify(ec2, never()).deleteSecurityGroupRule(anyString(), anyString());
     }
 
@@ -211,7 +232,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("ToPort", 80)
                 .put("CidrIp", "0.0.0.0/0");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         assertEquals("sgr-egr", r.getPhysicalId());
         verify(ec2).authorizeSecurityGroupEgress(eq("us-east-1"), eq("sg-123"), anyList());
@@ -231,7 +252,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("CidrIpv6", "::/0")
                 .put("Description", "ssh over v6");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         IpPermission perm = authorizedIngress();
         assertEquals("::/0", perm.getIpv6Ranges().get(0).getCidrIpv6());
@@ -252,7 +273,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("SourceSecurityGroupId", "sg-web")
                 .put("Description", "app from web");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         IpPermission perm = authorizedIngress();
         assertEquals("sg-web", perm.getUserIdGroupPairs().get(0).getGroupId());
@@ -274,7 +295,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("ToPort", 8080)
                 .put("DestinationSecurityGroupId", "sg-app");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         ArgumentCaptor<List<IpPermission>> perms = ArgumentCaptor.forClass(List.class);
         verify(ec2).authorizeSecurityGroupEgress(eq("us-east-1"), eq("sg-web"), perms.capture());
@@ -288,7 +309,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
         StackResource r = resource(INGRESS, "AllIngress");
         ObjectNode props = mapper.createObjectNode().put("GroupId", "sg-123").put("CidrIp", "10.0.0.0/8");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         IpPermission perm = authorizedIngress();
         assertEquals("-1", perm.getIpProtocol());
@@ -313,7 +334,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("ToPort", 25)
                 .put("CidrIp", "10.0.0.0/8");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         assertEquals("sgr-named", r.getPhysicalId());
         verify(ec2).authorizeSecurityGroupIngress(eq("us-east-1"), eq("sg-by-name"), anyList());
@@ -333,7 +354,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("ToPort", 443)
                 .put("CidrIp", "10.0.0.0/16");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         InOrder order = inOrder(ec2);
         order.verify(ec2).authorizeSecurityGroupIngress(eq("us-east-1"), eq("sg-123"), anyList());
@@ -351,7 +372,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
         r.setPhysicalId("sgr-old");
         ObjectNode props = mapper.createObjectNode().put("GroupId", "sg-123").put("CidrIp", "10.0.0.0/16");
 
-        assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx()));
+        assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx(r)));
 
         verify(ec2, never()).deleteSecurityGroupRule(anyString(), anyString());
         assertEquals("sgr-old", r.getPhysicalId());
@@ -364,7 +385,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
         StackResource r = resource(INGRESS, "WebIngress");
         ObjectNode props = mapper.createObjectNode().put("GroupId", "sg-123").put("CidrIp", "10.0.0.0/8");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         verify(ec2, never()).deleteSecurityGroupRule(anyString(), anyString());
     }
@@ -409,7 +430,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("CidrIp", "10.0.0.0/16")
                 .put("CidrIpv6", "::/0");
 
-        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx()));
+        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx(r)));
 
         assertEquals("ValidationError", failure.getErrorCode());
         verify(ec2, never()).authorizeSecurityGroupIngress(anyString(), anyString(), anyList());
@@ -430,7 +451,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("SourceSecurityGroupName", "web-sg")
                 .put("SourceSecurityGroupOwnerId", "111111111111");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         // Handed over as a name. Ec2Service resolves it to an id on authorize, before it records
         // the rule, so delete still matches on the resolved id.
@@ -451,7 +472,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("SourceSecurityGroupId", "sg-web")
                 .put("SourceSecurityGroupName", "web-sg");
 
-        provisioner.provision(r, props, ctx());
+        provisioner.provision(r, props, ctx(r));
 
         // One peer named two ways is still one source, and the id wins.
         UserIdGroupPair pair = authorizedIngress().getUserIdGroupPairs().get(0);
@@ -470,7 +491,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("FromPort", 443)
                 .put("ToPort", 443);
 
-        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx()));
+        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx(r)));
 
         assertEquals("ValidationError", failure.getErrorCode());
         verify(ec2, never()).authorizeSecurityGroupIngress(anyString(), anyString(), anyList());
@@ -485,7 +506,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
                 .put("CidrIp", "10.0.0.0/16")
                 .put("DestinationSecurityGroupId", "sg-peer");
 
-        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx()));
+        AwsException failure = assertThrows(AwsException.class, () -> provisioner.provision(r, props, ctx(r)));
 
         assertEquals("ValidationError", failure.getErrorCode());
         verify(ec2, never()).authorizeSecurityGroupEgress(anyString(), anyString(), anyList());
@@ -495,7 +516,7 @@ class Ec2SecurityGroupRuleCfnProvisionerTest {
     void unknownResourceTypeIsRejected() {
         StackResource r = resource("AWS::EC2::SecurityGroup", "Sg");
         assertThrows(IllegalStateException.class,
-                () -> provisioner.provision(r, mapper.createObjectNode(), ctx()));
+                () -> provisioner.provision(r, mapper.createObjectNode(), ctx(r)));
     }
 
     @Test
