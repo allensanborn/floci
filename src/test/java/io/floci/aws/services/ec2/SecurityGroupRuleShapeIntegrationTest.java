@@ -14,6 +14,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.startsWith;
 
 /** How security group rules read back after authorize, revoke and description updates. */
 @QuarkusTest
@@ -235,5 +236,75 @@ class SecurityGroupRuleShapeIntegrationTest {
         assertThat(rules(groupId).getString(
                 "DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item.find { it.cidrIpv4 == '" + PEER + "' }.description"),
                 equalTo(""));
+    }
+
+    private static String ruleIdOf(String groupId, String cidr) {
+        return rules(groupId).getString("DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item"
+                + ".find { it.cidrIpv4 == '" + cidr + "' }.securityGroupRuleId");
+    }
+
+    private static RequestSpecification modify(String groupId) {
+        return ec2("ModifySecurityGroupRules", ACCOUNT, REGION).formParam("GroupId", groupId);
+    }
+
+    private static String entry(int i, String field) {
+        return "SecurityGroupRule." + i + ".SecurityGroupRule." + field;
+    }
+
+    @Test
+    void modifyChecksEveryEntryBeforeChangingAny() {
+        String groupId = newGroup(231);
+        permission(ec2("AuthorizeSecurityGroupIngress", ACCOUNT, REGION).formParam("GroupId", groupId), "tcp", "22", PEER)
+                .post("/").then().statusCode(200);
+        permission(ec2("AuthorizeSecurityGroupIngress", ACCOUNT, REGION).formParam("GroupId", groupId), "tcp", "23", "10.7.0.0/16")
+                .post("/").then().statusCode(200);
+        String ruleId = ruleIdOf(groupId, PEER);
+
+        modify(groupId)
+                .formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleId)
+                .formParam(entry(1, "IpProtocol"), "tcp").formParam(entry(1, "FromPort"), "80")
+                .formParam(entry(1, "ToPort"), "80").formParam(entry(1, "CidrIpv4"), PEER)
+                .formParam("SecurityGroupRule.2.SecurityGroupRuleId", ruleIdOf(groupId, "10.7.0.0/16"))
+                .formParam(entry(2, "FromPort"), "http")
+                .post("/").then().statusCode(400);
+
+        assertThat(rules(groupId).getString("DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item"
+                + ".find { it.cidrIpv4 == '" + PEER + "' }.fromPort"), equalTo("22"));
+    }
+
+    @Test
+    void modifyRefusesAnEntryNamingTwoSources() {
+        String groupId = newGroup(232);
+        permission(ec2("AuthorizeSecurityGroupIngress", ACCOUNT, REGION).formParam("GroupId", groupId), "tcp", "22", PEER)
+                .post("/").then().statusCode(200);
+
+        modify(groupId).formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleIdOf(groupId, PEER))
+                .formParam(entry(1, "CidrIpv4"), "10.8.0.0/16").formParam(entry(1, "CidrIpv6"), "2001:db8::/64")
+                .post("/").then().statusCode(400).body(containsString("InvalidParameterCombination"));
+        assertThat(ruleIdOf(groupId, PEER), startsWith("sgr-"));
+    }
+
+    @Test
+    void modifyRefusesToChangeTheRuleSourceType() {
+        String groupId = newGroup(233);
+        permission(ec2("AuthorizeSecurityGroupIngress", ACCOUNT, REGION).formParam("GroupId", groupId), "tcp", "22", PEER)
+                .post("/").then().statusCode(200);
+
+        modify(groupId).formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleIdOf(groupId, PEER))
+                .formParam(entry(1, "CidrIpv6"), "2001:db8::/64")
+                .post("/").then().statusCode(400).body(containsString("InvalidParameterValue"))
+                .body(containsString("cannot change the rule type"));
+        assertThat(ruleIdOf(groupId, PEER), startsWith("sgr-"));
+    }
+
+    @Test
+    void modifyAnswersAMalformedPortWithAnInvalidParameterValue() {
+        String groupId = newGroup(234);
+        permission(ec2("AuthorizeSecurityGroupIngress", ACCOUNT, REGION).formParam("GroupId", groupId), "tcp", "22", PEER)
+                .post("/").then().statusCode(200);
+
+        modify(groupId).formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleIdOf(groupId, PEER))
+                .formParam(entry(1, "FromPort"), "http")
+                .post("/").then().statusCode(400).body(containsString("InvalidParameterValue"));
     }
 }

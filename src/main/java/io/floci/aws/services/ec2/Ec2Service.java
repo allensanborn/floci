@@ -11040,7 +11040,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         return cidrs;
     }
 
-    /** Protocol spellings and, for all-traffic, the ports are ignored, as {@link #sameProtocolAndPorts} does. */
+    /** Protocol spellings and, for all-traffic, the ports are ignored, as {@link SecurityGroupPolicy#ruleShape} does. */
     private static String cidrRuleKey(IpPermission perm, String cidr) {
         return SecurityGroupPolicy.ruleShape(perm) + "|" + CidrCanonicalizer.canonicalOrSelf(cidr);
     }
@@ -11537,9 +11537,19 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 if (dryRun) {
                     throw dryRunOperation();
                 }
-                for (Map<String, String> update : reshaped) {
-                    reshapedDirections.add(reshapeRule(region, groupId, update));
+                // Plan every replacement before writing any, so a bad later entry leaves earlier rules unchanged.
+                List<RuleReshape> plans = new ArrayList<>();
+                Set<String> plannedKeys = new HashSet<>();
+                for (int i = 0; i < reshaped.size(); i++) {
+                    RuleReshape plan = planReshape(region, groupId, reshaped.get(i), "SecurityGroupRule." + (i + 1));
+                    if (!ruleKey(plan.fresh()).equals(ruleKey(plan.old())) && !plannedKeys.add(
+                            plan.old().isEgress() + "|" + ruleKey(plan.fresh()))) {
+                        throw new AwsException("InvalidPermission.Duplicate",
+                                "The specified rule already exists in this security group.", 400);
+                    }
+                    plans.add(plan);
                 }
+                plans.forEach(plan -> reshapedDirections.add(applyReshape(region, groupId, plan)));
                 SecurityGroup group = getRequiredSecurityGroup(region, groupId);
                 for (RuleDescriptionUpdate update : updates) {
                     SecurityGroupRule rule = update.rule();
@@ -11567,12 +11577,25 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      * does: a field the update omits keeps the rule's value. The replacement is checked against the
      * group's other rules before the old one goes. Returns whether the rule is an egress rule.
      */
-    private boolean reshapeRule(String region, String groupId, Map<String, String> update) {
+    private RuleReshape planReshape(String region, String groupId, Map<String, String> update, String member) {
         SecurityGroupRule old = securityGroupRules.get(key(region, update.get("SecurityGroupRuleId"))).orElseThrow();
+        List<String> named = SOURCE_KEYS.stream().filter(update::containsKey).toList();
+        if (named.size() > 1) {
+            throw new AwsException("InvalidParameterCombination", member + " names " + named.size()
+                    + " of CidrIpv4, CidrIpv6, PrefixListId and ReferencedGroupId; a security group rule names"
+                    + " exactly one", 400);
+        }
+        String held = heldSourceKey(old);
+        if (!named.isEmpty() && held != null && !held.equals(named.getFirst())) {
+            throw new AwsException("InvalidParameterValue", "Invalid value '" + update.get(named.getFirst())
+                    + "' for " + member + "." + named.getFirst() + ": the security group rule '"
+                    + old.getSecurityGroupRuleId() + "' names " + held + ", and a modification cannot change the"
+                    + " rule type", 400);
+        }
         IpPermission perm = new IpPermission();
         perm.setIpProtocol(update.getOrDefault("IpProtocol", old.getIpProtocol()));
-        perm.setFromPort(update.containsKey("FromPort") ? Integer.valueOf(update.get("FromPort")) : old.getFromPort());
-        perm.setToPort(update.containsKey("ToPort") ? Integer.valueOf(update.get("ToPort")) : old.getToPort());
+        perm.setFromPort(update.containsKey("FromPort") ? port(update, "FromPort", member) : old.getFromPort());
+        perm.setToPort(update.containsKey("ToPort") ? port(update, "ToPort", member) : old.getToPort());
         String description = update.containsKey("Description") ? update.get("Description") : old.getDescription();
         boolean newSource = update.containsKey("CidrIpv4") || update.containsKey("CidrIpv6")
                 || update.containsKey("PrefixListId") || update.containsKey("ReferencedGroupId");
@@ -11605,9 +11628,35 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         if (!ruleKey(fresh).equals(ruleKey(old))) {
             rejectDuplicates(region, groupId, List.of(fresh), old.isEgress());
         }
+        return new RuleReshape(old, fresh, perm);
+    }
+
+    private static final List<String> SOURCE_KEYS = List.of("CidrIpv4", "CidrIpv6", "PrefixListId", "ReferencedGroupId");
+
+    private static String heldSourceKey(SecurityGroupRule rule) {
+        return rule.getCidrIpv4() != null ? "CidrIpv4" : rule.getCidrIpv6() != null ? "CidrIpv6"
+                : rule.getPrefixListId() != null ? "PrefixListId"
+                : rule.getReferencedGroupInfo() != null ? "ReferencedGroupId" : null;
+    }
+
+    private static Integer port(Map<String, String> update, String field, String member) {
+        try {
+            return Integer.valueOf(update.get(field));
+        } catch (NumberFormatException e) {
+            throw new AwsException("InvalidParameterValue", "Invalid value '" + update.get(field) + "' for "
+                    + member + "." + field + ": it must be an integer", 400);
+        }
+    }
+
+    private record RuleReshape(SecurityGroupRule old, SecurityGroupRule fresh, IpPermission perm) {}
+
+    private boolean applyReshape(String region, String groupId, RuleReshape plan) {
+        SecurityGroupRule old = plan.old();
+        SecurityGroupRule fresh = plan.fresh();
+        IpPermission perm = plan.perm();
         removeRuleFromGroup(region, old);
         fresh.setSecurityGroupRuleId(old.getSecurityGroupRuleId());
-        group = getRequiredSecurityGroup(region, groupId);
+        SecurityGroup group = getRequiredSecurityGroup(region, groupId);
         List<IpPermission> next = new ArrayList<>(old.isEgress() ? group.getIpPermissionsEgress() : group.getIpPermissions());
         next.add(perm);
         if (old.isEgress()) {
