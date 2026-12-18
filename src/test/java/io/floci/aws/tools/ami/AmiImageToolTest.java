@@ -95,6 +95,11 @@ class AmiImageToolTest {
         assertTrue(catalogText.contains("description: \"Canonical, Ubuntu, 24.04, arm64 noble image\""));
         assertTrue(catalogText.contains("imageOwnerAlias: \"amazon\""));
         assertTrue(catalogText.contains("custom-output/ubuntu-24.04-arm64/provenance.yaml"));
+
+        image.aws.name = "not-an-ubuntu-ami-name";
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> AmiImageTool.updateCatalog(image, catalog, output, false));
+        assertTrue(e.getMessage().contains("ubuntu-24.04-arm64"));
     }
 
     @Test

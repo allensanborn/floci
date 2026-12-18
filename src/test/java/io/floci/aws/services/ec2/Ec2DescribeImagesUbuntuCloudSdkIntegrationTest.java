@@ -20,7 +20,9 @@ class Ec2DescribeImagesUbuntuCloudSdkIntegrationTest {
     @ParameterizedTest
     @CsvSource({
         "ubuntu-resolute-26.04, amd64, ami-ubuntu2604-amd64, ami-ubuntu2604-cloud-amd64",
-        "ubuntu-noble-24.04, amd64, ami-ubuntu2404-amd64, ami-ubuntu2404-cloud-amd64"
+        "ubuntu-noble-24.04, amd64, ami-ubuntu2404-amd64, ami-ubuntu2404-cloud-amd64",
+        "ubuntu-resolute-26.04, arm64, ami-ubuntu2604-arm64, ami-ubuntu2604-cloud-arm64",
+        "ubuntu-noble-24.04, arm64, ami-ubuntu2404-arm64, ami-ubuntu2404-cloud-arm64"
     })
     void canonicalNamePatternReturnsPlainAndCloudImages(String release, String arch, String plainId, String cloudId) {
         try (Ec2Client ec2 = AwsTestClients.create(Ec2Client.builder(), "test", Region.US_EAST_1)) {
