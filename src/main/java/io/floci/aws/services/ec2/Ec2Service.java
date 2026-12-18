@@ -11360,6 +11360,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     /** Deletes the rule record and its peer in the group's permissions. Callers hold the group lock. */
     private void removeRuleFromGroup(String region, SecurityGroupRule rule) {
         securityGroupRules.delete(key(region, rule.getSecurityGroupRuleId()));
+        removeTags(region, rule.getSecurityGroupRuleId());
         String groupId = rule.getGroupId();
         SecurityGroup sg = securityGroups.get(key(region, groupId)).orElse(null);
         if (sg == null) {
