@@ -286,7 +286,7 @@ class Ec2VpcDryRunIntegrationTest {
             "RevokeSecurityGroupIngress | GroupId=" + MISSING_GROUP + " IpPermissions.1.IpProtocol=-1"
                     + " | InvalidGroup.NotFound",
             "RevokeSecurityGroupIngress | GroupId={group} SecurityGroupRuleId.1={egressRule}"
-                    + " | InvalidSecurityGroupRuleId.NotFound",
+                    + " | InvalidParameterValue",
             "RevokeSecurityGroupEgress | GroupId={group} SecurityGroupRuleId.1=" + MISSING_RULE
                     + " | InvalidSecurityGroupRuleId.NotFound",
             "ModifySecurityGroupRules | GroupId=" + MISSING_GROUP + " SecurityGroupRule.1.SecurityGroupRuleId="

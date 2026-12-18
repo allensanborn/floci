@@ -72,7 +72,7 @@ public final class SecurityGroupPolicy {
         return "-1".equals(protocol) ? protocol : protocol + "|" + permission.getFromPort() + "|" + permission.getToPort();
     }
 
-    static String normalizeProtocol(String protocol) {
+    public static String normalizeProtocol(String protocol) {
         if (protocol == null) {
             return null;
         }
