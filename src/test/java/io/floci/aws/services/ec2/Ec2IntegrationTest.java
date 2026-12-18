@@ -866,10 +866,10 @@ class Ec2IntegrationTest {
     @ParameterizedTest
     @Order(9)
     @CsvSource({
-        "arm64, arm64, ami-ubuntu2604-arm64",
-        "x86_64, amd64, ami-ubuntu2604-amd64"
+        "arm64, arm64, ami-ubuntu2604-arm64, ami-ubuntu2604-cloud-arm64",
+        "x86_64, amd64, ami-ubuntu2604-amd64, ami-ubuntu2604-cloud-amd64"
     })
-    void describeImagesFindsUbuntu2604ByCanonicalNamePattern(String arch, String pa, String imageId) {
+    void describeImagesFindsUbuntu2604ByCanonicalNamePattern(String arch, String pa, String imageId, String cloudImageId) {
         given()
             .formParam("Action", "DescribeImages")
             .formParam("Owner.1", "099720109477")
@@ -882,8 +882,8 @@ class Ec2IntegrationTest {
             .post("/")
         .then()
             .statusCode(200)
-            .body("DescribeImagesResponse.imagesSet.item.size()", equalTo(1))
-            .body("DescribeImagesResponse.imagesSet.item.imageId", equalTo(imageId));
+            .body("DescribeImagesResponse.imagesSet.item.size()", equalTo(2))
+            .body("DescribeImagesResponse.imagesSet.item.imageId", containsInAnyOrder(imageId, cloudImageId));
     }
 
     @ParameterizedTest

@@ -4,7 +4,10 @@ import io.floci.aws.core.common.AwsException;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -40,6 +43,9 @@ class Ec2ImageCatalogTest {
                 "ami-ubuntu2604-arm64",
                 "ami-ubuntu2604-amd64",
                 "ami-ubuntu2404-cloud-arm64",
+                "ami-ubuntu2404-cloud-amd64",
+                "ami-ubuntu2604-cloud-amd64",
+                "ami-ubuntu2604-cloud-arm64",
                 "ami-debian12",
                 "ami-alpine",
                 "ami-0abcdef1234567893",
@@ -185,6 +191,33 @@ class Ec2ImageCatalogTest {
         assertEquals(ResolvedAmiImage.SYSTEMD_RUNTIME, image.guestRuntime());
         assertTrue(image.cloudInit());
         assertTrue(image.systemd());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "ami-ubuntu2404-cloud-amd64, ami-ubuntu2404-amd64, floci/ami-ubuntu:24.04-amd64, linux/amd64, public.ecr.aws/docker/library/ubuntu:24.04, 'Canonical, Ubuntu, 24.04, amd64 noble image'",
+        "ami-ubuntu2604-cloud-amd64, ami-ubuntu2604-amd64, floci/ami-ubuntu:26.04-amd64, linux/amd64, public.ecr.aws/docker/library/ubuntu:26.04, 'Canonical, Ubuntu, 26.04, amd64 resolute image'",
+        "ami-ubuntu2604-cloud-arm64, ami-ubuntu2604-arm64, floci/ami-ubuntu:26.04-arm64, linux/arm64, public.ecr.aws/docker/library/ubuntu:26.04, 'Canonical, Ubuntu, 26.04, arm64 resolute image'",
+        "ami-ubuntu2404-cloud-arm64, ami-ubuntu2404-arm64, floci/ami-ubuntu:24.04-arm64, linux/arm64, public.ecr.aws/docker/library/ubuntu:24.04, 'Canonical, Ubuntu, 24.04, arm64 noble image'"
+    })
+    void ubuntuCloudEntriesBootSystemdGuestsWithoutPublicParameters(String cloudId, String plainId,
+            String dockerImage, String platform, String plainDockerImage, String description) {
+        ResolvedAmiImage image = amiImageResolver.resolveImage(cloudId);
+        assertEquals(dockerImage, image.dockerImage());
+        assertEquals(platform, image.dockerPlatform());
+        assertEquals(ResolvedAmiImage.SYSTEMD_RUNTIME, image.guestRuntime());
+        assertTrue(image.cloudInit());
+        Ec2ImageCatalog.CatalogImage entry = imageCatalog.findByIdOrAlias(cloudId).orElseThrow();
+        assertTrue(entry.publicParameterNames().isEmpty());
+        assertEquals(description, entry.description);
+        // A most-recent lookup over the shared AMI name must pick the plain image, which needs no privileged mode.
+        Ec2ImageCatalog.CatalogImage plainEntry = imageCatalog.findByIdOrAlias(plainId).orElseThrow();
+        assertEquals(plainEntry.name, entry.name);
+        assertTrue(Instant.parse(plainEntry.creationDate).isAfter(Instant.parse(entry.creationDate)));
+        // The plain entry still boots the Docker-library image without systemd.
+        ResolvedAmiImage plain = amiImageResolver.resolveImage(plainId);
+        assertEquals(plainDockerImage, plain.dockerImage());
+        assertFalse(plain.systemd());
     }
 
     @Test

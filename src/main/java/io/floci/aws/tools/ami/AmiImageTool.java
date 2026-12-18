@@ -23,11 +23,14 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class AmiImageTool {
     public static final Path DEFAULT_METADATA = Path.of("docker/ec2/ami-images/image-build-metadata.yaml");
     public static final Path DEFAULT_OUTPUT = Path.of("target/ami-images");
     private static final String NETWORKD_WAIT_ONLINE_DROP_IN = "systemd-networkd-wait-online-floci.conf";
+    private static final Pattern UBUNTU_AMI_NAME = Pattern.compile(".*/ubuntu-([a-z]+)-.*");
     private static final ObjectMapper YAML = JacksonConfig.yamlMapper();
     private static final HttpClient HTTP = HttpClient.newHttpClient();
 
@@ -131,7 +134,13 @@ public final class AmiImageTool {
             staged.aliases = image.catalogAliases == null ? List.of() : List.copyOf(image.catalogAliases);
             staged.dockerImage = image.docker.image;
             staged.name = image.aws.name;
-            staged.description = "Canonical, Ubuntu, " + image.version + " LTS cloud image";
+            Matcher nameMatch = UBUNTU_AMI_NAME.matcher(image.aws.name);
+            if (!nameMatch.matches()) {
+                throw new IllegalStateException("AMI name of " + image.id + " has no Ubuntu codename: " + image.aws.name);
+            }
+            String codename = nameMatch.group(1);
+            staged.description = "Canonical, Ubuntu, " + image.version + ", " + image.architecture + " "
+                    + codename + " image";
             staged.ownerId = image.aws.ownerId;
             staged.imageOwnerAlias = "amazon";
             staged.architecture = awsArchitecture(image.architecture);
