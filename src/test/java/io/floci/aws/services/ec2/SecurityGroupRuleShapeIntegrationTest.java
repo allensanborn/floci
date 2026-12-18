@@ -304,7 +304,76 @@ class SecurityGroupRuleShapeIntegrationTest {
                 .post("/").then().statusCode(200);
 
         modify(groupId).formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleIdOf(groupId, PEER))
-                .formParam(entry(1, "FromPort"), "http")
+                .formParam(entry(1, "CidrIpv4"), PEER).formParam(entry(1, "FromPort"), "http")
                 .post("/").then().statusCode(400).body(containsString("InvalidParameterValue"));
+    }
+
+    private static String ruleToModify(int vpcOctet) {
+        String groupId = newGroup(vpcOctet);
+        permission(ec2("AuthorizeSecurityGroupIngress", ACCOUNT, REGION).formParam("GroupId", groupId), "tcp", "22", PEER)
+                .post("/").then().statusCode(200);
+        return groupId;
+    }
+
+    @Test
+    void modifyRefusesTheSameRuleIdNamedTwice() {
+        String groupId = ruleToModify(235);
+        String ruleId = ruleIdOf(groupId, PEER);
+
+        modify(groupId)
+                .formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleId)
+                .formParam(entry(1, "IpProtocol"), "tcp").formParam(entry(1, "FromPort"), "80")
+                .formParam(entry(1, "ToPort"), "80").formParam(entry(1, "CidrIpv4"), PEER)
+                .formParam("SecurityGroupRule.2.SecurityGroupRuleId", ruleId)
+                .formParam(entry(2, "IpProtocol"), "tcp").formParam(entry(2, "FromPort"), "81")
+                .formParam(entry(2, "ToPort"), "81").formParam(entry(2, "CidrIpv4"), PEER)
+                .post("/").then().statusCode(400).body(containsString("InvalidParameterValue"))
+                .body(containsString("named more than once"));
+
+        assertThat(rules(groupId).getString("DescribeSecurityGroupRulesResponse.securityGroupRuleSet.item"
+                + ".find { it.cidrIpv4 == '" + PEER + "' }.fromPort"), equalTo("22"));
+    }
+
+    @Test
+    void modifyDryRunReportsAnInvalidEntryRatherThanDryRunOperation() {
+        String groupId = ruleToModify(236);
+
+        modify(groupId).formParam("DryRun", "true")
+                .formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleIdOf(groupId, PEER))
+                .formParam(entry(1, "CidrIpv4"), PEER).formParam(entry(1, "FromPort"), "http")
+                .post("/").then().statusCode(400).body(containsString("InvalidParameterValue"));
+        modify(groupId).formParam("DryRun", "true")
+                .formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleIdOf(groupId, PEER))
+                .formParam(entry(1, "CidrIpv4"), PEER).formParam(entry(1, "FromPort"), "80")
+                .formParam(entry(1, "ToPort"), "80")
+                .post("/").then().statusCode(412).body(containsString("DryRunOperation"));
+    }
+
+    @Test
+    void modifyRefusesAnEntryNamingNoSource() {
+        String groupId = ruleToModify(237);
+
+        modify(groupId).formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleIdOf(groupId, PEER))
+                .formParam(entry(1, "FromPort"), "80").formParam(entry(1, "ToPort"), "80")
+                .post("/").then().statusCode(400).body(containsString("MissingParameter"));
+    }
+
+    @Test
+    void modifyValidatesTheProtocolAndPortRange() {
+        String groupId = ruleToModify(238);
+        String ruleId = ruleIdOf(groupId, PEER);
+
+        modify(groupId).formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleId)
+                .formParam(entry(1, "CidrIpv4"), PEER).formParam(entry(1, "IpProtocol"), "bogus")
+                .post("/").then().statusCode(400).body(containsString("InvalidParameterValue"))
+                .body(containsString("Invalid IP protocol"));
+        modify(groupId).formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleId)
+                .formParam(entry(1, "CidrIpv4"), PEER).formParam(entry(1, "FromPort"), "99999")
+                .formParam(entry(1, "ToPort"), "99999")
+                .post("/").then().statusCode(400).body(containsString("InvalidParameterValue"));
+        modify(groupId).formParam("SecurityGroupRule.1.SecurityGroupRuleId", ruleId)
+                .formParam(entry(1, "CidrIpv4"), PEER).formParam(entry(1, "FromPort"), "90")
+                .formParam(entry(1, "ToPort"), "80")
+                .post("/").then().statusCode(400).body(containsString("InvalidPermission.Malformed"));
     }
 }

@@ -11534,9 +11534,6 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 List<RuleDescriptionUpdate> updates = requireRuleDescriptionUpdates(region, groupId, ruleUpdates,
                         clearOmitted).stream()
                         .filter(u -> !reshapedIds.contains(u.rule().getSecurityGroupRuleId())).toList();
-                if (dryRun) {
-                    throw dryRunOperation();
-                }
                 // Plan every replacement before writing any, so a bad later entry leaves earlier rules unchanged.
                 List<RuleReshape> plans = new ArrayList<>();
                 Set<String> plannedKeys = new HashSet<>();
@@ -11548,6 +11545,10 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                                 "The specified rule already exists in this security group.", 400);
                     }
                     plans.add(plan);
+                }
+                // A dry run answers only once every entry has passed, as AWS does.
+                if (dryRun) {
+                    throw dryRunOperation();
                 }
                 plans.forEach(plan -> reshapedDirections.add(applyReshape(region, groupId, plan)));
                 SecurityGroup group = getRequiredSecurityGroup(region, groupId);
@@ -11585,6 +11586,11 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                     + " of CidrIpv4, CidrIpv6, PrefixListId and ReferencedGroupId; a security group rule names"
                     + " exactly one", 400);
         }
+        if (named.isEmpty()) {
+            throw new AwsException("MissingParameter", "The request must name exactly one of " + member
+                    + ".CidrIpv4, " + member + ".CidrIpv6, " + member + ".PrefixListId and " + member
+                    + ".ReferencedGroupId", 400);
+        }
         String held = heldSourceKey(old);
         if (!named.isEmpty() && held != null && !held.equals(named.getFirst())) {
             throw new AwsException("InvalidParameterValue", "Invalid value '" + update.get(named.getFirst())
@@ -11619,6 +11625,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             pair.setDescription(description);
             perm.getUserIdGroupPairs().add(pair);
         }
+        requireValidProtocolAndPorts(perm, member);
         canonicalize(perm);
         requireNoDuplicateCidrRules(List.of(), List.of(perm));
         canonicalizeCidrs(List.of(perm));
@@ -11629,6 +11636,47 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             rejectDuplicates(region, groupId, List.of(fresh), old.isEgress());
         }
         return new RuleReshape(old, fresh, perm);
+    }
+
+    /** A protocol a rule may name and the port range it admits, as AWS holds a modified rule to. */
+    private static void requireValidProtocolAndPorts(IpPermission perm, String member) {
+        String protocol = perm.getIpProtocol();
+        if (protocol == null || protocol.isEmpty()) {
+            throw new AwsException("MissingParameter", "The request must contain the parameter " + member
+                    + ".IpProtocol", 400);
+        }
+        String name = protocol.toLowerCase(Locale.ROOT);
+        boolean number = name.matches("-?\\d{1,9}") && Integer.parseInt(name) >= -1 && Integer.parseInt(name) <= 255;
+        if (!number && !List.of("tcp", "udp", "icmp", "icmpv6", "all").contains(name)) {
+            throw new AwsException("InvalidParameterValue", "Invalid IP protocol '" + protocol + "' for " + member
+                    + ": use a protocol name (tcp, udp, icmp, icmpv6), a protocol number between 0 and 255,"
+                    + " or -1 for all protocols", 400);
+        }
+        Integer from = perm.getFromPort();
+        Integer to = perm.getToPort();
+        if (List.of("tcp", "udp", "icmp", "6", "17", "1").contains(name) && (from == null || to == null)) {
+            throw new AwsException("InvalidParameterValue", member + " must specify both FromPort and ToPort for"
+                    + " protocol '" + protocol + "'", 400);
+        }
+        if (from == null || to == null) {
+            return;
+        }
+        int highest = isIcmpProtocol(name) ? 255 : 65535;
+        for (Map.Entry<String, Integer> end : List.of(Map.entry("FromPort", from), Map.entry("ToPort", to))) {
+            if (end.getValue() != -1 && (end.getValue() < 0 || end.getValue() > highest)) {
+                throw new AwsException("InvalidParameterValue", "Invalid value '" + end.getValue() + "' for "
+                        + member + "." + end.getKey() + ": it must be between 0 and " + highest
+                        + ", or -1 for all values", 400);
+            }
+        }
+        if (from == -1 && to != -1) {
+            throw new AwsException("InvalidPermission.Malformed", member + " starts at -1 (all values), so ToPort"
+                    + " must be -1 too", 400);
+        }
+        if (from != -1 && to != -1 && from > to && !isIcmpProtocol(name)) {
+            throw new AwsException("InvalidPermission.Malformed", member + " ends at " + to + ", before it starts"
+                    + " at " + from, 400);
+        }
     }
 
     private static final List<String> SOURCE_KEYS = List.of("CidrIpv4", "CidrIpv6", "PrefixListId", "ReferencedGroupId");
@@ -11673,12 +11721,17 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                                                                     List<Map<String, String>> ruleUpdates,
                                                                     boolean clearOmitted) {
         List<RuleDescriptionUpdate> updates = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         for (Map<String, String> update : ruleUpdates) {
             String ruleId = update.get("SecurityGroupRuleId");
             SecurityGroupRule rule = securityGroupRules.get(key(region, ruleId)).orElse(null);
             if (rule == null || !groupId.equals(rule.getGroupId())) {
                 throw new AwsException("InvalidSecurityGroupRuleId.NotFound",
                         "The security group rule ID '" + ruleId + "' does not exist", 400);
+            }
+            if (!seen.add(ruleId)) {
+                throw new AwsException("InvalidParameterValue", "The security group rule ID '" + ruleId
+                        + "' is named more than once; one request modifies a rule once", 400);
             }
             String description = update.get("Description");
             if (description != null || clearOmitted) {
