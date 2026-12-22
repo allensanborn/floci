@@ -188,6 +188,11 @@ public class EcrService implements ResourceProvider, Resettable {
         return !config.services().ecr().enabled();
     }
 
+    /** Whether the Docker daemon already holds this image, so it needs no push to Floci's registry. */
+    public boolean isLocallyBuilt(String image) {
+        return registryManager.isLocallyBuilt(image);
+    }
+
     // ============================================================
     // Pull through cache rules
     // ============================================================

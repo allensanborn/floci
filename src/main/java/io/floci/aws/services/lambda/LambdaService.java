@@ -25,6 +25,7 @@ import io.floci.aws.services.ec2.VpcDependencyProvider;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import io.floci.aws.services.ec2.model.Subnet;
 import io.floci.aws.services.ecr.EcrService;
+import io.floci.aws.services.ecr.model.ImageIdentifier;
 import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.iam.AccessDeniedMessages.PolicyType;
 import io.floci.aws.services.iam.IamAuthorizedActions;
@@ -802,6 +803,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         if (code != null) {
             String imageUri = (String) code.get("ImageUri");
             if (imageUri != null) {
+                requireSourceImage(region, imageUri);
                 fn.setImageUri(imageUri);
                 fn.setResolvedImageUri(resolveImageUri(imageUri));
             }
@@ -1109,11 +1111,14 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         // The registry lookup can take seconds, so it runs before the lock rather than holding other updaters.
         // A dry run changes nothing, so it never reaches the registry.
         String imageUri = (String) request.get("ImageUri");
-        String resolvedImageUri = imageUri == null || booleanMember(request, "DryRun")
-                ? null : resolveImageUri(imageUri);
+        boolean checksImage = imageUri != null && !booleanMember(request, "DryRun");
+        String resolvedImageUri = checksImage ? resolveImageUri(imageUri) : null;
+        // Thrown inside the lock after the revision check, so a stale RevisionId still wins over a bad image.
+        AwsException imageRefusal = checksImage ? checkSourceImage(region, imageUri) : null;
         synchronized (lockForConcurrencyOp(fn.getFunctionArn())) {
             // Read again under the lock: a DeleteFunction during the lookup must not be undone by saving the old object.
-            return updateFunctionCodeLocked(region, getFunction(region, functionName), request, resolvedImageUri);
+            return updateFunctionCodeLocked(region, getFunction(region, functionName), request, resolvedImageUri,
+                    imageRefusal);
         }
     }
 
@@ -1149,8 +1154,53 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         return uri + "@" + digest;
     }
 
+    /**
+     * Refuses an image function's source image the way AWS does: an image of another Region's registry is "not
+     * valid", and one Floci's ECR holds nothing for (no repository, or no such tag or digest) "does not exist".
+     * An image outside ECR, in another account's registry, built on the Docker daemon, or that Floci's ECR
+     * cannot be asked about (disabled, or no Docker) shows nothing and is let through.
+     */
+    private void requireSourceImage(String region, String imageUri) {
+        AwsException refusal = checkSourceImage(region, imageUri);
+        if (refusal != null) {
+            throw refusal;
+        }
+    }
+
+    /** The refusal {@link #requireSourceImage} would throw, or null; lets UpdateFunctionCode ask before its lock. */
+    private AwsException checkSourceImage(String region, String imageUri) {
+        Optional<EcrRegistryManager.EcrImage> image = EcrRegistryManager.ecrImage(imageUri);
+        if (image.isEmpty()) {
+            return null;
+        }
+        EcrRegistryManager.EcrImage ref = image.get();
+        if (!region.equals(ref.region())) {
+            return new AwsException("InvalidParameterValueException",
+                    "Source image " + imageUri + " is not valid. Provide a valid source image.", 400);
+        }
+        if (ecrService == null || ecrService.isDisabled()
+                || !regionResolver.getAccountId().equals(ref.registryId())) {
+            return null;
+        }
+        try {
+            ecrService.describeImages(ref.repository(), List.of(new ImageIdentifier(ref.tag(), ref.digest())),
+                    ref.registryId(), region);
+        } catch (AwsException e) {
+            if (Set.of("RepositoryNotFoundException", "ImageNotFoundException").contains(e.getErrorCode())) {
+                if (ecrService.isLocallyBuilt(imageUri)) {
+                    return null;
+                }
+                return new AwsException("InvalidParameterValueException",
+                        "Source image " + imageUri + " does not exist. Provide a valid source image.", 400);
+            }
+            LOG.debugv("Image {0} cannot be checked against Floci's ECR ({1}); accepting it", imageUri, e.getMessage());
+        }
+        return null;
+    }
+
     private LambdaFunction updateFunctionCodeLocked(String region, LambdaFunction fn,
-                                                    Map<String, Object> request, String resolvedImageUri) {
+                                                    Map<String, Object> request, String resolvedImageUri,
+                                                    AwsException imageRefusal) {
         String functionName = fn.getFunctionName();
         List<String> architectures = validateArchitectures(request.get("Architectures"));
 
@@ -1161,6 +1211,9 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         validateS3CodeLocation(s3Bucket, s3Key);
 
         requireMatchingRevisionId(fn, request);
+        if (imageRefusal != null) {
+            throw imageRefusal;
+        }
         if (booleanMember(request, "DryRun")) {
             // A dry run changes nothing and publishes no version; AWS looks the function up first (measured in
             // us-east-1). The code it names must still be one the update could take, short of unpacking it.
