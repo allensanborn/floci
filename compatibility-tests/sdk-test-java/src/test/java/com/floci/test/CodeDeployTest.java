@@ -27,6 +27,8 @@ import software.amazon.awssdk.services.codedeploy.model.GetApplicationResponse;
 import software.amazon.awssdk.services.codedeploy.model.GetDeploymentConfigResponse;
 import software.amazon.awssdk.services.codedeploy.model.GetDeploymentGroupResponse;
 import software.amazon.awssdk.services.codedeploy.model.GetDeploymentResponse;
+import software.amazon.awssdk.services.codedeploy.model.InstanceNameRequiredException;
+import software.amazon.awssdk.services.codedeploy.model.InvalidInstanceNameException;
 import software.amazon.awssdk.services.codedeploy.model.InvalidOperationException;
 import software.amazon.awssdk.services.codedeploy.model.ListApplicationsResponse;
 import software.amazon.awssdk.services.codedeploy.model.ListDeploymentConfigsResponse;
@@ -284,6 +286,19 @@ class CodeDeployTest {
 
         ListApplicationsResponse after = codedeploy.listApplications(r -> r.build());
         assertThat(after.applications()).doesNotContain("sdk-lambda-app");
+    }
+
+    @Test
+    @Order(18)
+    void onPremisesInstanceNamesAreValidated() {
+        assertThatThrownBy(() -> codedeploy.deregisterOnPremisesInstance(r -> r.instanceName("i-1234567890abcdef0")))
+                .isInstanceOf(InvalidInstanceNameException.class)
+                .hasMessageContaining("Host name cannot start with \"i-\"");
+        assertThatThrownBy(() -> codedeploy.getOnPremisesInstance(r -> r.instanceName("bad name")))
+                .isInstanceOf(InvalidInstanceNameException.class)
+                .hasMessageContaining("Instance name contains invalid characters.");
+        assertThatThrownBy(() -> codedeploy.batchGetOnPremisesInstances(r -> r.instanceNames(List.of())))
+                .isInstanceOf(InstanceNameRequiredException.class);
     }
 
     // ---- Phase 2: Lambda deployment via CodeDeploy ----
