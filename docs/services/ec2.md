@@ -377,6 +377,9 @@ metadata.
 | `ami-ubuntu2604-arm64` | | `public.ecr.aws/docker/library/ubuntu:26.04` |
 | `ami-ubuntu2604-amd64` | | `public.ecr.aws/docker/library/ubuntu:26.04` |
 | `ami-ubuntu2404-cloud-arm64` | `ami-ubuntu2404-cloud` | `floci/ami-ubuntu:24.04-arm64` |
+| `ami-ubuntu2404-cloud-amd64` | | `floci/ami-ubuntu:24.04-amd64` |
+| `ami-ubuntu2604-cloud-amd64` | | `floci/ami-ubuntu:26.04-amd64` |
+| `ami-ubuntu2604-cloud-arm64` | | `floci/ami-ubuntu:26.04-arm64` |
 | `ami-debian12` | | `public.ecr.aws/docker/library/debian:12` |
 | `ami-alpine` | | `public.ecr.aws/docker/library/alpine:latest` |
 | `ami-0abcdef1234567893` | | `public.ecr.aws/amazonlinux/amazonlinux:2023` |
@@ -411,6 +414,8 @@ entries do, has none, so `Owners=amazon` leaves it out.
 
 ### Cloud-image-derived AMI guests
 
+The `ami-ubuntu2604-cloud-amd64` and `ami-ubuntu2604-cloud-arm64` entries are the same kind of guest for Ubuntu 26.04. They carry no SSM public parameter of their own: the Canonical `26.04` and `resolute` parameters keep resolving to the plain `ami-ubuntu2604-*` entries. Their recipes (and `ubuntu-24.04-amd64`) are in `docker/ec2/ami-images/image-build-metadata.yaml`; the `floci/ami-ubuntu` images are built locally with `AmiImageTool`, not yet published.
+
 The `ami-ubuntu2404-cloud` entry is an experimental Ubuntu 24.04 guest image built from Canonical cloud-image artifacts, not from the Docker-library `ubuntu:24.04` image. It is intended for EC2 workflows that need packages such as `systemd` and `cloud-init` to match a real Ubuntu cloud image more closely.
 
 This mode is opt-in by AMI selection. The image boots systemd, so it also needs
@@ -422,6 +427,10 @@ lifecycle. The cloud-image-derived entry is a separate AMI ID and alias, so
 `DescribeImages` can advertise it while existing callers continue to get the
 old behavior unless they choose `ami-ubuntu2404-cloud-arm64` or the
 `ami-ubuntu2404-cloud` alias.
+
+Each cloud entry reuses its plain twin's Canonical AMI name, so a name-pattern `DescribeImages` returns both, and carries a creation date one second earlier, so a most-recent lookup (such as Terraform's `aws_ami` with `most_recent`) picks the plain image. An exact-name lookup without `most_recent` matches both entries, and Terraform's `aws_ami` fails on more than one match, so set `most_recent = true` or filter on the image ID. Choose the cloud image by its ID.
+
+Recipes pin dated Canonical directories (`releases/<codename>/release-YYYYMMDD`), which Canonical prunes after a few months; refresh a recipe by updating the date and checksums, then remove its generated context directory (`target/ami-images/<image-id>/`, which holds the cached rootfs) or pass a fresh `--output`, because `AmiImageTool` reuses a rootfs file that already exists and would fail with `Rootfs checksum mismatch`.
 
 The Java metadata-driven builder lives at `io.floci.aws.tools.ami.AmiImageTool`. Its recipe is checked in at `docker/ec2/ami-images/image-build-metadata.yaml`, and generated context/provenance defaults to `target/ami-images/<image-id>/`.
 
