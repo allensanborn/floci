@@ -78,7 +78,7 @@ public class DmsService implements Resettable {
     /** Endpoint, replication instance and task identifiers share one shape in the DMS API reference. */
     private static final Pattern RESOURCE_IDENTIFIER = Pattern.compile("[A-Za-z][0-9A-Za-z-]*");
     private static final int RESOURCE_IDENTIFIER_ARN_MAX = 31;
-    private static final int EVENT_SUBSCRIPTION_NAME_MAX = 255;
+    private static final int EVENT_SUBSCRIPTION_NAME_MAX = 254;
     private static final Set<String> EVENT_SOURCE_TYPES = Set.of("replication-instance", "replication-task");
     private static final DateTimeFormatter SUBSCRIPTION_TIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS").withZone(ZoneOffset.UTC);
@@ -188,7 +188,9 @@ public class DmsService implements Resettable {
                         "certificate-id", List.of("CertificateIdentifier")));
         this.eventSubscriptions = new Kind("Event Subscription",
                 storageFactory.create("dms", "dms-event-subscriptions.json", type),
-                "es", "CustSubscriptionId", "EventSubscriptionArn", EVENT_SUBSCRIPTION_NAME_MAX, false, Map.of());
+                "es", "CustSubscriptionId", "EventSubscriptionArn", EVENT_SUBSCRIPTION_NAME_MAX, false,
+                Map.of("event-subscription-arn", List.of("EventSubscriptionArn"),
+                        "event-subscription-id", List.of("CustSubscriptionId")));
         this.tableStatistics = storageFactory.create("dms", "dms-table-statistics.json", type);
         this.ec2Service = ec2Service;
         this.regionResolver = regionResolver;
@@ -267,9 +269,10 @@ public class DmsService implements Resettable {
     public synchronized DmsResource createEventSubscription(JsonNode request, String region) {
         String name = requireSubscriptionName(request);
         String topic = text(request, "SnsTopicArn");
-        if (topic == null || topic.isBlank()) {
+        if (topic == null) {
             throw invalidParameter("The parameter SnsTopicArn must be provided and must not be blank.");
         }
+        requireTopic(topic);
         String sourceType = requireEventSourceType(request);
         String key = storageKey(region, name);
         if (eventSubscriptions.store().get(key).isPresent()) {
@@ -297,18 +300,15 @@ public class DmsService implements Resettable {
         return withStatus(resource, "creating");
     }
 
+    /** {@code SubscriptionName} narrows the result like an {@code event-subscription-id} filter, ANDed with {@code Filters}. */
     public PaginatedResult<DmsResource> describeEventSubscriptions(JsonNode request, String region) {
+        ObjectNode narrowed = (ObjectNode) request.deepCopy();
         String name = text(request, "SubscriptionName");
-        List<DmsResource> matching = regionScan(eventSubscriptions, region).stream()
-                .filter(resource -> name == null || name.equals(member(resource, eventSubscriptions.idMember())))
-                .toList();
-        if (name != null && matching.isEmpty()) {
-            throw new AwsException("ResourceNotFoundFault",
-                    "No Event Subscriptions found matching provided filters", 400);
+        if (name != null) {
+            ObjectNode filter = narrowed.withArray("Filters").addObject().put("Name", "event-subscription-id");
+            filter.putArray("Values").add(name);
         }
-        return Pagination.paginate(matching, resource -> member(resource, eventSubscriptions.idMember()),
-                maxRecords(request), text(request, "Marker"), DEFAULT_MAX_RECORDS, MAXIMUM_MAX_RECORDS,
-                "InvalidParameterValueException", "Marker");
+        return describe(eventSubscriptions, narrowed, region, "No Event Subscriptions found matching provided filters");
     }
 
     public synchronized DmsResource modifyEventSubscription(JsonNode request, String region) {
@@ -316,6 +316,7 @@ public class DmsService implements Resettable {
         ObjectNode attributes = found.resource().getAttributes().deepCopy();
         String topic = text(request, "SnsTopicArn");
         if (topic != null) {
+            requireTopic(topic);
             attributes.put("SnsTopicArn", topic);
         }
         String sourceType = requireEventSourceType(request);
@@ -341,16 +342,23 @@ public class DmsService implements Resettable {
                         "Event Subscription '" + name + "' does not exist.", 400));
     }
 
+    // botocore: SubscriptionName "must be less than 255 characters", so 254 at most; no recorded AWS answer for 255.
     private static String requireSubscriptionName(JsonNode request) {
         String name = text(request, "SubscriptionName");
         if (name == null || name.isBlank()) {
             throw invalidParameter("The parameter SubscriptionName must be provided and must not be blank.");
         }
         if (name.length() > EVENT_SUBSCRIPTION_NAME_MAX) {
-            throw invalidParameter("SubscriptionName must be less than " + EVENT_SUBSCRIPTION_NAME_MAX
-                    + " characters.");
+            throw invalidParameter("SubscriptionName must be less than "
+                    + (EVENT_SUBSCRIPTION_NAME_MAX + 1) + " characters.");
         }
         return name;
+    }
+
+    private static void requireTopic(String topic) {
+        if (topic.isBlank()) {
+            throw invalidParameter("The parameter SnsTopicArn must be provided and must not be blank.");
+        }
     }
 
     private static String requireEventSourceType(JsonNode request) {
@@ -1575,7 +1583,8 @@ public class DmsService implements Resettable {
             tags = AccountAwareStorageBackend.readInAccount(subnetGroups, account,
                     storageKey(region, parsed[1].toLowerCase(Locale.ROOT))).map(ReplicationSubnetGroup::getTags);
         } else {
-            tags = Stream.of(endpoints, instances, tasks, configs, certificates, eventSubscriptions).filter(kind -> kind.arnType().equals(parsed[0])).findFirst()
+            tags = Stream.of(endpoints, instances, tasks, configs, certificates, eventSubscriptions)
+                    .filter(kind -> kind.arnType().equals(parsed[0])).findFirst()
                     .flatMap(kind -> AccountAwareStorageBackend.readInAccount(kind.store(), account,
                             storageKey(region, parsed[1])))
                     .map(DmsResource::getTags);

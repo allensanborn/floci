@@ -104,8 +104,9 @@ control-plane state.
   `ResourceNotFoundFault`, and `SourceType` other than `replication-instance` or
   `replication-task` is `InvalidParameterValueException`.
 - The SNS topic is not looked up, so `SNSInvalidTopicFault` and `SNSNoAuthorizationFault` are
-  never returned, and no event is ever published to it. `Filters` on
-  `DescribeEventSubscriptions` is ignored.
+  never returned, and no event is ever published to it. Unknown `SourceIds` and `EventCategories`
+  are accepted without lookup. `DescribeEventSubscriptions` supports the `event-subscription-id`
+  and `event-subscription-arn` filters.
 
 ### Endpoints, replication instances, replication tasks, replication configs and certificates
 

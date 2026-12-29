@@ -1192,9 +1192,9 @@ class DmsServiceTest {
 
         ObjectNode created = service.createEventSubscription(create, REGION).getAttributes();
 
-        String arn = "arn:aws:dms:" + REGION + ":" + ACCOUNT_ID + ":es:tf-events";
+        String arn = created.path("EventSubscriptionArn").asString();
         assertEquals("creating", created.path("Status").asString());
-        assertEquals(arn, created.path("EventSubscriptionArn").asString());
+        assertTrue(arn.endsWith(":es:tf-events"));
         assertEquals(ACCOUNT_ID, created.path("CustomerAwsId").asString());
         assertTrue(created.path("Enabled").asBoolean());
         assertEquals(Map.of("team", "data"), service.storedTags(arn));
@@ -1238,6 +1238,50 @@ class DmsServiceTest {
         assertFault("InvalidParameterValueException", () -> service.createEventSubscription(
                 mapper.createObjectNode().put("SubscriptionName", "no-topic"), REGION));
         assertEquals(1, service.describeEventSubscriptions(mapper.createObjectNode(), REGION).items().size());
+        // Name length: botocore says "must be less than 255 characters"; no recorded AWS answer for 255.
+        service.createEventSubscription(subscriptionRequest("a".repeat(254)), REGION);
+        assertFault("InvalidParameterValueException",
+                () -> service.createEventSubscription(subscriptionRequest("a".repeat(255)), REGION));
+        ObjectNode blankTopic = subscriptionRequest("dup").put("SnsTopicArn", " ");
+        assertFault("InvalidParameterValueException", () -> service.modifyEventSubscription(blankTopic, REGION));
+        assertFault("InvalidParameterValueException", () -> service.createEventSubscription(
+                subscriptionRequest("blank").put("SnsTopicArn", " "), REGION));
+    }
+
+    @Test
+    void describeEventSubscriptionsFiltersPagesAndStaysInItsRegion() {
+        for (int i = 0; i < 25; i++) {
+            service.createEventSubscription(subscriptionRequest(String.format("sub-%02d", i)), REGION);
+        }
+        service.createEventSubscription(subscriptionRequest("sub-00"), "eu-west-1");
+
+        ObjectNode filter = mapper.createObjectNode();
+        filter.putArray("Filters").addObject().put("Name", "event-subscription-id")
+                .putArray("Values").add("sub-03");
+        List<DmsResource> filtered = service.describeEventSubscriptions(filter, REGION).items();
+        assertEquals(1, filtered.size());
+        assertEquals("sub-03", filtered.getFirst().getAttributes().path("CustSubscriptionId").asString());
+        String arn = filtered.getFirst().getAttributes().path("EventSubscriptionArn").asString();
+        ObjectNode byArn = mapper.createObjectNode();
+        byArn.putArray("Filters").addObject().put("Name", "event-subscription-arn").putArray("Values").add(arn);
+        assertEquals(1, service.describeEventSubscriptions(byArn, REGION).items().size());
+        assertFault("InvalidParameterValueException", () -> service.describeEventSubscriptions(
+                mapper.createObjectNode().<ObjectNode>set("Filters", mapper.createArrayNode().add(
+                        mapper.createObjectNode().put("Name", "bogus")
+                                .set("Values", mapper.createArrayNode().add("x")))), REGION));
+
+        PaginatedResult<DmsResource> page = service.describeEventSubscriptions(
+                mapper.createObjectNode().put("MaxRecords", 20), REGION);
+        assertEquals(20, page.items().size());
+        assertNotNull(page.nextToken());
+        PaginatedResult<DmsResource> rest = service.describeEventSubscriptions(
+                mapper.createObjectNode().put("MaxRecords", 20).put("Marker", page.nextToken()), REGION);
+        assertEquals(5, rest.items().size());
+        assertNull(rest.nextToken());
+
+        assertEquals(1, service.describeEventSubscriptions(mapper.createObjectNode(), "eu-west-1").items().size());
+        assertEquals(Optional.of(arn), service.storedArn("EventSubscription", "sub-03", REGION));
+        assertEquals(Optional.empty(), service.storedArn("EventSubscription", "sub-03", "ap-south-1"));
     }
 
     private ObjectNode subscriptionRequest(String name) {

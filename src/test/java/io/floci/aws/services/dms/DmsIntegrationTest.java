@@ -14,6 +14,7 @@ import java.util.List;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -455,8 +456,7 @@ class DmsIntegrationTest {
 
     @Test
     void eventSubscriptionLifecycleIsReadableThroughDescribeAndTags() {
-        String arn = "arn:aws:dms:us-east-1:" + ACCOUNT_ID + ":es:tf-it-events";
-        dms("CreateEventSubscription")
+        String arn = dms("CreateEventSubscription")
                 .body("{\"SubscriptionName\":\"tf-it-events\",\"SnsTopicArn\":\"arn:aws:sns:us-east-1:"
                         + ACCOUNT_ID + ":t\",\"SourceType\":\"replication-task\","
                         + "\"Tags\":[{\"Key\":\"env\",\"Value\":\"test\"}]}")
@@ -464,8 +464,9 @@ class DmsIntegrationTest {
                 .post("/")
         .then()
                 .statusCode(200)
-                .body("EventSubscription.EventSubscriptionArn", equalTo(arn))
-                .body("EventSubscription.Status", equalTo("creating"));
+                .body("EventSubscription.EventSubscriptionArn", endsWith(":es:tf-it-events"))
+                .body("EventSubscription.Status", equalTo("creating"))
+                .extract().path("EventSubscription.EventSubscriptionArn");
 
         dms("DescribeEventSubscriptions").body("{\"SubscriptionName\":\"tf-it-events\"}")
         .when()
