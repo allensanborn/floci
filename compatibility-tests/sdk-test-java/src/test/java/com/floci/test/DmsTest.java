@@ -8,6 +8,7 @@ import software.amazon.awssdk.services.databasemigration.model.DatabaseMigration
 import software.amazon.awssdk.services.databasemigration.model.DescribeReplicationSubnetGroupsResponse;
 import software.amazon.awssdk.services.databasemigration.model.DescribeTableStatisticsResponse;
 import software.amazon.awssdk.services.databasemigration.model.DmsSslModeValue;
+import software.amazon.awssdk.services.databasemigration.model.EventSubscription;
 import software.amazon.awssdk.services.databasemigration.model.MigrationTypeValue;
 import software.amazon.awssdk.services.databasemigration.model.RedshiftSettings;
 import software.amazon.awssdk.services.databasemigration.model.ReloadOptionValue;
@@ -196,6 +197,38 @@ class DmsTest {
                     () -> dms.describeReplicationSubnetGroups(request -> request
                             .filters(filter -> filter.name("replication-subnet-group-id")
                                     .values(CONTROL_CHAR_GROUP_ID))));
+            assertEquals("ResourceNotFoundFault", absent.awsErrorDetails().errorCode());
+        }
+    }
+
+    @Test
+    void eventSubscriptionLifecycleUsesAwsSdkWireContract() {
+        String name = "sdk-compat-event-subscription";
+        String topic = TestFixtures.arn("sns", callerAccountId(), "sdk-compat-dms-topic");
+        try (DatabaseMigrationClient dms = TestFixtures.databaseMigrationClient()) {
+            EventSubscription created = dms.createEventSubscription(request -> request
+                    .subscriptionName(name).snsTopicArn(topic).sourceType("replication-instance")
+                    .tags(tag -> tag.key("env").value("test"))).eventSubscription();
+            try {
+                String arn = TestFixtures.arn("dms", callerAccountId(), "es:" + name);
+                assertEquals(name, created.custSubscriptionId());
+                assertEquals("creating", created.status());
+                assertEquals(Map.of("env", "test"), tagsOf(dms, arn));
+
+                EventSubscription described = dms.describeEventSubscriptions(request -> request
+                        .subscriptionName(name)).eventSubscriptionsList().getFirst();
+                assertEquals("active", described.status());
+                assertEquals(topic, described.snsTopicArn());
+                assertTrue(described.enabled());
+
+                dms.modifyEventSubscription(request -> request.subscriptionName(name).enabled(false));
+                assertFalse(dms.describeEventSubscriptions(request -> request.subscriptionName(name))
+                        .eventSubscriptionsList().getFirst().enabled());
+            } finally {
+                dms.deleteEventSubscription(request -> request.subscriptionName(name));
+            }
+            DatabaseMigrationException absent = assertThrows(DatabaseMigrationException.class,
+                    () -> dms.describeEventSubscriptions(request -> request.subscriptionName(name)));
             assertEquals("ResourceNotFoundFault", absent.awsErrorDetails().errorCode());
         }
     }

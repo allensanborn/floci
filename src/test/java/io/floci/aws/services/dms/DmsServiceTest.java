@@ -50,6 +50,7 @@ class DmsServiceTest {
     private static final String REGION = "us-east-1";
     private static final String ACCOUNT_ID = "123456789012";
     private static final String VPC_ID = "vpc-0dms";
+    private static final String TOPIC_ARN = "arn:aws:sns:us-east-1:123456789012:topic";
 
     private final ObjectMapper mapper = JacksonConfig.jsonMapper();
     private DmsService service;
@@ -1182,6 +1183,70 @@ class DmsServiceTest {
         assertEquals(Optional.of(arn), service.storedArn("Certificate", arn, REGION));
         assertEquals(Optional.empty(), service.storedArn("Certificate", "iam-cert", "eu-west-1"));
         assertEquals(Optional.empty(), service.storedArn("Endpoint", "iam-cert", REGION));
+    }
+
+    @Test
+    void eventSubscriptionLifecycleReportsTheStatusEachCallDoes() {
+        ObjectNode create = subscriptionRequest("tf-events").put("SourceType", "replication-instance");
+        create.putArray("Tags").addObject().put("Key", "team").put("Value", "data");
+
+        ObjectNode created = service.createEventSubscription(create, REGION).getAttributes();
+
+        String arn = "arn:aws:dms:" + REGION + ":" + ACCOUNT_ID + ":es:tf-events";
+        assertEquals("creating", created.path("Status").asString());
+        assertEquals(arn, created.path("EventSubscriptionArn").asString());
+        assertEquals(ACCOUNT_ID, created.path("CustomerAwsId").asString());
+        assertTrue(created.path("Enabled").asBoolean());
+        assertEquals(Map.of("team", "data"), service.storedTags(arn));
+        ObjectNode described = subscriptions("tf-events").getFirst().getAttributes();
+        assertEquals("active", described.path("Status").asString());
+        assertEquals("replication-instance", described.path("SourceType").asString());
+
+        ObjectNode modify = subscriptionRequest("tf-events").put("Enabled", false);
+        modify.remove("SnsTopicArn");
+        ObjectNode modified = service.modifyEventSubscription(modify, REGION).getAttributes();
+        assertEquals("modifying", modified.path("Status").asString());
+        assertFalse(modified.path("Enabled").asBoolean());
+        assertEquals(TOPIC_ARN, modified.path("SnsTopicArn").asString());
+        assertFalse(subscriptions("tf-events").getFirst().getAttributes().path("Enabled").asBoolean());
+
+        service.addTagsToResource(mapper.createObjectNode().put("ResourceArn", arn)
+                .set("Tags", mapper.createArrayNode().add(mapper.createObjectNode().put("Key", "a").put("Value", "b"))),
+                REGION);
+        assertEquals(Map.of("team", "data", "a", "b"), service.storedTags(arn));
+
+        assertEquals("deleting",
+                service.deleteEventSubscription(subscriptionRequest("tf-events"), REGION)
+                        .getAttributes().path("Status").asString());
+        assertFault("ResourceNotFoundFault", () -> subscriptions("tf-events"));
+        assertEquals(Map.of(), service.storedTags(arn));
+    }
+
+    @Test
+    void eventSubscriptionRefusalsMatchAws() {
+        service.createEventSubscription(subscriptionRequest("dup"), REGION);
+
+        assertEquals("Subscription already exists", assertFault("ResourceAlreadyExistsFault",
+                () -> service.createEventSubscription(subscriptionRequest("dup"), REGION)).getMessage());
+        assertEquals("Event Subscription 'gone' does not exist.", assertFault("ResourceNotFoundFault",
+                () -> service.modifyEventSubscription(subscriptionRequest("gone"), REGION)).getMessage());
+        assertFault("ResourceNotFoundFault", () -> service.deleteEventSubscription(subscriptionRequest("gone"), REGION));
+        assertEquals("No Event Subscriptions found matching provided filters",
+                assertFault("ResourceNotFoundFault", () -> subscriptions("gone")).getMessage());
+        assertFault("InvalidParameterValueException", () -> service.createEventSubscription(
+                subscriptionRequest("bad").put("SourceType", "endpoint"), REGION));
+        assertFault("InvalidParameterValueException", () -> service.createEventSubscription(
+                mapper.createObjectNode().put("SubscriptionName", "no-topic"), REGION));
+        assertEquals(1, service.describeEventSubscriptions(mapper.createObjectNode(), REGION).items().size());
+    }
+
+    private ObjectNode subscriptionRequest(String name) {
+        return mapper.createObjectNode().put("SubscriptionName", name).put("SnsTopicArn", TOPIC_ARN);
+    }
+
+    private List<DmsResource> subscriptions(String name) {
+        return service.describeEventSubscriptions(mapper.createObjectNode().put("SubscriptionName", name), REGION)
+                .items();
     }
 
     private ObjectNode certificateRequest(String identifier) {

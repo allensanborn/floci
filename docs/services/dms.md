@@ -49,6 +49,10 @@ control-plane state.
 | `ImportCertificate` | Imports a PEM certificate or an Oracle wallet. |
 | `DescribeCertificates` | Lists certificates, filtered by `certificate-arn` or `certificate-id`. |
 | `DeleteCertificate` | Deletes a certificate that no endpoint uses. |
+| `CreateEventSubscription` | Creates an SNS-backed event subscription named by `SubscriptionName`; the SNS topic is not looked up. |
+| `DescribeEventSubscriptions` | Lists event subscriptions, or the one named by `SubscriptionName`. |
+| `ModifyEventSubscription` | Updates a subscription's topic, source type, event categories or `Enabled`. |
+| `DeleteEventSubscription` | Deletes the named subscription. |
 <!-- floci:actions:end -->
 
 ## Behaviour
@@ -89,6 +93,19 @@ control-plane state.
   `TagKeys`, and a non-string identifier. An absent member is still a parameter error,
   not a serialization one.
 - Groups are scoped per account and Region and persist through `StorageFactory`.
+
+### Event subscriptions
+
+- A subscription's ARN is `arn:aws:dms:<region>:<account>:es:<SubscriptionName>`: it ends in the
+  name, not in a minted id. Tags given at create, and the tagging trio, work against that ARN.
+- `CreateEventSubscription` reports `Status` `creating`, `ModifyEventSubscription` `modifying`
+  and `DeleteEventSubscription` `deleting`; `DescribeEventSubscriptions` reads `active`.
+  `Enabled` defaults to true. A duplicate name is `ResourceAlreadyExistsFault`, an unknown name
+  `ResourceNotFoundFault`, and `SourceType` other than `replication-instance` or
+  `replication-task` is `InvalidParameterValueException`.
+- The SNS topic is not looked up, so `SNSInvalidTopicFault` and `SNSNoAuthorizationFault` are
+  never returned, and no event is ever published to it. `Filters` on
+  `DescribeEventSubscriptions` is ignored.
 
 ### Endpoints, replication instances, replication tasks, replication configs and certificates
 
@@ -500,7 +517,7 @@ both the PostgreSQL and the MySQL and MariaDB sources:
   `CdcStopPosition` are stored by create, modify and start, and a start overrides what the task was
   created with.
 - **Not implemented:** `TestConnection`, `DescribeConnections`, `MoveReplicationTask`,
-  `DescribeEndpointTypes`, `DescribeOrderableReplicationInstances`, event subscriptions and the
+  `DescribeEndpointTypes`, `DescribeOrderableReplicationInstances` and the
   `WithoutSettings` flag of `DescribeReplicationTasks`.
 - **No `ModifyReplicationSubnetGroup`.** A subnet change has to be a delete and recreate.
 - **Certificates are X.509 only.** AWS also accepts a PEM holding an encrypted private key

@@ -453,6 +453,59 @@ class DmsIntegrationTest {
                 .body("__type", equalTo("ResourceNotFoundFault"));
     }
 
+    @Test
+    void eventSubscriptionLifecycleIsReadableThroughDescribeAndTags() {
+        String arn = "arn:aws:dms:us-east-1:" + ACCOUNT_ID + ":es:tf-it-events";
+        dms("CreateEventSubscription")
+                .body("{\"SubscriptionName\":\"tf-it-events\",\"SnsTopicArn\":\"arn:aws:sns:us-east-1:"
+                        + ACCOUNT_ID + ":t\",\"SourceType\":\"replication-task\","
+                        + "\"Tags\":[{\"Key\":\"env\",\"Value\":\"test\"}]}")
+        .when()
+                .post("/")
+        .then()
+                .statusCode(200)
+                .body("EventSubscription.EventSubscriptionArn", equalTo(arn))
+                .body("EventSubscription.Status", equalTo("creating"));
+
+        dms("DescribeEventSubscriptions").body("{\"SubscriptionName\":\"tf-it-events\"}")
+        .when()
+                .post("/")
+        .then()
+                .statusCode(200)
+                .body("EventSubscriptionsList", hasSize(1))
+                .body("EventSubscriptionsList[0].Status", equalTo("active"))
+                .body("EventSubscriptionsList[0].Enabled", equalTo(true))
+                .body("EventSubscriptionsList[0].SourceType", equalTo("replication-task"));
+
+        dms("ListTagsForResource").body("{\"ResourceArn\":\"" + arn + "\"}")
+        .when()
+                .post("/")
+        .then()
+                .statusCode(200)
+                .body("TagList.Key", contains("env"));
+
+        dms("ModifyEventSubscription").body("{\"SubscriptionName\":\"tf-it-events\",\"Enabled\":false}")
+        .when()
+                .post("/")
+        .then()
+                .statusCode(200)
+                .body("EventSubscription.Enabled", equalTo(false));
+
+        dms("DeleteEventSubscription").body("{\"SubscriptionName\":\"tf-it-events\"}")
+        .when()
+                .post("/")
+        .then()
+                .statusCode(200)
+                .body("EventSubscription.Status", equalTo("deleting"));
+
+        dms("DescribeEventSubscriptions").body("{\"SubscriptionName\":\"tf-it-events\"}")
+        .when()
+                .post("/")
+        .then()
+                .statusCode(400)
+                .body("__type", equalTo("ResourceNotFoundFault"));
+    }
+
     private static String arn(String identifier) {
         return "arn:aws:dms:us-east-1:" + ACCOUNT_ID + ":subgrp:" + identifier;
     }

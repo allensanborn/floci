@@ -42,6 +42,8 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -76,6 +78,10 @@ public class DmsService implements Resettable {
     /** Endpoint, replication instance and task identifiers share one shape in the DMS API reference. */
     private static final Pattern RESOURCE_IDENTIFIER = Pattern.compile("[A-Za-z][0-9A-Za-z-]*");
     private static final int RESOURCE_IDENTIFIER_ARN_MAX = 31;
+    private static final int EVENT_SUBSCRIPTION_NAME_MAX = 255;
+    private static final Set<String> EVENT_SOURCE_TYPES = Set.of("replication-instance", "replication-task");
+    private static final DateTimeFormatter SUBSCRIPTION_TIME =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS").withZone(ZoneOffset.UTC);
     private static final String RESOURCE_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final ObjectMapper JSON = JacksonConfig.jsonMapper();
@@ -135,6 +141,7 @@ public class DmsService implements Resettable {
     private final Kind tasks;
     private final Kind configs;
     private final Kind certificates;
+    private final Kind eventSubscriptions;
     /** Per task, under the task's storage key: {@code {"TableStatistics": [...]}}. */
     private final AccountAwareStorageBackend<DmsResource> tableStatistics;
     private final Ec2Service ec2Service;
@@ -179,6 +186,9 @@ public class DmsService implements Resettable {
                 "cert", "CertificateIdentifier", "CertificateArn", 255, false,
                 Map.of("certificate-arn", List.of("CertificateArn"),
                         "certificate-id", List.of("CertificateIdentifier")));
+        this.eventSubscriptions = new Kind("Event Subscription",
+                storageFactory.create("dms", "dms-event-subscriptions.json", type),
+                "es", "CustSubscriptionId", "EventSubscriptionArn", EVENT_SUBSCRIPTION_NAME_MAX, false, Map.of());
         this.tableStatistics = storageFactory.create("dms", "dms-table-statistics.json", type);
         this.ec2Service = ec2Service;
         this.regionResolver = regionResolver;
@@ -246,6 +256,125 @@ public class DmsService implements Resettable {
         DmsResource removed = remove(found);
         removed.getAttributes().put("Status", "deleting");
         return removed;
+    }
+
+    // ---------------------------------------------------------------- event subscriptions
+
+    /**
+     * The ARN of a subscription ends in its name, unlike the other kinds, whose ARNs end in an id DMS mints. The
+     * response reports {@code creating}; a describe reads {@code active}, as AWS answers.
+     */
+    public synchronized DmsResource createEventSubscription(JsonNode request, String region) {
+        String name = requireSubscriptionName(request);
+        String topic = text(request, "SnsTopicArn");
+        if (topic == null || topic.isBlank()) {
+            throw invalidParameter("The parameter SnsTopicArn must be provided and must not be blank.");
+        }
+        String sourceType = requireEventSourceType(request);
+        String key = storageKey(region, name);
+        if (eventSubscriptions.store().get(key).isPresent()) {
+            throw new AwsException("ResourceAlreadyExistsFault", "Subscription already exists", 400);
+        }
+        Map<String, String> tags = readTags(request.get("Tags"));
+        ObjectNode attributes = JsonNodeFactory.instance.objectNode();
+        attributes.put("CustomerAwsId", regionResolver.getAccountId());
+        attributes.put(eventSubscriptions.idMember(), name);
+        attributes.put("SnsTopicArn", topic);
+        attributes.put("Status", "active");
+        attributes.put("SubscriptionCreationTime", SUBSCRIPTION_TIME.format(Instant.now()));
+        if (sourceType != null) {
+            attributes.put("SourceType", sourceType);
+        }
+        copyList(attributes, request, "SourceIds", "SourceIdsList");
+        copyList(attributes, request, "EventCategories", "EventCategoriesList");
+        attributes.put("Enabled", bool(request, "Enabled", true));
+        attributes.put(eventSubscriptions.arnMember(),
+                regionResolver.buildArn("dms", region, eventSubscriptions.arnType() + ":" + name));
+        DmsResource resource = new DmsResource();
+        resource.setAttributes(attributes);
+        resource.setTags(tags);
+        eventSubscriptions.store().put(key, resource);
+        return withStatus(resource, "creating");
+    }
+
+    public PaginatedResult<DmsResource> describeEventSubscriptions(JsonNode request, String region) {
+        String name = text(request, "SubscriptionName");
+        List<DmsResource> matching = regionScan(eventSubscriptions, region).stream()
+                .filter(resource -> name == null || name.equals(member(resource, eventSubscriptions.idMember())))
+                .toList();
+        if (name != null && matching.isEmpty()) {
+            throw new AwsException("ResourceNotFoundFault",
+                    "No Event Subscriptions found matching provided filters", 400);
+        }
+        return Pagination.paginate(matching, resource -> member(resource, eventSubscriptions.idMember()),
+                maxRecords(request), text(request, "Marker"), DEFAULT_MAX_RECORDS, MAXIMUM_MAX_RECORDS,
+                "InvalidParameterValueException", "Marker");
+    }
+
+    public synchronized DmsResource modifyEventSubscription(JsonNode request, String region) {
+        Found found = requireEventSubscription(request, region);
+        ObjectNode attributes = found.resource().getAttributes().deepCopy();
+        String topic = text(request, "SnsTopicArn");
+        if (topic != null) {
+            attributes.put("SnsTopicArn", topic);
+        }
+        String sourceType = requireEventSourceType(request);
+        if (sourceType != null) {
+            attributes.put("SourceType", sourceType);
+        }
+        copyList(attributes, request, "EventCategories", "EventCategoriesList");
+        if (request.hasNonNull("Enabled")) {
+            attributes.put("Enabled", bool(request, "Enabled", true));
+        }
+        return withStatus(save(found, attributes), "modifying");
+    }
+
+    public synchronized DmsResource deleteEventSubscription(JsonNode request, String region) {
+        return withStatus(remove(requireEventSubscription(request, region)), "deleting");
+    }
+
+    private Found requireEventSubscription(JsonNode request, String region) {
+        String name = requireSubscriptionName(request);
+        String key = storageKey(region, name);
+        return eventSubscriptions.store().get(key).map(resource -> new Found(eventSubscriptions, key, resource))
+                .orElseThrow(() -> new AwsException("ResourceNotFoundFault",
+                        "Event Subscription '" + name + "' does not exist.", 400));
+    }
+
+    private static String requireSubscriptionName(JsonNode request) {
+        String name = text(request, "SubscriptionName");
+        if (name == null || name.isBlank()) {
+            throw invalidParameter("The parameter SubscriptionName must be provided and must not be blank.");
+        }
+        if (name.length() > EVENT_SUBSCRIPTION_NAME_MAX) {
+            throw invalidParameter("SubscriptionName must be less than " + EVENT_SUBSCRIPTION_NAME_MAX
+                    + " characters.");
+        }
+        return name;
+    }
+
+    private static String requireEventSourceType(JsonNode request) {
+        String sourceType = text(request, "SourceType");
+        if (sourceType != null && !EVENT_SOURCE_TYPES.contains(sourceType)) {
+            throw invalidParameter("Invalid SourceType " + sourceType + ". Valid values: "
+                    + "replication-instance | replication-task.");
+        }
+        return sourceType;
+    }
+
+    private static void copyList(ObjectNode attributes, JsonNode request, String member, String stored) {
+        if (request.hasNonNull(member)) {
+            ArrayNode values = attributes.putArray(stored);
+            stringList(request.get(member), member).forEach(values::add);
+        }
+    }
+
+    /** A copy of the resource carrying the transitional status the operation reports, never stored. */
+    private static DmsResource withStatus(DmsResource resource, String status) {
+        DmsResource copy = new DmsResource();
+        copy.setAttributes(resource.getAttributes().deepCopy());
+        copy.getAttributes().put("Status", status);
+        return copy;
     }
 
     // ---------------------------------------------------------------- replication instances
@@ -1404,6 +1533,7 @@ public class DmsService implements Resettable {
             case "ReplicationTask" -> tasks;
             case "ReplicationConfig" -> configs;
             case "Certificate" -> certificates;
+            case "EventSubscription" -> eventSubscriptions;
             default -> null;
         };
         if (kind == null) {
@@ -1445,7 +1575,7 @@ public class DmsService implements Resettable {
             tags = AccountAwareStorageBackend.readInAccount(subnetGroups, account,
                     storageKey(region, parsed[1].toLowerCase(Locale.ROOT))).map(ReplicationSubnetGroup::getTags);
         } else {
-            tags = Stream.of(endpoints, instances, tasks, configs, certificates).filter(kind -> kind.arnType().equals(parsed[0])).findFirst()
+            tags = Stream.of(endpoints, instances, tasks, configs, certificates, eventSubscriptions).filter(kind -> kind.arnType().equals(parsed[0])).findFirst()
                     .flatMap(kind -> AccountAwareStorageBackend.readInAccount(kind.store(), account,
                             storageKey(region, parsed[1])))
                     .map(DmsResource::getTags);
@@ -1488,6 +1618,7 @@ public class DmsService implements Resettable {
         tasks.store().clear();
         configs.store().clear();
         certificates.store().clear();
+        eventSubscriptions.store().clear();
         tableStatistics.clear();
     }
 
@@ -1610,7 +1741,7 @@ public class DmsService implements Resettable {
     }
 
     private Kind kindForArnType(String arnType, String resourceArn) {
-        for (Kind kind : List.of(endpoints, instances, tasks, configs, certificates)) {
+        for (Kind kind : List.of(endpoints, instances, tasks, configs, certificates, eventSubscriptions)) {
             if (kind.arnType().equals(arnType)) {
                 return kind;
             }

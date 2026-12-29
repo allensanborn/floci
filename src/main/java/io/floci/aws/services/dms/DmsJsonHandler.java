@@ -127,6 +127,14 @@ public class DmsJsonHandler {
                     service.describeCertificates(request, region), DmsResource::getAttributes);
             case "DeleteCertificate" -> single("Certificate",
                     service.deleteCertificate(request, region).getAttributes());
+            case "CreateEventSubscription" -> single("EventSubscription",
+                    service.createEventSubscription(request, region).getAttributes());
+            case "DescribeEventSubscriptions" -> page("EventSubscriptionsList",
+                    service.describeEventSubscriptions(request, region), DmsResource::getAttributes);
+            case "ModifyEventSubscription" -> single("EventSubscription",
+                    service.modifyEventSubscription(request, region).getAttributes());
+            case "DeleteEventSubscription" -> single("EventSubscription",
+                    service.deleteEventSubscription(request, region).getAttributes());
             default -> null;
         };
     }
