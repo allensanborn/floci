@@ -316,7 +316,8 @@ class DsqlServiceTest {
         DsqlCluster cluster = cluster();
         cluster.setBackendSecret("c2VjcmV0");
         cluster.setPendingBackendRoles(List.of("dabc_admin"));
-        DsqlController controller = new DsqlController(service, new RegionResolver(REGION, ACCOUNT));
+        DsqlController controller = new DsqlController(service, mock(DsqlStreamService.class),
+                new RegionResolver(REGION, ACCOUNT));
 
         String got = mapper.writeValueAsString(controller.getCluster(null, cluster.getIdentifier()).getEntity());
         String listed = mapper.writeValueAsString(controller.listClusters(null, null, null).getEntity());

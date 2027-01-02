@@ -4,6 +4,7 @@ import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.services.dsql.dataplane.DsqlDatabases;
 import io.floci.aws.services.dsql.dataplane.DsqlEndpoint;
 import io.floci.aws.services.dsql.model.DsqlCluster;
+import io.floci.aws.services.dsql.streams.ChangeStreams;
 import io.quarkus.runtime.ShutdownEvent;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
@@ -40,6 +41,7 @@ public class DsqlDataPlane {
     private final boolean memoryStorage;
     private final DsqlDatabases databases;
     private final DsqlEndpoint endpoint;
+    private final ChangeStreams streams;
     private final Map<String, DsqlCluster> running = new ConcurrentHashMap<>();
     private final Set<String> wanted = ConcurrentHashMap.newKeySet();
     // The starts and deletions still running, which a shutdown waits for.
@@ -51,11 +53,13 @@ public class DsqlDataPlane {
     private boolean stopping;
 
     @Inject
-    public DsqlDataPlane(EmulatorConfig config, DsqlDatabases databases, DsqlEndpoint endpoint) {
+    public DsqlDataPlane(EmulatorConfig config, DsqlDatabases databases, DsqlEndpoint endpoint,
+                         ChangeStreams streams) {
         this.mock = config.services().dsql().mock();
         this.memoryStorage = "memory".equals(config.storage().mode());
         this.databases = databases;
         this.endpoint = endpoint;
+        this.streams = streams;
     }
 
     /** Starts the cluster's database, then reports whether it is ready to serve. */
@@ -101,6 +105,7 @@ public class DsqlDataPlane {
                 try {
                     endpoint.register(cluster, backend);
                     running.put(arn, cluster);
+                    streams.clusterStarted(cluster.getIdentifier(), backend);
                     ready = true;
                 } catch (IOException e) {
                     LOG.warnv(e, "The DSQL endpoint cannot serve cluster {0}", cluster.getIdentifier());
@@ -144,6 +149,7 @@ public class DsqlDataPlane {
             endpoint.unregister(cluster);
         }
         inBackground("dsql-stop-" + cluster.getIdentifier(), () -> {
+            streams.clusterStopping(cluster.getIdentifier());
             List<String> roles;
             try {
                 roles = databases.rolesToDrop(cluster);
@@ -215,6 +221,7 @@ public class DsqlDataPlane {
         }
         endpoint.stop();
         for (DsqlCluster cluster : running.values()) {
+            streams.clusterStopping(cluster.getIdentifier());
             stopAtShutdown(cluster);
         }
         running.clear();

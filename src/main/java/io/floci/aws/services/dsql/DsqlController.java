@@ -5,6 +5,7 @@ import io.floci.aws.core.common.EpochSeconds;
 import io.floci.aws.core.common.MediaTypes;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.services.dsql.model.DsqlCluster;
+import io.floci.aws.services.dsql.model.DsqlStream;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
@@ -26,7 +27,8 @@ import java.util.Map;
 
 /**
  * Aurora DSQL's REST-JSON control plane: {@code /cluster}, {@code /cluster/{identifier}} and its
- * policy, and {@code /clusters/{identifier}/vpc-endpoint-service-name}, as the service model
+ * policy, {@code /clusters/{identifier}/vpc-endpoint-service-name} and a cluster's streams under
+ * {@code /stream/{clusterIdentifier}}, as the service model
  * (2018-05-10) defines them. Tags go through the shared {@code /tags/{resourceArn}} dispatcher.
  */
 @Path("/")
@@ -37,11 +39,13 @@ public class DsqlController {
     private static final int MAX_POLICY_LENGTH = 20480;
 
     private final DsqlService service;
+    private final DsqlStreamService streams;
     private final RegionResolver regionResolver;
 
     @Inject
-    public DsqlController(DsqlService service, RegionResolver regionResolver) {
+    public DsqlController(DsqlService service, DsqlStreamService streams, RegionResolver regionResolver) {
         this.service = service;
+        this.streams = streams;
         this.regionResolver = regionResolver;
     }
 
@@ -184,6 +188,74 @@ public class DsqlController {
         return Response.ok(Map.of("policyVersion", version)).build();
     }
 
+    @POST
+    @Path("/stream/{clusterIdentifier}")
+    public Response createStream(@Context HttpHeaders headers,
+                                 @PathParam("clusterIdentifier") String clusterIdentifier,
+                                 Map<String, Object> body) {
+        Map<String, Object> request = body == null ? Map.of() : body;
+        Map<String, Object> target = map(request.get("targetDefinition"));
+        Map<String, Object> kinesis = target == null ? null : map(target.get("kinesis"));
+        DsqlStream stream = streams.createStream(regionResolver.resolveRegion(headers), clusterIdentifier,
+                new DsqlStreamService.CreateRequest(kinesis == null ? null : string(kinesis.get("streamArn")),
+                        kinesis == null ? null : string(kinesis.get("roleArn")), string(request.get("ordering")),
+                        string(request.get("format")), stringMap(request.get("tags")),
+                        string(request.get("clientToken"))));
+        // The answer reports the stream being created, however soon it is ACTIVE.
+        Map<String, Object> response = summary(stream, DsqlStream.CREATING);
+        response.put("ordering", stream.ordering());
+        response.put("format", stream.format());
+        return Response.ok(response).build();
+    }
+
+    @GET
+    @Path("/stream/{clusterIdentifier}")
+    public Response listStreams(@Context HttpHeaders headers,
+                                @PathParam("clusterIdentifier") String clusterIdentifier,
+                                @QueryParam("max-results") Integer maxResults,
+                                @QueryParam("next-token") String nextToken) {
+        DsqlService.Slice<DsqlStream> page = streams.listStreams(regionResolver.resolveRegion(headers),
+                clusterIdentifier, maxResults, nextToken);
+        Map<String, Object> response = new LinkedHashMap<>();
+        if (page.nextToken() != null) {
+            response.put("nextToken", page.nextToken());
+        }
+        response.put("streams", page.items().stream().map(stream -> summary(stream, stream.status())).toList());
+        return Response.ok(response).build();
+    }
+
+    @GET
+    @Path("/stream/{clusterIdentifier}/{streamIdentifier}")
+    public Response getStream(@Context HttpHeaders headers, @PathParam("clusterIdentifier") String clusterIdentifier,
+                              @PathParam("streamIdentifier") String streamIdentifier) {
+        DsqlStream stream = streams.getStream(regionResolver.resolveRegion(headers), clusterIdentifier,
+                streamIdentifier);
+        Map<String, Object> response = summary(stream, stream.status());
+        response.put("ordering", stream.ordering());
+        response.put("format", stream.format());
+        response.put("targetDefinition", Map.of("kinesis",
+                Map.of("streamArn", stream.kinesisStreamArn(), "roleArn", stream.roleArn())));
+        if (stream.error() != null) {
+            response.put("statusReason", Map.of("error", stream.error(),
+                    "updatedAt", EpochSeconds.fromInstant(stream.errorAt())));
+        }
+        if (!stream.tags().isEmpty()) {
+            response.put("tags", stream.tags());
+        }
+        return Response.ok(response).build();
+    }
+
+    @DELETE
+    @Path("/stream/{clusterIdentifier}/{streamIdentifier}")
+    public Response deleteStream(@Context HttpHeaders headers,
+                                 @PathParam("clusterIdentifier") String clusterIdentifier,
+                                 @PathParam("streamIdentifier") String streamIdentifier,
+                                 @QueryParam("client-token") String clientToken) {
+        DsqlStream stream = streams.deleteStream(regionResolver.resolveRegion(headers), clusterIdentifier,
+                streamIdentifier, clientToken);
+        return Response.ok(summary(stream, stream.status())).build();
+    }
+
     // ── Shapes ────────────────────────────────────────────────────────────────
 
     private static Map<String, Object> summary(DsqlCluster cluster) {
@@ -192,6 +264,16 @@ public class DsqlController {
         response.put("arn", cluster.getArn());
         response.put("status", cluster.getStatus());
         response.put("creationTime", epochSeconds(cluster));
+        return response;
+    }
+
+    private static Map<String, Object> summary(DsqlStream stream, String status) {
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("clusterIdentifier", stream.clusterIdentifier());
+        response.put("streamIdentifier", stream.identifier());
+        response.put("arn", stream.arn());
+        response.put("creationTime", EpochSeconds.fromInstant(stream.creationTime()));
+        response.put("status", status);
         return response;
     }
 

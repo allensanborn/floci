@@ -38,6 +38,8 @@ public class DsqlCluster {
     private boolean databaseReady;
     private String backendSecret;
     private List<String> pendingBackendRoles;
+    private volatile Map<String, DsqlStream> streams = new LinkedHashMap<>();
+    private volatile Map<String, DsqlStream> streamDeletions = new LinkedHashMap<>();
 
     public String getIdentifier() { return identifier; }
     public void setIdentifier(String identifier) { this.identifier = identifier; }
@@ -94,5 +96,15 @@ public class DsqlCluster {
     public List<String> getPendingBackendRoles() { return pendingBackendRoles; }
     public void setPendingBackendRoles(List<String> pendingBackendRoles) {
         this.pendingBackendRoles = pendingBackendRoles;
+    }
+    /** The cluster's change data capture streams by identifier. A change gives the cluster a new map. */
+    public Map<String, DsqlStream> getStreams() { return streams; }
+    public void setStreams(Map<String, DsqlStream> streams) {
+        this.streams = streams == null ? new LinkedHashMap<>() : streams;
+    }
+    /** What each deletion of a stream sent with a client token answered, by token. A change gives a new map. */
+    public Map<String, DsqlStream> getStreamDeletions() { return streamDeletions; }
+    public void setStreamDeletions(Map<String, DsqlStream> streamDeletions) {
+        this.streamDeletions = streamDeletions == null ? new LinkedHashMap<>() : streamDeletions;
     }
 }

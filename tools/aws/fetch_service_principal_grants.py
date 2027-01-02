@@ -24,7 +24,8 @@ gives any, and each guide must give one somewhere: the SES developer guide gives
 rules, event destinations, imports and Mail Manager, and the Amazon Managed Service for Prometheus user guide for the
 roles a scraper assumes beside its scripts and command outputs. The AWS Amplify and Amplify Hosting user guides give
 them for the bucket a site is deployed from and for the roles of an app, an environment and a network connector, and
-the CloudWatch Logs user guide for the bucket, stream or log group a service's logs are delivered to.
+the CloudWatch Logs user guide for the bucket, stream or log group a service's logs are delivered to. The Aurora DSQL
+user guide gives them for the role a change data capture stream writes to Kinesis as.
 
 A page that lets a service assume a role (a statement allowing the service principal sts:AssumeRole) gives that role's
 policy beside it, its statements naming no principal:
@@ -173,7 +174,8 @@ GUIDES = ("https://docs.aws.amazon.com/ses/latest/dg/", "https://docs.aws.amazon
           "https://docs.aws.amazon.com/redshift/latest/mgmt/",
           "https://docs.aws.amazon.com/amplify/latest/userguide/",
           "https://docs.aws.amazon.com/amplify/hosting/userguide/",
-          "https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/")
+          "https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/",
+          "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/")
 # The source of a guide, pinned, where its live pages announce a policy they no longer show (`operationGrants`): the SES
 # developer guide's, which AWS archived on GitHub.
 ARCHIVES = {"https://docs.aws.amazon.com/ses/latest/dg/":

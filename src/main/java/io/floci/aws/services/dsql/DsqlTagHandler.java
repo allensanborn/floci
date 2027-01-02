@@ -7,7 +7,7 @@ import jakarta.inject.Inject;
 import java.util.List;
 import java.util.Map;
 
-/** Aurora DSQL's {@code /tags/{resourceArn}}: a {@code tags} map, POST to tag, answered 200. */
+/** Aurora DSQL's {@code /tags/{resourceArn}}: a {@code tags} map of a cluster or stream, POST to tag, answered 200. */
 @ApplicationScoped
 public class DsqlTagHandler implements TagHandler {
 

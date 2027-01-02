@@ -938,6 +938,9 @@ class IamAuthorizedActionsTest {
         assertEquals(List.of(), IamAuthorizedActions.roleGrantedOn("ses",
                 "arn:aws:ses:us-east-1:111122223333:identity/a@example.com", stream));
         assertEquals(List.of(), IamAuthorizedActions.roleGrantedOn("ses", "not-an-arn", stream));
+        assertEquals(List.of("kinesis:PutRecord", "kinesis:PutRecords"), IamAuthorizedActions.roleGrantedOn("dsql",
+                "arn:aws:dsql:us-east-1:111122223333:cluster/abc/stream/def",
+                "arn:aws:kinesis:us-east-1:111122223333:stream/changes"));
     }
 
     /**

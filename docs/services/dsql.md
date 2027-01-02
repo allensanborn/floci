@@ -23,11 +23,15 @@ DSQL's dialect and limits. The answers, messages and SQLSTATEs below were measur
 | `PutClusterPolicy` | Sets the cluster's resource policy once it passes DSQL's checks, with optimistic versioning |
 | `GetClusterPolicy` | Returns the resource policy in DSQL's form, and its version |
 | `DeleteClusterPolicy` | Removes the resource policy, answering the version removed |
+| `CreateStream` | Creates a stream that delivers the cluster's row changes to a Kinesis data stream, `CREATING` until it captures every transaction, then `ACTIVE` |
+| `ListStreams` | Lists a cluster's streams, paginated |
+| `GetStream` | Returns a stream, its target and status, with the reason when `IMPAIRED` or `FAILED` |
+| `DeleteStream` | Stops a stream and removes it, `DELETING` in the answer |
 <!-- floci:actions:end -->
 
-`TagResource`, `UntagResource` and `ListTagsForResource` work on cluster ARNs. As on AWS, an ARN
-that is not a well-formed cluster ARN is refused with `AccessDeniedException`, one of another
-Region with `BadRequestException`, and one of no cluster with `NotFoundException`. Cluster
+`TagResource`, `UntagResource` and `ListTagsForResource` work on cluster and stream ARNs. As on AWS, an
+ARN that is not a well-formed one is refused with `AccessDeniedException`, one of another
+Region with `BadRequestException`, and one of no cluster or stream with `NotFoundException`. Cluster
 identifiers are 26 characters of lowercase base32, as DSQL's are, and invalid ones are refused with
 DSQL's messages.
 
@@ -156,8 +160,9 @@ the `public` schema and can create roles and databases, and DSQL's dialect insta
   database is PostgreSQL, so a write that conflicts waits for the other transaction and fails when
   it commits, with DSQL's error.
 - `sys` also holds the tables behind Floci's jobs, IAM mappings, session identities and
-  transaction counts, and each table has four `dsql_rows_*` triggers: three count its writes and
-  one refuses a `TRUNCATE` that a function's body runs. Disabling them changes nothing, and dropping one
+  transaction counts, and each table has five `dsql_rows_*` triggers: three count its writes,
+  one refuses a `TRUNCATE` that a function's body runs, and one keeps its changed rows for the
+  cluster's [streams](#change-data-capture-streams), while it has any. Disabling them changes nothing, and dropping one
   is refused as for a trigger that does not exist. Creating or renaming a trigger under one of their
   names is refused with `0A000`.
 - DSQL checks primary and unique keys at the end of the statement and foreign keys after its `AFTER`
@@ -216,6 +221,35 @@ milliseconds. With IAM enforcement on, the cluster's policy is evaluated for eve
 call on the cluster, as DSQL evaluates it, and when a client connects (see
 [Authentication](#authentication)). Each control plane call is checked against the cluster it names,
 and `CreateCluster` and `ListClusters` against `cluster/*`.
+
+## Change data capture streams
+
+`CreateStream` delivers the rows clients change in a cluster to a Kinesis data stream, one JSON
+record for each row a transaction leaves changed, in the format of the user guide's
+[Understanding CDC records](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-record-format.html):
+the row's operation (`c`, `u` or `d`), its columns after the change or its primary key when deleted,
+and the transaction it belongs to. A row that a transaction inserts and deletes has no record, and
+nothing of a transaction rolled back is delivered. A record over 9 MiB is split into fragments.
+
+- A stream is `CREATING` until every open transaction is one it will see, then `ACTIVE`. Changes
+  committed before that are not delivered. A cluster holds five streams.
+- The Kinesis data stream must be in the cluster's account and Region.
+- A record Kinesis refuses is retried, while the others go on, and leaves the stream `IMPAIRED`
+  with the reason in `statusReason`, until it goes through. A missing Kinesis data stream makes the
+  stream `FAILED` at once, even with nothing to deliver, and so does a record undelivered for a week.
+- A deleted stream stays `DELETING` until the transactions open at the time have ended.
+- With IAM enforcement on, the role must trust `dsql.amazonaws.com`, with the stream's ARN as
+  `aws:SourceArn`, and hold what the policy in the user guide gives it: `kinesis:PutRecord` and
+  `kinesis:PutRecords` on the Kinesis data stream, and `kms:GenerateDataKey` on the key when that is
+  encrypted with one. A policy corrected later lets the stream go on.
+- Delivery is at least once and in no order, as on AWS: a restart of Floci can repeat the records
+  of a transaction that was not wholly delivered.
+- Deleting a cluster deletes its streams.
+- With `FLOCI_SERVICES_DSQL_MOCK=true` there is no database to read, so a stream is `ACTIVE` at once
+  and delivers nothing.
+
+A stream's CloudWatch metrics are not published, and `CLUSTER_CMK_INACCESSIBLE` is never reported,
+since a cluster's KMS key encrypts nothing.
 
 ## CloudFormation
 

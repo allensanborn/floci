@@ -4,7 +4,7 @@
    "https://github.com/aws/aws-emulator/tree/main/services/service-com-amazonaws-rds-amazonrdsv19/src/state"
   ],
   "fetcher": "tools/aws/fetch_rds_emulator_records.py",
-  "retrieved": "2027-01-01",
+  "retrieved": "2027-01-02",
   "note": "Each struct with named fields AWS's emulator of Amazon RDS declares in its store, by the module declaring it, with each field's name, type and documentation as written (CC0-1.0)."
  },
  "modules": {
@@ -146,6 +146,11 @@
       "name": "db_cluster_group_automated_backups",
       "type": "BTreeMap<RegionalKey, RetainedClusterGroupBackupRecord>",
       "doc": "The automated backups a deleted DB cluster group LEFT BEHIND, by `(region, DBClusterGroupResourceId)` \u2014 the group's immutable id, so a page boundary is a cursor that cannot move. Ordered, so `DescribeDBClusterGroupAutomatedBackups` pages deterministically within a region.  `DeleteDBClusterGroup` with `DeleteAutomatedBackups` turned off inserts here \u2014 bounded by [`RETAINED_CLUSTER_GROUP_BACKUP_QUOTA_PER_REGION`] per region and by [`MAX_REGIONS`] regions. The `active` backups of a group this store still HOLDS are projected from the group's own record ([`DbClusterGroupRecord::automated_backup_to_wire`]), so a group and its backups can never disagree about its backup settings."
+     },
+     {
+      "name": "db_cluster_group_snapshots",
+      "type": "BTreeMap<RegionalKey, DbClusterGroupSnapshotRecord>",
+      "doc": "The SNAPSHOTS of DB cluster groups by `(region, db_cluster_group_snapshot_key)` \u2014 the identifier folded by [`db_cluster_group_snapshot_key`], because `DBClusterGroupSnapshotIdentifier` \"is stored as a lowercase string\". Ordered, so `DescribeDBClusterGroupSnapshots` pages deterministically within a region.  `CreateDBClusterGroupSnapshot` inserts here \u2014 bounded by [`DB_CLUSTER_GROUP_SNAPSHOT_QUOTA_PER_REGION`] per region and by [`MAX_REGIONS`] regions \u2014 and `DeleteDBClusterGroupSnapshot` removes a record, after which every read of its identifier is the modelled not-found fault."
      },
      {
       "name": "db_capacity_reservations",
@@ -984,6 +989,118 @@
      {
       "name": "parameters",
       "type": "::std::collections::BTreeMap<String, String>"
+     }
+    ]
+   }
+  ],
+  "state/cluster_group_snapshots.rs": [
+   {
+    "name": "ClusterGroupMemberSnapshotRecord",
+    "fields": [
+     {
+      "name": "cluster_identifier",
+      "type": "String",
+      "doc": "`DBClusterIdentifier`: \"the identifier of the DB cluster\"."
+     },
+     {
+      "name": "cluster_resource_id",
+      "type": "String",
+      "doc": "`DBClusterResourceId`: \"the resource ID of the DB cluster\"."
+     },
+     {
+      "name": "engine_version",
+      "type": "Option<String>",
+      "doc": "`EngineVersion`: \"the engine version of the DB cluster\", absent for a member whose record carries none."
+     },
+     {
+      "name": "kms_key_id",
+      "type": "Option<String>",
+      "doc": "`KmsKeyId`: \"the Amazon Web Services KMS key identifier for the encrypted DB cluster snapshot\" \u2014 the key the member cluster's storage is encrypted with, absent where it names none of the caller's own."
+     },
+     {
+      "name": "storage_encryption_type",
+      "type": "String",
+      "doc": "`StorageEncryptionType`: how the data at rest of that member's snapshot is protected, read through the one reading of the member this service has ([`storage_encryption_type`]), so a member cluster and the snapshot of it cannot disagree."
+     }
+    ]
+   },
+   {
+    "name": "DbClusterGroupSnapshotRecord",
+    "fields": [
+     {
+      "name": "snapshot_identifier",
+      "type": "String",
+      "doc": "`DBClusterGroupSnapshotIdentifier`, folded to lower case \u2014 \"this parameter is stored as a lowercase string\" \u2014 which is also this record's key within its Region."
+     },
+     {
+      "name": "region",
+      "type": "String",
+      "doc": "The Region the snapshot lives in: the scope of its ARN and of every report of it."
+     },
+     {
+      "name": "group_identifier",
+      "type": "String",
+      "doc": "`DBClusterGroupIdentifier`: \"the identifier of the DB cluster group that the snapshot was created from\", in the folded spelling that group is stored under."
+     },
+     {
+      "name": "group_resource_id",
+      "type": "String",
+      "doc": "`DBClusterGroupResourceId`: \"the resource ID of the DB cluster group that the snapshot was created from\" \u2014 the group's immutable id, so the snapshot still names the group it was taken of after a rename."
+     },
+     {
+      "name": "engine",
+      "type": "String",
+      "doc": "`Engine`: \"the database engine of the DB cluster group that the snapshot was created from\"."
+     },
+     {
+      "name": "backup_retention_period",
+      "type": "i32",
+      "doc": "`BackupRetentionPeriod`: \"the backup retention period of the DB cluster group when the snapshot was taken\"."
+     },
+     {
+      "name": "preferred_backup_window",
+      "type": "String",
+      "doc": "`PreferredBackupWindow`: \"the preferred backup window of the DB cluster group when the snapshot was taken\"."
+     },
+     {
+      "name": "admin_username",
+      "type": "Option<String>",
+      "doc": "`AdminUsername`: \"the name of the admin user of the DB cluster group when the snapshot was taken\", absent for a group that had none."
+     },
+     {
+      "name": "snapshot_type",
+      "type": "String",
+      "doc": "`SnapshotType`: [`DB_CLUSTER_GROUP_SNAPSHOT_TYPE_MANUAL`] for every snapshot a caller asked for."
+     },
+     {
+      "name": "status",
+      "type": "String",
+      "doc": "`Status`: [`DB_CLUSTER_GROUP_SNAPSHOT_STATUS_CREATING`] while it is being taken, [`DB_CLUSTER_GROUP_SNAPSHOT_STATUS_AVAILABLE`] once the clock has made it due."
+     },
+     {
+      "name": "pending_status",
+      "type": "Option<PendingStatus>",
+      "doc": "The status this record owes the clock, and when; see [`PendingStatus`]."
+     },
+     {
+      "name": "ready_at",
+      "type": "Instant",
+      "doc": "The instant the clock makes \u2014 or made \u2014 this snapshot ready for the first time, as [`DbClusterSnapshotRecord::ready_at`] records it for a DB cluster snapshot: what a resource provisioned FROM this snapshot charges its own span from ([`provisioning_to`])."
+     },
+     {
+      "name": "snapshot_create_time",
+      "type": "::aws_smithy_types::DateTime",
+      "doc": "`SnapshotCreateTime`: \"the time when the snapshot was taken, in Universal Coordinated Time (UTC)\", which is also the point in time the data it holds reflects; see [`Self::to_wire`]."
+     },
+     {
+      "name": "members",
+      "type": "Vec<ClusterGroupMemberSnapshotRecord>",
+      "doc": "`DBClusterGroupMemberSnapshots`: \"the snapshots of the member DB clusters\", one per member the group held when the snapshot was taken \u2014 an EMPTY list for a group that held none, rather than an invented member. Bounded by [`MAX_MEMBER_CLUSTERS_PER_DB_CLUSTER_GROUP`], the bound the group's own member list carries."
+     },
+     {
+      "name": "tags",
+      "type": "Vec<Tag>",
+      "doc": "`TagList`: \"the tags assigned to the DB cluster group snapshot\" \u2014 the request's own `Tags`, over the group's tags where the group asked for them to be copied ([`snapshot_tags_of_source`])."
      }
     ]
    }

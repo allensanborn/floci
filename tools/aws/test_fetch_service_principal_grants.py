@@ -174,6 +174,8 @@ DEPLOY_POLICY = """<pre class="programlisting"><code class="json">{"Version":"20
 
 LOGS_GUIDE = f.GUIDES[5]
 DELIVERING = LOGS_GUIDE + "AWS-logs-infrastructure-V2-S3.html"
+DSQL_GUIDE = f.GUIDES[6]
+CHANGE_STREAMS = DSQL_GUIDE + "cdc-iam.html"
 
 
 def pages(ses: str = SES, topic_keys: str = TOPIC_KEYS) -> dict[str, str]:
@@ -193,6 +195,9 @@ def pages(ses: str = SES, topic_keys: str = TOPIC_KEYS) -> dict[str, str]:
                  DEPLOYING: DEPLOY_POLICY,
                  LOGS_GUIDE + "toc-contents.json": json.dumps({"contents": [{"href": DELIVERING.split("/")[-1]}]}),
                  DELIVERING: DEPLOY_POLICY.replace("amplify.", "delivery.logs.").replace("GetObject", "PutObject"),
+                 DSQL_GUIDE + "toc-contents.json": json.dumps({"contents": [
+                     {"href": CHANGE_STREAMS.split("/")[-1]}]}),
+                 CHANGE_STREAMS: DEPLOY_POLICY.replace("amplify.", "dsql.").replace("s3:Get", "kinesis:Put"),
                  SCRIPT: '<pre>export PRINCIPAL=ses.amazonaws.com\necho {"broken"</pre>',
                  "https://docs.aws.amazon.com/ses/latest/dg/configure-sns-notifications.html#encrypted":
                      '<link rel="canonical" href="https://docs.aws.amazon.com/ses/latest/dg/'
@@ -217,7 +222,7 @@ def test_copies_every_statement_allowing_a_service_principal_as_the_page_gives_i
 def test_reads_the_pages_a_guide_lists_skipping_a_script_that_names_a_service_principal():
     document = f.build(pages().__getitem__)
     assert {grant["page"] for grant in document["grants"]} - set(f.PAGES) == {
-        RECEIVING, FIREHOSE, COLLECTOR, AUDIT, CONNECTOR, DEPLOYING, DELIVERING}
+        RECEIVING, FIREHOSE, COLLECTOR, AUDIT, CONNECTOR, DEPLOYING, DELIVERING, CHANGE_STREAMS}
     assert [grant for grant in document["grants"] if grant["page"] == SCRIPT] == []
 
 

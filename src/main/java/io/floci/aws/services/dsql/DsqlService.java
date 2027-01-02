@@ -9,6 +9,7 @@ import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.dsql.model.DsqlCluster;
+import io.floci.aws.services.dsql.model.DsqlStream;
 import io.floci.aws.services.iam.AccessDeniedMessages;
 import io.floci.aws.services.iam.AccessDeniedMessages.PolicyType;
 import io.floci.aws.services.iam.IamAuthorizedActions;
@@ -40,6 +41,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 
 import static io.floci.aws.core.common.Strings.blankToNull;
 
@@ -182,33 +184,42 @@ public class DsqlService implements Resettable {
     }
 
     public Page listClusters(String region, Integer maxResults, String nextToken) {
+        List<DsqlCluster> all = clusters.scan(key -> key.startsWith(region + "::"));
+        Slice<DsqlCluster> slice = slice(all, DsqlCluster::getCreationTime, DsqlCluster::getIdentifier, maxResults,
+                MAX_RESULTS, nextToken);
+        return new Page(slice.items(), slice.nextToken());
+    }
+
+    /** A page of {@code all} by creation time, then identifier, of {@code defaultSize} without {@code maxResults}. */
+    static <T> Slice<T> slice(List<T> all, Function<T, Instant> creationTime, Function<T, String> identifier,
+                              Integer maxResults, int defaultSize, String nextToken) {
         if (maxResults != null && (maxResults < 1 || maxResults > MAX_RESULTS)) {
             // Measured: unlike other model checks, this one does not quote the value.
             throw new AwsException("ValidationException", "1 validation error detected: Value at 'maxResults'"
                     + " failed to satisfy constraint: Member must have value "
                     + (maxResults < 1 ? "greater than or equal to 1" : "less than or equal to 100"), 400);
         }
-        List<DsqlCluster> all = new ArrayList<>(clusters.scan(key -> key.startsWith(region + "::")));
-        all.sort(Comparator.comparing(DsqlCluster::getCreationTime).thenComparing(DsqlCluster::getIdentifier));
+        List<T> sorted = all.stream()
+                .sorted(Comparator.comparing(creationTime).thenComparing(identifier)).toList();
         int start = 0;
         if (nextToken != null && !nextToken.isBlank()) {
-            // The token holds the sort position of the next page's first cluster, so a page carries
-            // on from there even when that cluster is gone, as on AWS (measured).
+            // The token holds the sort position of the next page's first item, so a page carries on
+            // from there even when that item is gone, as on AWS (measured on ListClusters).
             String[] position = tokenPosition(nextToken);
-            start = all.size();
-            for (int i = 0; i < all.size(); i++) {
-                DsqlCluster cluster = all.get(i);
-                int order = cluster.getCreationTime().compareTo(Instant.parse(position[0]));
-                if (order > 0 || (order == 0 && cluster.getIdentifier().compareTo(position[1]) >= 0)) {
+            start = sorted.size();
+            for (int i = 0; i < sorted.size(); i++) {
+                T item = sorted.get(i);
+                int order = creationTime.apply(item).compareTo(Instant.parse(position[0]));
+                if (order > 0 || (order == 0 && identifier.apply(item).compareTo(position[1]) >= 0)) {
                     start = i;
                     break;
                 }
             }
         }
-        int size = maxResults == null ? MAX_RESULTS : maxResults;
-        int end = Math.min(all.size(), start + size);
-        String next = end < all.size() ? pageToken(all.get(end)) : null;
-        return new Page(all.subList(start, end), next);
+        int end = Math.min(sorted.size(), start + (maxResults == null ? defaultSize : maxResults));
+        String next = end < sorted.size()
+                ? pageToken(creationTime.apply(sorted.get(end)), identifier.apply(sorted.get(end))) : null;
+        return new Slice<>(sorted.subList(start, end), next);
     }
 
     /** A member left null keeps its value. */
@@ -388,45 +399,95 @@ public class DsqlService implements Resettable {
     public Map<String, String> listTags(String region, String arn) {
         DsqlCluster cluster = clusterForArn(region, arn, "ListTagsForResource");
         synchronized (lockFor(cluster.getArn())) {
-            return new LinkedHashMap<>(cluster.getTags());
+            return new LinkedHashMap<>(tagsOf(cluster, arn));
         }
     }
 
     /**
-     * Gives the cluster a new map holding its tags and {@code tags}, under its lock, so a lookup that takes no lock
-     * reads one whole set.
+     * Gives the cluster or the stream a new map holding its tags and {@code tags}, under the cluster's lock, so a
+     * lookup that takes no lock reads one whole set.
      */
     public void tagResource(String region, String arn, Map<String, String> tags) {
         DsqlCluster cluster = clusterForArn(region, arn, "TagResource");
         synchronized (lockFor(cluster.getArn())) {
-            Map<String, String> merged = new LinkedHashMap<>(cluster.getTags());
+            Map<String, String> merged = new LinkedHashMap<>(tagsOf(cluster, arn));
             merged.putAll(tags == null ? Map.of() : tags);
-            cluster.setTags(merged);
+            setTags(cluster, arn, merged);
             clusters.put(key(cluster.getRegion(), cluster.getIdentifier()), cluster);
         }
     }
 
-    /** Gives the cluster a new map without {@code tagKeys}, under its lock, as {@link #tagResource}. */
+    /** Gives the cluster or the stream a new map without {@code tagKeys}, under its lock, as {@link #tagResource}. */
     public void untagResource(String region, String arn, List<String> tagKeys) {
         DsqlCluster cluster = clusterForArn(region, arn, "UntagResource");
         synchronized (lockFor(cluster.getArn())) {
-            Map<String, String> remaining = new LinkedHashMap<>(cluster.getTags());
+            Map<String, String> remaining = new LinkedHashMap<>(tagsOf(cluster, arn));
             (tagKeys == null ? List.<String>of() : tagKeys).forEach(remaining::remove);
-            cluster.setTags(remaining);
+            setTags(cluster, arn, remaining);
             clusters.put(key(cluster.getRegion(), cluster.getIdentifier()), cluster);
         }
     }
 
+    private static Map<String, String> tagsOf(DsqlCluster cluster, String arn) {
+        return findTags(cluster, arn).orElseThrow(DsqlService::tagTargetNotFound);
+    }
+
+    /** The tags of what {@code arn} names, the cluster or a stream of it; empty for neither. */
+    private static Optional<Map<String, String>> findTags(DsqlCluster cluster, String arn) {
+        return arn.equals(cluster.getArn()) ? Optional.of(cluster.getTags())
+                : streamOfArn(cluster, arn).map(DsqlStream::tags);
+    }
+
+    private static void setTags(DsqlCluster cluster, String arn, Map<String, String> tags) {
+        if (arn.equals(cluster.getArn())) {
+            cluster.setTags(tags);
+        } else {
+            streamOfArn(cluster, arn).ifPresent(stream -> putStream(cluster, stream.withTags(tags)));
+        }
+    }
+
+    private static Optional<DsqlStream> streamOfArn(DsqlCluster cluster, String arn) {
+        return cluster.getStreams().values().stream().filter(stream -> arn.equals(stream.arn())).findFirst();
+    }
+
+    private static AwsException tagTargetNotFound() {
+        return new AwsException("NotFoundException", "Resource was not found", 404);
+    }
+
     /**
-     * The tags of the cluster whose ARN is {@code arn} in {@code account}, read in place under the key the handlers
-     * read, its identifier in the ARN's Region, and matched on the whole ARN it records; none when there is no such
-     * cluster.
+     * The tags of the cluster, or the stream of the cluster, whose ARN is {@code arn} in {@code account}, read in
+     * place under the key the handlers read, the cluster's {@code identifier} in the ARN's Region, and matched on the
+     * whole ARN it records; none when there is no such cluster or stream.
      */
-    Map<String, String> clusterTagsInAccount(String account, String arn, String identifier) {
+    Map<String, String> tagsInAccount(String account, String arn, String identifier) {
         return AccountAwareStorageBackend.readInAccount(clusters, account,
                         key(AwsArnUtils.parse(arn).region(), identifier))
-                .filter(cluster -> arn.equals(cluster.getArn()))
-                .map(DsqlCluster::getTags).orElse(Map.of());
+                .flatMap(cluster -> findTags(cluster, arn)).orElse(Map.of());
+    }
+
+    // ── Streams ───────────────────────────────────────────────────────────────
+
+    /** The clusters of every account, for the streams they hold. */
+    List<DsqlCluster> everyCluster() {
+        return clusters.scanAllAccounts();
+    }
+
+    /** Reads and changes the cluster, if it is still there, under its lock, and stores it. */
+    <T> Optional<T> changeCluster(DsqlCluster found, Function<DsqlCluster, T> change) {
+        String key = key(found.getRegion(), found.getIdentifier());
+        synchronized (lockFor(found.getArn())) {
+            return clusters.getForAccount(found.getAccountId(), key).map(cluster -> {
+                T result = change.apply(cluster);
+                clusters.putForAccount(found.getAccountId(), key, cluster);
+                return result;
+            });
+        }
+    }
+
+    static void putStream(DsqlCluster cluster, DsqlStream stream) {
+        Map<String, DsqlStream> streams = new LinkedHashMap<>(cluster.getStreams());
+        streams.put(stream.identifier(), stream);
+        cluster.setStreams(streams);
     }
 
     /**
@@ -568,12 +629,12 @@ public class DsqlService implements Resettable {
     }
 
     /**
-     * The cluster a tag call names, refused as DSQL refuses it (measured): an ARN that is not a
-     * well-formed cluster ARN as access denied, another account's as not authorized, another
+     * The cluster a tag call names, itself or by one of its streams, refused as DSQL refuses it (measured
+     * on clusters): an ARN that is not a well-formed one as access denied, another account's as not authorized, another
      * Region's as a bad request, and one of no cluster as not found.
      */
     private DsqlCluster clusterForArn(String region, String arn, String action) {
-        AwsArnUtils.Arn parsed = clusterArnOrNull(arn);
+        AwsArnUtils.Arn parsed = taggedArnOrNull(arn);
         String caller = principals.caller().callerArn();
         if (parsed == null) {
             throw new AwsException("AccessDeniedException", "Invalid input for 'resourceArn'. The cluster ARN that you"
@@ -590,25 +651,32 @@ public class DsqlService implements Resettable {
         if (!region.equals(parsed.region())) {
             throw new AwsException("BadRequestException", "Invalid input resource arn: expected region " + region, 400);
         }
-        return clusters.get(key(region, parsed.resource().substring("cluster/".length())))
-                .orElseThrow(() -> new AwsException("NotFoundException", "Resource was not found", 404));
+        return clusters.get(key(region, parsed.resource().split("/")[1])).orElseThrow(DsqlService::tagTargetNotFound);
     }
 
     /** {@code arn} parsed when it is a cluster ARN with a cluster id DSQL accepts, else null. */
     private static AwsArnUtils.Arn clusterArnOrNull(String arn) {
+        AwsArnUtils.Arn parsed = taggedArnOrNull(arn);
+        return parsed == null || parsed.resource().split("/").length > 2 ? null : parsed;
+    }
+
+    /** {@code arn} parsed when it is the ARN of a cluster or a stream with ids DSQL accepts, else null. */
+    private static AwsArnUtils.Arn taggedArnOrNull(String arn) {
         AwsArnUtils.Arn parsed;
         try {
             parsed = AwsArnUtils.parse(arn);
         } catch (IllegalArgumentException e) {
             return null;
         }
-        String resource = parsed.resource();
-        if (!"dsql".equals(parsed.service()) || !resource.startsWith("cluster/")) {
-            return null;
-        }
-        String identifier = resource.substring("cluster/".length());
-        return DsqlIdentifiers.CLUSTER_ID.matcher(identifier).matches()
-                && DsqlIdentifiers.decode(identifier).isPresent() ? parsed : null;
+        String[] resource = parsed.resource().split("/", -1);
+        boolean cluster = "dsql".equals(parsed.service()) && resource.length >= 2 && "cluster".equals(resource[0])
+                && isIdentifier(resource[1]);
+        boolean stream = resource.length == 4 && "stream".equals(resource[2]) && isIdentifier(resource[3]);
+        return cluster && (resource.length == 2 || stream) ? parsed : null;
+    }
+
+    private static boolean isIdentifier(String text) {
+        return DsqlIdentifiers.CLUSTER_ID.matcher(text).matches() && DsqlIdentifiers.decode(text).isPresent();
     }
 
     private String endpointFor(String identifier, String region) {
@@ -639,10 +707,7 @@ public class DsqlService implements Resettable {
      * measured on AWS.
      */
     static void requireIdentifier(String identifier) {
-        if (identifier == null || !DsqlIdentifiers.CLUSTER_ID.matcher(identifier).matches()) {
-            throw new AwsException("ValidationException", "1 validation error detected: Value at 'identifier'"
-                    + " failed to satisfy constraint: Member must satisfy regular expression pattern: [a-z0-9]{26}", 400);
-        }
+        requireIdentifierPattern("identifier", identifier);
         if (DsqlIdentifiers.decode(identifier).isEmpty()) {
             throw new AwsException("ValidationException", "Invalid input 'identifier: " + identifier
                     + "'. The cluster identifier format is invalid. Provide a valid cluster identifier and try again.",
@@ -650,10 +715,22 @@ public class DsqlService implements Resettable {
         }
     }
 
+    static void requireIdentifierPattern(String member, String identifier) {
+        if (identifier == null || !DsqlIdentifiers.CLUSTER_ID.matcher(identifier).matches()) {
+            throw new AwsException("ValidationException", "1 validation error detected: Value at '" + member
+                    + "' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-z0-9]{26}",
+                    400);
+        }
+    }
+
     private static AwsException notFound(String arn, String identifier) {
+        return notFound(arn, identifier, "cluster");
+    }
+
+    static AwsException notFound(String arn, String identifier, String type) {
         return new AwsException("ResourceNotFoundException", "The resource with ARN " + arn
                 + " doesn't exist. Verify the ARN and try again.", 404,
-                Map.of("resourceId", identifier, "resourceType", "cluster"));
+                Map.of("resourceId", identifier, "resourceType", type));
     }
 
     private static AwsException policyNotFound(String identifier) {
@@ -705,8 +782,8 @@ public class DsqlService implements Resettable {
                 String.valueOf(linkedClusterArns), String.valueOf(policy));
     }
 
-    private static String pageToken(DsqlCluster cluster) {
-        String position = cluster.getCreationTime() + " " + cluster.getIdentifier();
+    private static String pageToken(Instant creationTime, String identifier) {
+        String position = creationTime + " " + identifier;
         return Base64.getUrlEncoder().withoutPadding().encodeToString(position.getBytes(StandardCharsets.UTF_8));
     }
 
@@ -725,6 +802,10 @@ public class DsqlService implements Resettable {
         throw new AwsException("ValidationException", INVALID_PAGE_TOKEN, 400, Map.of(
                 "reason", "fieldValidationFailed",
                 "fieldList", List.of(Map.of("name", "next-token", "message", INVALID_PAGE_TOKEN))));
+    }
+
+    /** One page of a list, with the token of the next one or null. */
+    record Slice<T>(List<T> items, String nextToken) {
     }
 
     /** One page of ListClusters. */

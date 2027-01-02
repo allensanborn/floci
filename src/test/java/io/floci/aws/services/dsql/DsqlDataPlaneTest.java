@@ -4,6 +4,7 @@ import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.services.dsql.dataplane.DsqlDatabases;
 import io.floci.aws.services.dsql.dataplane.DsqlEndpoint;
 import io.floci.aws.services.dsql.model.DsqlCluster;
+import io.floci.aws.services.dsql.streams.ChangeStreams;
 import org.junit.jupiter.api.Test;
 
 import java.sql.SQLException;
@@ -35,6 +36,7 @@ class DsqlDataPlaneTest {
 
     private final DsqlDatabases databases = mock(DsqlDatabases.class);
     private final DsqlEndpoint endpoint = mock(DsqlEndpoint.class);
+    private final ChangeStreams streams = mock(ChangeStreams.class);
     private final CountDownLatch startBegun = new CountDownLatch(1);
     private final CountDownLatch startMayFinish = new CountDownLatch(1);
     private final List<Boolean> readies = new CopyOnWriteArrayList<>();
@@ -43,7 +45,7 @@ class DsqlDataPlaneTest {
 
     @Test
     void withInMemoryStorageAClusterStillStartingAtShutdownIsDroppedAndNeverServed() throws Exception {
-        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint);
+        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint, streams);
         DsqlCluster cluster = cluster();
         startsSlowly(cluster);
 
@@ -59,7 +61,7 @@ class DsqlDataPlaneTest {
 
     @Test
     void withPersistentStorageAClusterStillStartingAtShutdownKeepsItsDataAndIsNeverServed() throws Exception {
-        DsqlDataPlane plane = new DsqlDataPlane(config("persistent"), databases, endpoint);
+        DsqlDataPlane plane = new DsqlDataPlane(config("persistent"), databases, endpoint, streams);
         DsqlCluster cluster = cluster();
         startsSlowly(cluster);
 
@@ -76,7 +78,7 @@ class DsqlDataPlaneTest {
 
     @Test
     void shutdownWaitsForAStartStillRunning() throws Exception {
-        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint);
+        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint, streams);
         DsqlCluster cluster = cluster();
         startsSlowly(cluster);
         recordWhetherShutdownReturnedWhenDropped(cluster);
@@ -92,7 +94,7 @@ class DsqlDataPlaneTest {
 
     @Test
     void shutdownWaitsForADeletionStillRunning() throws Exception {
-        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint);
+        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint, streams);
         DsqlCluster cluster = cluster();
         when(databases.rolesToDrop(cluster)).thenAnswer(invocation -> {
             startBegun.countDown();
@@ -114,7 +116,7 @@ class DsqlDataPlaneTest {
     /** A start the server refuses, as it refuses a wrong superuser password, leaves the cluster not ready. */
     @Test
     void aStartTheServerRefusesLeavesTheClusterNotReady() throws Exception {
-        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint);
+        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint, streams);
         DsqlCluster cluster = cluster();
         when(databases.start(cluster)).thenThrow(new SQLException("password authentication failed", "28P01"));
         CountDownLatch reported = new CountDownLatch(1);
@@ -135,7 +137,7 @@ class DsqlDataPlaneTest {
      */
     @Test
     void aFailedClusterWhoseServerRefusesTheDeletionIsDeletedAnyway() throws Exception {
-        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint);
+        DsqlDataPlane plane = new DsqlDataPlane(config("memory"), databases, endpoint, streams);
         DsqlCluster cluster = cluster();
         when(databases.rolesToDrop(cluster)).thenThrow(new SQLException("password authentication failed", "28P01"));
         when(databases.leftoversOfFailed(cluster)).thenReturn(Optional.of("database dsql_abcdefghijklmnopqrstuvwxyz"));

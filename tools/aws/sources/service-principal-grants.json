@@ -13,6 +13,7 @@
       "https://docs.aws.amazon.com/amplify/latest/userguide/toc-contents.json",
       "https://docs.aws.amazon.com/amplify/hosting/userguide/toc-contents.json",
       "https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/toc-contents.json",
+      "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/toc-contents.json",
       "https://docs.aws.amazon.com/sns/latest/dg/sns-key-management.html",
       "https://docs.aws.amazon.com/redshift/latest/dg/toc-contents.json",
       "https://docs.aws.amazon.com/amplify/latest/userguide/toc-contents.json",
@@ -20,7 +21,7 @@
       "https://raw.githubusercontent.com/awsdocs/amazon-ses-developer-guide/5b3d6427a09a/doc-source/<page>.md"
     ],
     "fetcher": "tools/aws/fetch_service_principal_grants.py",
-    "retrieved": "2026-12-29",
+    "retrieved": "2026-12-30",
     "note": "Every statement of each page's policies allowing a service principal, with the actions and resources it names, copied as the page gives them; the statements naming no principal of a page letting a service assume a role, as that role's, with the aws:SourceArn its trust names; every statement allowing an AWS principal, with its principals, actions, resources and conditions; and the Amazon SNS developer guide's statement for AWS services publishing to an encrypted topic, with the principals and linked page of each event source its table lists; and each statement allowing a service principal in a procedure ending in the operation it prepares, with the operation and its conditions, one a step announces but no longer shows read from the page's archived source; and each value a page spells in the account field of an ARN that is no account ID, with the first ARN spelling it; and each row of a page's table of Regional service principals, with its Region and principal; and the form a page gives the principal a service acts as from an opt-in Region; and each statement naming no principal of a guide's page saying its service uses an IAM role, with the sentence saying so; and the policy and the trust the page of a service taking a chain of roles gives the two roles of a hop, with how many roles each page of its guides says one takes and the sentence on whose role is attached to a cluster; and the IAM User Guide's sentence on the partition a role of another account is assumed within."
   },
   "grants": [
@@ -1385,6 +1386,40 @@
     {
       "page": "https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/Cross-Account-Log_Subscription-Update-filter-Account.html",
       "service": "logs",
+      "actions": [
+        "sts:AssumeRole"
+      ],
+      "resources": []
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-setup.html",
+      "service": "dsql",
+      "actions": [
+        "sts:AssumeRole"
+      ],
+      "resources": []
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-iam.html",
+      "service": "dsql",
+      "actions": [
+        "sts:AssumeRole"
+      ],
+      "resources": []
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cross-service-confused-deputy-prevention.html",
+      "service": "backup",
+      "actions": [
+        "dsql:GetCluster"
+      ],
+      "resources": [
+        "arn:aws:dsql:*:123456789012:cluster/*"
+      ]
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cross-service-confused-deputy-prevention.html",
+      "service": "dsql",
       "actions": [
         "sts:AssumeRole"
       ],
@@ -6142,6 +6177,103 @@
         "arn:aws:logs:region:111111111111:log-group:LogGroupOnWhichSubscriptionFilterIsCreated:*"
       ],
       "sources": []
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-setup.html",
+      "service": "dsql",
+      "actions": [
+        "kinesis:PutRecord",
+        "kinesis:PutRecords"
+      ],
+      "resources": [
+        "arn:aws:kinesis:region:your-account-id:stream/my-cdc-stream"
+      ],
+      "sources": [
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id/stream/*"
+      ]
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-setup.html",
+      "service": "dsql",
+      "actions": [
+        "kms:GenerateDataKey"
+      ],
+      "resources": [
+        "arn:aws:kms:*:*:key/*"
+      ],
+      "sources": [
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id/stream/*"
+      ]
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-iam.html",
+      "service": "dsql",
+      "actions": [
+        "dsql:CreateStream",
+        "dsql:GetStream",
+        "dsql:ListStreams",
+        "dsql:DeleteStream"
+      ],
+      "resources": [
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id",
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id/stream/*"
+      ],
+      "sources": [
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id/stream/*"
+      ]
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-iam.html",
+      "service": "dsql",
+      "actions": [
+        "dsql:TagResource"
+      ],
+      "resources": [
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id/stream/*"
+      ],
+      "sources": [
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id/stream/*"
+      ]
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-iam.html",
+      "service": "dsql",
+      "actions": [
+        "iam:PassRole"
+      ],
+      "resources": [
+        "arn:aws:iam::your-account-id:role/dsql-cdc-role"
+      ],
+      "sources": [
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id/stream/*"
+      ]
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-iam.html",
+      "service": "dsql",
+      "actions": [
+        "kinesis:PutRecord",
+        "kinesis:PutRecords"
+      ],
+      "resources": [
+        "arn:aws:kinesis:region:your-account-id:stream/kinesis-stream-name"
+      ],
+      "sources": [
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id/stream/*"
+      ]
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-iam.html",
+      "service": "dsql",
+      "actions": [
+        "kms:GenerateDataKey"
+      ],
+      "resources": [
+        "arn:aws:kms:*:*:key/*"
+      ],
+      "sources": [
+        "arn:aws:dsql:region:your-account-id:cluster/cluster-id/stream/*"
+      ]
     }
   ],
   "awsPrincipalGrants": [
@@ -7284,6 +7416,56 @@
         "arn:aws:logs:us-east-1:999999999999:destination:testDestination"
       ],
       "conditions": {}
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/rbp-block-public-access.html",
+      "principals": [
+        "123456789012",
+        "111122223333"
+      ],
+      "actions": [
+        "dsql:*"
+      ],
+      "resources": [
+        "*"
+      ],
+      "conditions": {}
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/rbp-block-public-access.html",
+      "principals": [
+        "*"
+      ],
+      "actions": [
+        "dsql:*"
+      ],
+      "resources": [
+        "*"
+      ],
+      "conditions": {
+        "StringEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::123456789012:user/Ben"
+        }
+      }
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/rbp-block-public-access.html",
+      "principals": [
+        "*"
+      ],
+      "actions": [
+        "dsql:*"
+      ],
+      "resources": [
+        "*"
+      ],
+      "conditions": {
+        "StringEquals": {
+          "aws:SourceVpc": [
+            "vpc-91237329"
+          ]
+        }
+      }
     }
   ],
   "topicKeys": {
@@ -7811,6 +7993,41 @@
       "page": "https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CreateDestination-Account.html",
       "value": "recipientAccountId",
       "arn": "arn:aws:logs:region:recipientAccountId:"
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/authentication-authorization.html",
+      "value": "account-id",
+      "arn": "arn:aws:iam::account-id:"
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_tagging.html",
+      "value": "account-id",
+      "arn": "arn:aws:dsql:region:account-id:"
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/point-in-time-recovery.html",
+      "value": "account-id",
+      "arn": "arn:aws:dsql:region:account-id:"
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-setup.html",
+      "value": "account-id",
+      "arn": "arn:aws:kinesis:region:account-id:"
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-setup.html",
+      "value": "your-account-id",
+      "arn": "arn:aws:dsql:region:your-account-id:"
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cdc-iam.html",
+      "value": "your-account-id",
+      "arn": "arn:aws:dsql:region:your-account-id:"
+    },
+    {
+      "page": "https://docs.aws.amazon.com/aurora-dsql/latest/userguide/cross-service-confused-deputy-prevention.html",
+      "value": "your-account-id",
+      "arn": "arn:aws:dsql:region:your-account-id:"
     }
   ],
   "regionalPrincipals": [

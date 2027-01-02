@@ -1,6 +1,7 @@
 package io.floci.aws.services.dsql;
 
 import io.quarkus.test.junit.QuarkusTest;
+import io.restassured.response.Response;
 import io.restassured.specification.RequestSpecification;
 import org.junit.jupiter.api.Test;
 
@@ -13,6 +14,7 @@ import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
@@ -27,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class DsqlIntegrationTest {
 
     private static final String ACCOUNT = "111122223333";
+    private static final String KINESIS_ARN = "arn:aws:kinesis:eu-west-1:" + ACCOUNT + ":stream/changes";
     private static final String ROOT = "arn:aws:iam::" + ACCOUNT + ":root";
     private static final String DENY_OUTSIDE_VPC = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Deny\","
             + "\"Principal\":{\"AWS\":\"*\"},\"Action\":\"dsql:DbConnect\",\"Resource\":\"*\",\"Condition\":"
@@ -100,6 +103,95 @@ class DsqlIntegrationTest {
                 .post("/cluster").then().statusCode(409)
                 .body("message", equalTo("Requests using a client token should supply identical request parameters"));
         dsql().delete("/cluster/" + first).then().statusCode(200);
+    }
+
+    /** The answers of the API reference, and the refusals AWS's evaluation suite recorded. */
+    @Test
+    void aStreamIsCreatedReadTaggedAndDeletedWithItsCluster() {
+        String cluster = dsql().body(Map.of("deletionProtectionEnabled", false)).post("/cluster")
+                .then().statusCode(200).extract().path("identifier");
+        String clusterArn = "arn:aws:dsql:eu-west-1:" + ACCOUNT + ":cluster/" + cluster;
+        Map<String, Object> request = stream(ACCOUNT, "same-stream");
+
+        String stream = dsql().body(request).post("/stream/" + cluster).then().statusCode(200)
+                .body("clusterIdentifier", equalTo(cluster))
+                .body("streamIdentifier", matchesPattern("[a-z2-7]{26}"))
+                .body("status", equalTo("CREATING"))
+                .body("ordering", equalTo("UNORDERED"))
+                .body("format", equalTo("JSON"))
+                .body("creationTime", instanceOf(Number.class))
+                .body("targetDefinition", nullValue())
+                .extract().path("streamIdentifier");
+        String arn = clusterArn + "/stream/" + stream;
+        dsql().body(request).post("/stream/" + cluster).then().statusCode(200)
+                .body("streamIdentifier", equalTo(stream));
+
+        dsql().get("/stream/" + cluster + "/" + stream).then().statusCode(200)
+                .body("arn", equalTo(arn))
+                .body("status", equalTo("ACTIVE"))
+                .body("targetDefinition.kinesis.streamArn", equalTo(KINESIS_ARN))
+                .body("tags.Purpose", equalTo("test"))
+                .body("$", not(hasKey("statusReason")));
+        String tagsPath = "/tags/" + URLEncoder.encode(arn, StandardCharsets.UTF_8);
+        dsql().urlEncodingEnabled(false).body(Map.of("tags", Map.of("Team", "data"))).post(tagsPath)
+                .then().statusCode(200);
+        dsql().urlEncodingEnabled(false).get(tagsPath).then().statusCode(200)
+                .body("tags.Purpose", equalTo("test")).body("tags.Team", equalTo("data"));
+        dsql().get("/cluster/" + cluster).then().body("$", not(hasKey("tags")));
+
+        dsql().delete("/stream/" + cluster + "/" + stream).then().statusCode(200)
+                .body("status", equalTo("DELETING"));
+        for (Response gone : List.of(dsql().get("/stream/" + cluster + "/" + stream),
+                dsql().delete("/stream/" + cluster + "/" + stream))) {
+            gone.then().statusCode(404)
+                    .body("message", equalTo("The resource with ARN " + arn
+                            + " doesn't exist. Verify the ARN and try again."))
+                    .body("resourceId", equalTo(stream));
+        }
+        dsql().get("/stream/" + cluster).then().statusCode(200).body("streams", hasSize(0));
+        dsql().delete("/cluster/" + cluster).then().statusCode(200);
+    }
+
+    @Test
+    void aClusterHoldsFiveStreamsListedInPages() {
+        String cluster = dsql().body(Map.of("deletionProtectionEnabled", false)).post("/cluster")
+                .then().statusCode(200).extract().path("identifier");
+        for (int i = 0; i < 5; i++) {
+            dsql().body(stream(ACCOUNT, "stream-" + i)).post("/stream/" + cluster).then().statusCode(200);
+        }
+        dsql().body(stream(ACCOUNT, "stream-5")).post("/stream/" + cluster).then().statusCode(402)
+                .body("__type", equalTo("ServiceQuotaExceededException"))
+                .body("message", equalTo("You have reached the stream limit."));
+        String next = dsql().queryParam("max-results", 3).get("/stream/" + cluster).then().statusCode(200)
+                .body("streams", hasSize(3)).extract().path("nextToken");
+        dsql().queryParam("max-results", 3).queryParam("next-token", next).get("/stream/" + cluster).then()
+                .statusCode(200).body("streams", hasSize(2)).body("$", not(hasKey("nextToken")));
+        dsql().delete("/cluster/" + cluster).then().statusCode(200);
+    }
+
+    @Test
+    void aStreamRequestIsRefusedAsDsqlRefusesIt() {
+        String cluster = dsql().body(Map.of("deletionProtectionEnabled", false)).post("/cluster")
+                .then().statusCode(200).extract().path("identifier");
+        dsql().body(stream("444455556666", "other-account")).post("/stream/" + cluster).then().statusCode(403)
+                .body("__type", equalTo("AccessDeniedException"))
+                .body("message", equalTo("Cross-account pass role is not allowed."));
+        dsql().body(stream(ACCOUNT, "no-cluster")).post("/stream/aaaaaaaaaaaaaaaaaaaaaaaaaa").then().statusCode(404)
+                .body("resourceType", equalTo("cluster"));
+        dsql().body(Map.of("ordering", "UNORDERED", "format", "JSON")).post("/stream/" + cluster).then()
+                .statusCode(400).body("__type", equalTo("ValidationException"));
+        dsql().get("/stream/" + cluster + "/abcdefghijklmnopqrstuvwxyz").then().statusCode(400)
+                .body("message", equalTo("Aurora DSQL can't process the request because the streamIdentifier that you"
+                        + " specified isn't valid. Provide the streamIdentifier in the format 'a valid base32-encoded"
+                        + " 26-character string' and try again."));
+        dsql().delete("/cluster/" + cluster).then().statusCode(200);
+    }
+
+    private static Map<String, Object> stream(String roleAccount, String clientToken) {
+        return Map.of("targetDefinition", Map.of("kinesis", Map.of("streamArn", KINESIS_ARN,
+                        "roleArn", "arn:aws:iam::" + roleAccount + ":role/dsql-stream")),
+                "ordering", "UNORDERED", "format", "JSON", "tags", Map.of("Purpose", "test"),
+                "clientToken", clientToken);
     }
 
     /**

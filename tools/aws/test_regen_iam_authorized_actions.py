@@ -96,9 +96,11 @@ RDS_CONNECT = {"Name": "rds-db", "Operations": [],
                "Resources": [{"Name": "db-user", "ARNFormats": ["arn:${Partition}:rds-db:${Region}:${Account}:dbuser:"
                                                                "${DbiResourceId}/${DbUserName}"]}]}
 # Aurora DSQL's two connect actions, one for its admin role and one for every other, on its clusters.
+# The others are those its user guide's policies name.
 DSQL_CONNECT = {"Name": "dsql", "Operations": [],
                 "Actions": [{"Name": name, "Resources": [{"Name": "Cluster"}]}
-                            for name in ("DbConnect", "DbConnectAdmin", "GetCluster")],
+                            for name in ("DbConnect", "DbConnectAdmin", "GetCluster", "CreateStream", "GetStream",
+                                         "ListStreams", "DeleteStream", "TagResource")],
                 "Resources": [{"Name": "Cluster", "ARNFormats": ["arn:${Partition}:dsql:${Region}:${Account}:cluster/"
                                                                 "${Identifier}"]},
                               {"Name": "Stream", "ARNFormats": ["arn:${Partition}:dsql:${Region}:${Account}:cluster/"

@@ -306,6 +306,183 @@ BEGIN
 END
 $$;
 
+-- The type a domain stands for, through every domain it is built on; any other type itself.
+CREATE OR REPLACE FUNCTION sys._base_type(type_oid oid) RETURNS oid
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    WITH RECURSIVE chain AS (
+        SELECT t.oid, t.typtype, t.typbasetype FROM pg_type t WHERE t.oid = type_oid
+        UNION ALL
+        SELECT t.oid, t.typtype, t.typbasetype FROM pg_type t JOIN chain c ON t.oid = c.typbasetype
+        WHERE c.typtype = 'd'
+    )
+    SELECT oid FROM chain WHERE typtype <> 'd'
+$$;
+
+-- ── Change data capture: what the cluster's streams deliver ──────────────────────
+
+-- The cluster's streams, written by Floci. Rows are captured only while there is one.
+CREATE TABLE IF NOT EXISTS sys.cdc_streams (
+    stream_id text PRIMARY KEY,
+    registered_by xid8 NOT NULL DEFAULT pg_current_xact_id()
+);
+-- The transactions that changed rows, each with its identifier and commit time, and their row changes in
+-- order. They commit with the client's transaction, so nothing of one rolled back is ever read here.
+CREATE TABLE IF NOT EXISTS sys.cdc_transactions (
+    xid xid8 PRIMARY KEY,
+    tx_id text NOT NULL DEFAULT sys.uuid_to_base32_str(gen_random_uuid()),
+    committed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS sys.cdc_changes (
+    change_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    xid xid8 NOT NULL REFERENCES sys.cdc_transactions ON DELETE CASCADE,
+    schema_name text NOT NULL,
+    table_name text NOT NULL,
+    relation oid NOT NULL,
+    old_row text,
+    new_row text,
+    old_key text,
+    after_image text
+);
+CREATE INDEX IF NOT EXISTS cdc_changes_xid ON sys.cdc_changes (xid);
+CREATE TABLE IF NOT EXISTS sys.cdc_deliveries (
+    stream_id text NOT NULL REFERENCES sys.cdc_streams ON DELETE CASCADE,
+    xid xid8 NOT NULL REFERENCES sys.cdc_transactions ON DELETE CASCADE,
+    PRIMARY KEY (stream_id, xid)
+);
+REVOKE ALL ON sys.cdc_streams, sys.cdc_transactions, sys.cdc_changes, sys.cdc_deliveries FROM PUBLIC;
+
+-- Deferred, so it runs as the transaction commits and gives it that time.
+CREATE OR REPLACE FUNCTION sys._stamp_commit() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    UPDATE sys.cdc_transactions SET committed_at = clock_timestamp() WHERE xid = NEW.xid;
+    RETURN NULL;
+END
+$$;
+DROP TRIGGER IF EXISTS cdc_commit ON sys.cdc_transactions;
+CREATE CONSTRAINT TRIGGER cdc_commit AFTER INSERT ON sys.cdc_transactions
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sys._stamp_commit();
+
+-- The SQL that writes a column's value as the JSON of a change record, as the DSQL user guide's "Data type
+-- serialization" gives it for the column's type.
+CREATE OR REPLACE FUNCTION sys._cdc_value(value text, type_oid oid) RETURNS text
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT format(CASE
+        WHEN base IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype, 'oid'::regtype, 'bool'::regtype)
+            THEN '%1$s::text'
+        WHEN base IN ('float4'::regtype, 'float8'::regtype)
+            THEN 'CASE WHEN %1$s::text IN (''NaN'', ''Infinity'', ''-Infinity'')'
+                 || ' THEN to_json(%1$s::text)::text ELSE %1$s::text END'
+        WHEN base = 'bytea'::regtype
+            THEN 'to_json(replace(encode(%1$s, ''base64''), chr(10), ''''))::text'
+        -- PostgreSQL's infinite dates, its largest and smallest day counts from 2000, counted from 1970.
+        WHEN base = 'date'::regtype
+            THEN 'CASE %1$s::text WHEN ''infinity'' THEN ''2147494604'' WHEN ''-infinity'' THEN ''-2147472691'''
+                 || ' ELSE (%1$s - date ''1970-01-01'')::text END'
+        WHEN base = 'time'::regtype
+            THEN '(extract(epoch FROM %1$s) * 1000000)::bigint::text'
+        WHEN base = 'timetz'::regtype
+            THEN 'mod((extract(epoch FROM %1$s) * 1000000)::bigint + 86400000000, 86400000000)::text'
+        WHEN base IN ('timestamp'::regtype, 'timestamptz'::regtype)
+            THEN 'CASE %1$s::text WHEN ''infinity'' THEN ''9223372036825200000'''
+                 || ' WHEN ''-infinity'' THEN ''-9223372036832400000'''
+                 || ' ELSE trunc(extract(epoch FROM %1$s) * 1000000)::text END'
+        WHEN base = 'interval'::regtype
+            THEN 'sys._cdc_interval(%1$s)'
+        WHEN base = 'oidvector'::regtype
+            THEN 'CASE WHEN %1$s IS NOT NULL THEN ''[]'' END'
+        -- format() writes an inet without the mask of a single host, where a cast to text keeps it.
+        ELSE 'CASE WHEN %1$s IS NOT NULL THEN to_json(format(''%%s'', %1$s))::text END'
+        END, value)
+    FROM sys._base_type(type_oid) AS base
+$$;
+
+-- An interval as microseconds, a month being 30.4375 days; null past a 64-bit integer.
+CREATE OR REPLACE FUNCTION sys._cdc_interval(value interval) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
+    SELECT CASE WHEN abs(total) <= 9223372036854775807 THEN trunc(total)::text END
+    FROM (SELECT ((extract(year FROM value) * 12 + extract(month FROM value)) * 2629800
+                  + extract(day FROM value) * 86400
+                  + extract(hour FROM value) * 3600 + extract(minute FROM value) * 60) * 1000000
+                 + extract(microseconds FROM value) AS total) AS microseconds
+$$;
+
+-- The SQL that writes the row $1 of a table as a JSON object: its primary key columns, or all of them. Null
+-- for the key of a table that has none.
+CREATE OR REPLACE FUNCTION sys._cdc_image(relation oid, key_only boolean) RETURNS text
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT 'SELECT ''{'' || ' || string_agg(
+               format('%L || coalesce(%s, ''null'')', to_json(a.attname::text)::text || ':',
+                      sys._cdc_value(format('($1).%I', a.attname), a.atttypid)),
+               ' || '','' || ' ORDER BY a.attnum) || ' || ''}'''
+    FROM pg_attribute a
+    WHERE a.attrelid = relation AND a.attnum > 0 AND NOT a.attisdropped
+      AND (NOT key_only OR EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = relation AND i.indisprimary
+                                   AND a.attnum = ANY ((i.indkey::int2[])[0:i.indnkeyatts - 1])))
+$$;
+
+-- An interval as its order compares it: in microseconds, a month being 30 days.
+CREATE OR REPLACE FUNCTION sys._cdc_interval_key(value interval) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
+    SELECT trim_scale((((extract(year FROM value) * 12 + extract(month FROM value)) * 30
+                        + extract(day FROM value)) * 86400
+                       + extract(hour FROM value) * 3600 + extract(minute FROM value) * 60) * 1000000
+                      + extract(microseconds FROM value))::text
+$$;
+
+-- The SQL that writes the primary key of the row $1 of a table so that equal keys are written the same, as 1.0
+-- and 1.00, or 0 and -0, are equal. Null for a table that has none.
+CREATE OR REPLACE FUNCTION sys._cdc_key(relation oid) RETURNS text
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT 'SELECT json_build_array(' || string_agg(format(CASE
+               WHEN base = 'numeric'::regtype THEN 'trim_scale(%s)::text'
+               WHEN base IN ('float4'::regtype, 'float8'::regtype) THEN '(%s + 0)::text'
+               WHEN base = 'interval'::regtype THEN 'sys._cdc_interval_key(%s)'
+               ELSE '%s::text' END, format('($1).%I', a.attname)), ', ' ORDER BY a.attnum) || ')::text'
+    FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid
+             AND a.attnum = ANY ((i.indkey::int2[])[0:i.indnkeyatts - 1])
+         CROSS JOIN LATERAL sys._base_type(a.atttypid) AS base
+    WHERE i.indrelid = relation AND i.indisprimary
+$$;
+
+-- Records a changed row for the cluster's streams. A row is known by its primary key, or in a table without
+-- one by where it is stored, which an update links to where it was.
+CREATE OR REPLACE FUNCTION sys._capture_row() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    key_query text;
+    old_row text;
+    new_row text;
+    old_key text;
+    after_image text;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM sys.cdc_streams) THEN
+        RETURN NULL;
+    END IF;
+    key_query := sys._cdc_key(TG_RELID);
+    IF TG_OP <> 'INSERT' THEN
+        IF key_query IS NULL THEN
+            old_row := OLD.ctid::text;
+        ELSE
+            EXECUTE key_query INTO old_row USING OLD;
+            EXECUTE sys._cdc_image(TG_RELID, true) INTO old_key USING OLD;
+        END IF;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        IF key_query IS NULL THEN
+            new_row := NEW.ctid::text;
+        ELSE
+            EXECUTE key_query INTO new_row USING NEW;
+        END IF;
+        EXECUTE sys._cdc_image(TG_RELID, false) INTO after_image USING NEW;
+    END IF;
+    INSERT INTO sys.cdc_transactions (xid) VALUES (pg_current_xact_id()) ON CONFLICT DO NOTHING;
+    INSERT INTO sys.cdc_changes (xid, schema_name, table_name, relation, old_row, new_row, old_key, after_image)
+    VALUES (pg_current_xact_id(), TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_RELID, old_row, new_row, old_key, after_image);
+    RETURN NULL;
+END
+$$;
+
 -- Whether the statement running was issued by the sys function named, a pattern for its name and
 -- arguments. The call stack says, which a client cannot simply set as it could a setting. PostgreSQL
 -- names a function there without its schema when the search path finds it, so once a client has a
@@ -335,9 +512,9 @@ BEGIN
 END
 $$;
 
--- Every table a client creates gets three statement triggers that count its writes and one that
--- refuses TRUNCATE, and gets them back, enabled, after any ALTER TABLE that disabled them. It runs as
--- the table's owner, the only role that can create or alter it.
+-- Every table a client creates gets three statement triggers that count its writes, one that refuses
+-- TRUNCATE and one that captures its changed rows, and gets them back, enabled, after any ALTER TABLE
+-- that disabled them. It runs as the table's owner, the only role that can create or alter it.
 CREATE OR REPLACE FUNCTION sys._watch_table(relation regclass) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -345,15 +522,19 @@ DECLARE
     enabled "char";
 BEGIN
     FOR watcher IN SELECT * FROM (VALUES
-            ('dsql_rows_inserted', 'AFTER INSERT', 'REFERENCING NEW TABLE AS dsql_rows', 'sys._count_dml()'),
-            ('dsql_rows_updated', 'AFTER UPDATE', 'REFERENCING NEW TABLE AS dsql_rows', 'sys._count_dml()'),
-            ('dsql_rows_deleted', 'AFTER DELETE', 'REFERENCING OLD TABLE AS dsql_rows', 'sys._count_dml()'),
-            ('dsql_rows_truncated', 'BEFORE TRUNCATE', '', 'sys._refuse_truncate()'))
-            AS w (name, event, transition, function) LOOP
+            ('dsql_rows_inserted', 'AFTER INSERT', 'REFERENCING NEW TABLE AS dsql_rows FOR EACH STATEMENT',
+             'sys._count_dml()'),
+            ('dsql_rows_updated', 'AFTER UPDATE', 'REFERENCING NEW TABLE AS dsql_rows FOR EACH STATEMENT',
+             'sys._count_dml()'),
+            ('dsql_rows_deleted', 'AFTER DELETE', 'REFERENCING OLD TABLE AS dsql_rows FOR EACH STATEMENT',
+             'sys._count_dml()'),
+            ('dsql_rows_truncated', 'BEFORE TRUNCATE', 'FOR EACH STATEMENT', 'sys._refuse_truncate()'),
+            ('dsql_rows_captured', 'AFTER INSERT OR UPDATE OR DELETE', 'FOR EACH ROW', 'sys._capture_row()'))
+            AS w (name, event, scope, function) LOOP
         SELECT t.tgenabled INTO enabled FROM pg_trigger t WHERE t.tgrelid = relation AND t.tgname = watcher.name;
         IF enabled IS NULL THEN
-            EXECUTE format('CREATE TRIGGER %I %s ON %s %s FOR EACH STATEMENT EXECUTE FUNCTION %s', watcher.name,
-                watcher.event, relation, watcher.transition, watcher.function);
+            EXECUTE format('CREATE TRIGGER %I %s ON %s %s EXECUTE FUNCTION %s', watcher.name,
+                watcher.event, relation, watcher.scope, watcher.function);
         ELSIF enabled <> 'O' THEN
             EXECUTE format('ALTER TABLE %s ENABLE TRIGGER %I', relation, watcher.name);
         END IF;
@@ -393,18 +574,6 @@ BEGIN
     END IF;
     PERFORM sys._count_ddl();
 END
-$$;
-
--- The type a domain stands for, through every domain it is built on; any other type itself.
-CREATE OR REPLACE FUNCTION sys._base_type(type_oid oid) RETURNS oid
-LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
-    WITH RECURSIVE chain AS (
-        SELECT t.oid, t.typtype, t.typbasetype FROM pg_type t WHERE t.oid = type_oid
-        UNION ALL
-        SELECT t.oid, t.typtype, t.typbasetype FROM pg_type t JOIN chain c ON t.oid = c.typbasetype
-        WHERE c.typtype = 'd'
-    )
-    SELECT oid FROM chain WHERE typtype <> 'd'
 $$;
 
 -- A refusal names a type as the client's search path has it, so this keeps that path and names the
@@ -477,9 +646,10 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE = '0A000', MESSAGE = 'TRUNCATE triggers not supported';
         END IF;
         -- Replacing or renaming one of the triggers Floci gives a table would lift its limits.
-        IF client_trigger.tgname LIKE 'dsql\_rows\_%' OR client_trigger.tgfoid = 'sys._count_dml()'::regprocedure THEN
+        IF client_trigger.tgname LIKE 'dsql\_rows\_%'
+           OR client_trigger.tgfoid IN ('sys._count_dml()'::regprocedure, 'sys._capture_row()'::regprocedure) THEN
             RAISE EXCEPTION USING ERRCODE = '0A000',
-                MESSAGE = 'triggers named dsql_rows_* and the function sys._count_dml() are reserved by Floci';
+                MESSAGE = 'triggers named dsql_rows_*, sys._count_dml() and sys._capture_row() are reserved by Floci';
         END IF;
     END LOOP;
 END
