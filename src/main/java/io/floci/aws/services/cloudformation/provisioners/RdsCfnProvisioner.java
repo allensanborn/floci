@@ -413,7 +413,8 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         Map<String, String> attributesBefore = Map.copyOf(r.getAttributes());
         // No prior physical id (an update after a failed create), or a bare stub id from a stack
         // persisted before the provisioner: no snapshot to replace or tag, just create.
-        boolean update = ctx.isUpdate() && AwsArnUtils.isArn(ctx.priorPhysicalId());
+        boolean update = ctx.isUpdate() && ctx.priorPhysicalId() != null
+                && !CfnResourceDispatcher.isStub(ctx.priorPhysicalId(), attributesBefore);
         boolean replaces = update
                 && ctx.changes("AWS::RDS::ClusterSnapshot", props).requiresReplacement();
         Map<String, String> desired = parseCfnTags(props != null ? props.get("Tags") : null, engine);
@@ -1108,7 +1109,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                         parseServerlessV2Capacity(props, "MinCapacity", engine),
                         parseServerlessV2Capacity(props, "MaxCapacity", engine),
                         parseServerlessV2SecondsUntilAutoPause(props, engine),
-                        manageChange, masterUserSecretKmsKeyId(props, engine), region);
+                        manageChange, Boolean.TRUE.equals(manageChange) ? masterUserSecretKmsKeyId(props, engine) : null, region);
                 managedPasswordChanged = !Objects.equals(secretBefore, cluster.getMasterUserSecretArn())
                         || !Objects.equals(secretKeyBefore, cluster.getMasterUserSecretKmsKeyId());
             } else {

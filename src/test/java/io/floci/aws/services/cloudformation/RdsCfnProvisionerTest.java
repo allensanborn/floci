@@ -1146,7 +1146,7 @@ class RdsCfnProvisionerTest {
 
         assertEquals(SNAPSHOT_ARN, r.getPhysicalId());
         assertEquals(SNAPSHOT_ARN, r.getAttributes().get("DBClusterSnapshotArn"));
-        assertTrue(r.getAttributes().containsKey(RdsCfnProvisioner.TAG_KEYS_ATTR));
+        assertTrue(r.getAttributes().containsKey("__FlociDbGroupTagKeys"));
         verify(rdsService).createDbClusterSnapshot("snap1", "c1", Map.of("k", "v"), "us-east-1");
     }
 
@@ -1189,7 +1189,7 @@ class RdsCfnProvisionerTest {
 
         StackResource r = provisionExisting("Snap", "AWS::RDS::ClusterSnapshot", """
                 {"DBClusterIdentifier":"c1","DBClusterSnapshotIdentifier":"snap1"}
-                """, "us-east-1", "Snap-0123abcd", Map.of());
+                """, "us-east-1", "Snap-0123abcd", Map.of("Arn", "arn:aws:stub:::Snap"));
 
         assertEquals(SNAPSHOT_ARN, r.getPhysicalId());
         verify(rdsService, never()).listTagsForResource(any(), any());
@@ -2037,6 +2037,11 @@ class RdsCfnProvisionerTest {
     void updateStackSendsNoSecretKeyWhenMasterUserSecretOmitsIt() {
         updateClusterVerifyingSecretArguments(",\"ManageMasterUserPassword\":true,\"MasterUserSecret\":{}",
                 true, null);
+    }
+
+    @Test
+    void updateStackSendsNoSecretKeyUnlessTheTemplateManagesThePassword() {
+        updateClusterVerifyingSecretArguments(",\"MasterUserSecret\":{\"KmsKeyId\":\"key-1\"}", null, null);
     }
 
     @Test
