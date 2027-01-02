@@ -1,8 +1,11 @@
 package io.floci.aws.services.stepfunctions;
 
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JacksonConfig;
+import io.floci.aws.services.stepfunctions.model.ExecutionCheckpoint;
 import io.floci.aws.services.stepfunctions.model.HistoryEvent;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -228,7 +231,7 @@ class HistoryChainTest {
         });
         HistoryChain top = HistoryChain.of(new ArrayList<>(), dataKey, 0L);
         HistoryChain branch = top.fork();
-        HistoryChain child = top.childExecution();
+        HistoryChain child = top.childExecution(new ExecutionCheckpoint(), 0);
 
         top.renewDataKeyIfDue(59 * second);
         assertEquals(0, requests.get());
@@ -292,5 +295,27 @@ class HistoryChainTest {
         synchronized (history) {
             return history.stream().map(HistoryEvent::getType).toList();
         }
+    }
+
+    @Test
+    void whatStoresTheExecutionWithAnEventFindsTheCheckpointAsFarAsTheEvent() {
+        ExecutionCheckpoint checkpoint = new ExecutionCheckpoint();
+        List<ExecutionCheckpoint.Position> stored = new ArrayList<>();
+        StepFunctionsService.ExecutionHistory history = new StepFunctionsService.ExecutionHistory(
+                () -> stored.add(checkpoint.getPosition()));
+        HistoryChain chain = HistoryChain.of(history, DataKeyRenewal.NONE, 0L, checkpoint, 0L);
+        ObjectNode nothing = JacksonConfig.jsonMapper().createObjectNode();
+        chain.begin("First", nothing, nothing);
+
+        chain.publishStateEntered("Task", "TaskStateEntered", null);
+        chain.publishStateExited("TaskStateExited", null, "Second", nothing, nothing);
+
+        assertEquals(1L, stored.get(0).enteredEventId());
+        assertEquals("Second", stored.get(1).state());
+
+        history.sealWith("ExecutionAborted", Map.of());
+        chain.publishStateEntered("Task", "TaskStateEntered", null);
+        assertEquals("Second", checkpoint.getPosition().state());
+        assertFalse(checkpoint.getPosition().isEntered());
     }
 }

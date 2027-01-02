@@ -1,6 +1,9 @@
 package io.floci.aws.services.stepfunctions;
 
+import io.floci.aws.services.stepfunctions.model.ExecutionCheckpoint;
 import io.floci.aws.services.stepfunctions.model.HistoryEvent;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.AbstractList;
 import java.util.Collection;
@@ -8,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongConsumer;
 
 /**
  * One {@code previousEventId} chain of an execution's history: the top-level state loop, a Parallel
@@ -21,6 +25,7 @@ final class HistoryChain {
     private final AtomicBoolean ended;
     private final HistoryChain parent;
     private final DataKeyUse dataKey;
+    private final ExecutionCheckpoint checkpoint;
     private volatile boolean abandoned;
     private String activeStateType;
     private boolean iterationStarted;
@@ -29,7 +34,7 @@ final class HistoryChain {
     private long tailEventId;
 
     private HistoryChain(List<HistoryEvent> history, AtomicLong producedEventCount, AtomicBoolean ended,
-                         HistoryChain parent, long lastEventId, DataKeyUse dataKey) {
+                         HistoryChain parent, long lastEventId, DataKeyUse dataKey, ExecutionCheckpoint checkpoint) {
         this.history = history;
         this.producedEventCount = producedEventCount;
         this.ended = ended;
@@ -37,6 +42,7 @@ final class HistoryChain {
         this.lastEventId = lastEventId;
         this.tailEventId = lastEventId;
         this.dataKey = dataKey;
+        this.checkpoint = checkpoint;
     }
 
     /** Starts at 0, not at ExecutionStarted. AWS leaves the first state's Entered event unchained. */
@@ -46,20 +52,54 @@ final class HistoryChain {
 
     /** The chain of an execution whose start was granted its data key at {@code grantedAtNanos}. */
     static HistoryChain of(List<HistoryEvent> history, DataKeyRenewal dataKey, long grantedAtNanos) {
-        return new HistoryChain(history, new AtomicLong(history.size()), new AtomicBoolean(), null, 0L,
-                new DataKeyUse(dataKey, grantedAtNanos));
+        return of(history, dataKey, grantedAtNanos, new ExecutionCheckpoint(), 0L);
+    }
+
+    /**
+     * The chain of an execution that keeps how far it has come in {@code checkpoint}. A redriven one goes on from its
+     * ExecutionRedriven event, {@code lastEventId}.
+     */
+    static HistoryChain of(List<HistoryEvent> history, DataKeyRenewal dataKey, long grantedAtNanos,
+                           ExecutionCheckpoint checkpoint, long lastEventId) {
+        return new HistoryChain(history, new AtomicLong(history.size()), new AtomicBoolean(), null, lastEventId,
+                new DataKeyUse(dataKey, grantedAtNanos), checkpoint);
     }
 
     /**
      * A Distributed Map item is a child execution. Its events are counted, not kept. It runs under the key of the
      * execution that started it.
+     *
+     * @param earlierEvents how many events the child recorded before the Map run was redriven
      */
-    HistoryChain childExecution() {
-        return new HistoryChain(new CountOnlyHistory(), new AtomicLong(), new AtomicBoolean(), null, 0L, dataKey);
+    HistoryChain childExecution(ExecutionCheckpoint line, int earlierEvents) {
+        return new HistoryChain(new CountOnlyHistory(earlierEvents), new AtomicLong(earlierEvents),
+                new AtomicBoolean(), null, 0L, dataKey, line);
+    }
+
+    int eventCount() {
+        synchronized (history) {
+            return history.size();
+        }
     }
 
     HistoryChain fork() {
-        return new HistoryChain(history, producedEventCount, ended, this, lastEventId, dataKey);
+        return fork(new ExecutionCheckpoint());
+    }
+
+    HistoryChain fork(ExecutionCheckpoint line) {
+        return new HistoryChain(history, producedEventCount, ended, this, lastEventId, dataKey, line);
+    }
+
+    ExecutionCheckpoint checkpoint() {
+        return checkpoint;
+    }
+
+    /** Where this chain's states go on: where a redriven one had come to, or else at {@code startAt}. */
+    ExecutionCheckpoint.Position begin(String startAt, JsonNode input, ObjectNode variables) {
+        if (!checkpoint.isStarted()) {
+            checkpoint.moveTo(startAt, input, variables.deepCopy());
+        }
+        return checkpoint.getPosition();
     }
 
     /**
@@ -134,15 +174,34 @@ final class HistoryChain {
 
     /** Publishes a state's Entered event and marks the chain as inside that state. */
     synchronized long publishStateEntered(String stateType, String eventType, Map<String, Object> details) {
-        long id = publish(eventType, details);
+        synchronized (history) {
+            long id = publish(eventType, details, checkpoint::entered);
+            activeStateType = stateType;
+            return id;
+        }
+    }
+
+    /** Marks the chain as back inside the state entered before a redrive, which records no second Entered event. */
+    synchronized void resumeState(String stateType) {
         activeStateType = stateType;
-        return id;
     }
 
     /** Marks the chain as between states and publishes the state's Exited event. */
     synchronized void publishStateExited(String eventType, Map<String, Object> details) {
         activeStateType = null;
         publish(eventType, details);
+    }
+
+    /**
+     * As {@link #publishStateExited(String, Map)}, keeping that the chain has come to {@code nextState}. The two are
+     * one step to whoever ends the history, so a redrive reruns exactly the states whose Exited event is missing.
+     */
+    synchronized void publishStateExited(String eventType, Map<String, Object> details, String nextState,
+                                         JsonNode output, ObjectNode variables) {
+        synchronized (history) {
+            activeStateType = null;
+            publish(eventType, details, id -> checkpoint.moveTo(nextState, output, variables));
+        }
     }
 
     /** Marks the chain as between states when a state ends without an Exited event. */
@@ -177,6 +236,11 @@ final class HistoryChain {
         if (publish(type, details) > 0) {
             iterationStarted = true;
         }
+    }
+
+    /** Marks an iteration as started that recorded its start before a redrive. */
+    synchronized void resumeIteration() {
+        iterationStarted = true;
     }
 
     /**
@@ -226,10 +290,15 @@ final class HistoryChain {
 
     /** Returns the event id, or 0 once the execution has ended. */
     long publish(String type, Map<String, Object> details) {
+        return publish(type, details, id -> { });
+    }
+
+    /** As {@link #publish(String, Map)}, with {@code step} moving the checkpoint by the event, given its id. */
+    private long publish(String type, Map<String, Object> details, LongConsumer step) {
         if (isAbandoned()) {
             return 0L;
         }
-        long id = append(type, lastEventId, details, true);
+        long id = append(type, lastEventId, details, true, step);
         if (id > 0) {
             lastEventId = id;
             tailEventId = id;
@@ -285,6 +354,15 @@ final class HistoryChain {
      * thread. An event counts towards the limit only once the history is known to take it.
      */
     private long append(String type, long previousEventId, Map<String, Object> details, boolean counted) {
+        return append(type, previousEventId, details, counted, id -> { });
+    }
+
+    /**
+     * Takes {@code step} before the history has the event, and back when the history refuses it: adding an event may
+     * store the execution, whose checkpoint then has to be as far as its history.
+     */
+    private long append(String type, long previousEventId, Map<String, Object> details, boolean counted,
+                        LongConsumer step) {
         synchronized (history) {
             if (ended.get()) {
                 return 0L;
@@ -297,7 +375,10 @@ final class HistoryChain {
             event.setPreviousEventId(previousEventId);
             event.setType(type);
             event.setDetails(details);
+            ExecutionCheckpoint.Position before = checkpoint.getPosition();
+            step.accept(event.getId());
             if (!history.add(event)) {
+                checkpoint.setPosition(before);
                 ended.set(true);
                 return 0L;
             }
@@ -307,6 +388,10 @@ final class HistoryChain {
 
     private static final class CountOnlyHistory extends AbstractList<HistoryEvent> {
         private int size;
+
+        private CountOnlyHistory(int size) {
+            this.size = size;
+        }
 
         @Override
         public boolean add(HistoryEvent event) {

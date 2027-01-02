@@ -10,8 +10,13 @@ import org.jboss.logging.Logger;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
 
 /**
  * Publishes AWS-shaped {@code aws.states} "Step Functions Execution Status Change" events to the
@@ -37,6 +42,10 @@ public class StepFunctionsEventPublisher {
     private final RegionResolver regionResolver;
     private final ObjectMapper objectMapper;
 
+    /** The events waiting to be sent, by execution, and the executions a thread is sending them for. */
+    private final Map<String, Queue<Map<String, Object>>> queued = new HashMap<>();
+    private final Set<String> sending = new HashSet<>();
+
     @Inject
     public StepFunctionsEventPublisher(EventBridgeService eventBridgeService,
                                        RegionResolver regionResolver,
@@ -46,20 +55,65 @@ public class StepFunctionsEventPublisher {
         this.objectMapper = objectMapper;
     }
 
+    /** Queues the event of {@link #queueStatusChange} and sends it. */
+    void emitStatusChange(Execution exec, boolean customerManagedKey) {
+        queueStatusChange(exec, customerManagedKey);
+        sendQueued(exec.getExecutionArn());
+    }
+
     /**
-     * Emits one status change event carrying the execution's current fields. Never throws: a
-     * failure to publish is logged and the execution carries on.
+     * Has one status change event carrying the execution's current fields wait for {@link #sendQueued}. Whoever
+     * changes the status queues it in the step that changes it, so the events of an execution are sent in the order
+     * of its changes. Never throws: a failure is logged and the execution carries on.
      *
      * @param customerManagedKey whether the execution's data is encrypted with a customer managed key, whose event
      *                           leaves its data out: "Execution Input, Output, Error, and Cause will not be included
      *                           for execution status change events for workflows that are encrypted using your
      *                           customer managed AWS KMS key."
      */
-    public void emitStatusChange(Execution exec, boolean customerManagedKey) {
+    void queueStatusChange(Execution exec, boolean customerManagedKey) {
         String executionArn = exec.getExecutionArn();
         try {
             Map<String, Object> entry = EventBridgeService.serviceEventEntry(SOURCE, DETAIL_TYPE,
                     objectMapper.writeValueAsString(buildDetail(exec, customerManagedKey)), executionArn);
+            synchronized (queued) {
+                queued.computeIfAbsent(executionArn, none -> new ArrayDeque<>()).add(entry);
+            }
+        } catch (Exception e) {
+            LOG.warnv("Failed to build Step Functions Execution Status Change for {0}: {1}",
+                    executionArn, e.getMessage());
+        }
+    }
+
+    /**
+     * Sends the events queued for an execution, outside any lock since a target may act on the execution. One thread
+     * at a time sends them: another one returns at once and leaves what it queued to the first.
+     */
+    void sendQueued(String executionArn) {
+        synchronized (queued) {
+            if (!queued.containsKey(executionArn) || !sending.add(executionArn)) {
+                return;
+            }
+        }
+        for (Map<String, Object> entry = nextQueued(executionArn); entry != null; entry = nextQueued(executionArn)) {
+            send(executionArn, entry);
+        }
+    }
+
+    /** The next event to send, or null once there is none, which ends the sending. */
+    private Map<String, Object> nextQueued(String executionArn) {
+        synchronized (queued) {
+            Map<String, Object> entry = queued.get(executionArn).poll();
+            if (entry == null) {
+                queued.remove(executionArn);
+                sending.remove(executionArn);
+            }
+            return entry;
+        }
+    }
+
+    private void send(String executionArn, Map<String, Object> entry) {
+        try {
             EventBridgeService.PutEventsResult result = eventBridgeService.putEvents(List.of(entry),
                     regionResolver.regionOf(executionArn));
             if (result != null && result.failedCount() > 0) {
@@ -120,10 +174,18 @@ public class StepFunctionsEventPublisher {
 
             detail.put("stateMachineVersionArn", exec.getStateMachineVersionArn());
             detail.put("stateMachineAliasArn", exec.getStateMachineAliasArn());
-            detail.put("redriveCount", 0);
-            detail.putNull("redriveDate");
-            detail.put("redriveStatus", redriveStatus(status));
-            detail.put("redriveStatusReason", redriveStatusReason(status));
+            detail.put("redriveCount", exec.getRedriveCount());
+            if (exec.getRedriveDate() != null) {
+                detail.put("redriveDate", toEpochMillis(exec.getRedriveDate()));
+            } else {
+                detail.putNull("redriveDate");
+            }
+            // As of the change the event is about.
+            double changed = exec.getStopDate() != null ? exec.getStopDate() : exec.getStartDate();
+            String problem = RedriveEligibility.problem(exec, toEpochMillis(changed)).orElse(null);
+            detail.put("redriveStatus", RedriveEligibility.status(problem));
+            detail.put("redriveStatusReason",
+                    problem != null ? problem : "Execution is " + status + " and is redrivable");
             if (customerManagedKey) {
                 detail.putNull("error");
                 detail.putNull("cause");
@@ -146,21 +208,6 @@ public class StepFunctionsEventPublisher {
         }
         // writeValueAsBytes quotes the string; the quotes are not part of the payload.
         return objectMapper.writeValueAsBytes(value).length - 2L;
-    }
-
-    // Floci does not implement RedriveExecution, so these carry what AWS's documented events report
-    // for an execution that was never redriven: FAILED and TIMED_OUT are redrivable, the rest are not.
-    private static String redriveStatus(String status) {
-        return "FAILED".equals(status) || "TIMED_OUT".equals(status) ? "REDRIVABLE" : "NOT_REDRIVABLE";
-    }
-
-    private static String redriveStatusReason(String status) {
-        if (status == null) {
-            return null;
-        }
-        return "FAILED".equals(status) || "TIMED_OUT".equals(status)
-                ? "Execution is " + status + " and is redrivable"
-                : "Execution is " + status + " and cannot be redriven";
     }
 
     private static long toEpochMillis(double epochSeconds) {

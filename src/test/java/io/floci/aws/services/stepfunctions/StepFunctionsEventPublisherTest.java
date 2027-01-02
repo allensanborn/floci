@@ -10,6 +10,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ArrayNode;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -180,7 +181,7 @@ class StepFunctionsEventPublisherTest {
     }
 
     @Test
-    void abortedEventIsNotRedrivable() throws Exception {
+    void abortedEventIsRedrivable() throws Exception {
         Execution exec = execution("ABORTED");
         exec.setStopDate(1_700_000_005.0);
 
@@ -188,8 +189,8 @@ class StepFunctionsEventPublisherTest {
 
         JsonNode detail = detailOf(captureEntry());
         assertEquals("ABORTED", detail.path("status").asString());
-        assertEquals("NOT_REDRIVABLE", detail.path("redriveStatus").asString());
-        assertEquals("Execution is ABORTED and cannot be redriven", detail.path("redriveStatusReason").asString());
+        assertEquals("REDRIVABLE", detail.path("redriveStatus").asString());
+        assertEquals("Execution is ABORTED and is redrivable", detail.path("redriveStatusReason").asString());
         assertTrue(detail.path("outputDetails").isNull());
     }
 
@@ -295,5 +296,26 @@ class StepFunctionsEventPublisherTest {
         express.setExecutionArn("arn:aws:states:eu-west-1:111122223333:express:jobs:run-1:"
                 + "8f2b0c1e-5c4a-4b8e-9a51-3d6f1e2a7b90");
         assertFalse(StepFunctionsEventPublisher.isStandard(express));
+    }
+
+    @Test
+    void anEventQueuedWhileAnotherIsSentFollowsItAsItWasQueued() throws Exception {
+        Execution exec = execution("RUNNING");
+        List<String> sent = new ArrayList<>();
+        when(eventBridge.putEvents(any(), anyString())).thenAnswer(call -> {
+            List<Map<String, Object>> entries = call.getArgument(0);
+            String status = detailOf(entries.getFirst()).path("status").asString();
+            if (sent.isEmpty()) {
+                exec.setStatus("FAILED");
+                publisher.emitStatusChange(exec, false);
+                exec.setStatus("RUNNING");
+            }
+            sent.add(status);
+            return null;
+        });
+
+        publisher.emitStatusChange(exec, false);
+
+        assertEquals(List.of("RUNNING", "FAILED"), sent);
     }
 }
