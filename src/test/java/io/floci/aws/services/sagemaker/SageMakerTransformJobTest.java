@@ -68,6 +68,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
@@ -546,10 +547,17 @@ class SageMakerTransformJobTest {
 
     @Test
     void stopDuringTheSecondObjectEndsStoppedStoresNoOutputAndRemovesContainer() throws InterruptedException {
+        // The run ends after the second stop, which would otherwise be refused once the job is Stopped.
+        CountDownLatch stoppedTwice = new CountDownLatch(1);
+        doAnswer(removal -> {
+            assertTrue(stoppedTwice.await(5, TimeUnit.SECONDS));
+            return null;
+        }).when(lifecycle).stopAndRemove(eq(CONTAINER), any(), anyInt());
         CountDownLatch release = startAndHoldTheSecondObject("stop-mid-flight");
 
         stop("stop-mid-flight");
         stop("stop-mid-flight");
+        stoppedTwice.countDown();
         JsonNode job = ended("stop-mid-flight");
         release.countDown();
 

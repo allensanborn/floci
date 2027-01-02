@@ -46,6 +46,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -347,6 +348,13 @@ class SageMakerProcessingJobTest {
     @Test
     void aStopWhileTheContainerRunsKeepsItsExitMessage() throws IOException {
         fake.exitCode = null;
+        // The container ends after the second stop, which would otherwise be refused once the job is Stopped.
+        CountDownLatch stoppedTwice = new CountDownLatch(1);
+        doAnswer(stopping -> {
+            assertTrue(stoppedTwice.await(5, TimeUnit.SECONDS));
+            watch.join().onNext(FakeSageMakerJobDocker.exited(137));
+            return true;
+        }).when(lifecycle).stop(eq(CONTAINER), anyInt());
         containerFiles.put("/opt/ml/output/message", tar(file("message", "half done")));
         containerFiles.put("/opt/ml/processing/output", tar(file("output/a.txt", "x")));
         ObjectNode request = request("job");
@@ -356,6 +364,7 @@ class SageMakerProcessingJobTest {
 
         stop("job");
         stop("job");
+        stoppedTwice.countDown();
         JsonNode job = ended("job");
 
         assertEquals("Stopped", job.path("ProcessingJobStatus").asString());
