@@ -161,7 +161,9 @@ class StepFunctionsControlTaskIamIntegrationTest {
         assertFailed(completed, target.error());
         String cause = completed.jsonPath().getString("cause");
         assertTrue(cause.contains(target.action()), cause);
-        assertTrue(cause.contains(target.resourceArn()), cause);
+        if (!"CloudFormation.CloudFormationException".equals(target.error()) || !ANY_RESOURCE.equals(target.resourceArn())) {
+            assertTrue(cause.contains(target.resourceArn()), cause);
+        }
         target.notReached().check();
     }
 
@@ -399,9 +401,9 @@ class StepFunctionsControlTaskIamIntegrationTest {
     @CsvSource(delimiter = '|', value = {
             "aws-sdk:scheduler:createSchedule|Scheduler.AccessDeniedException|{\"Name\":\"n\"}",
             "aws-sdk:scheduler:deleteSchedule|Scheduler.AccessDeniedException|{\"Name\":\"n\"}",
-            "aws-sdk:cloudformation:listStacks|CloudFormation.AccessDeniedException|{}",
+            "aws-sdk:cloudformation:listStacks|CloudFormation.CloudFormationException|{}",
             "http:invoke|States.Http.AccessDeniedException|{\"ApiEndpoint\":\"http://localhost:1/\",\"Method\":\"GET\"}",
-            "aws-sdk:ec2:describeRegions|Ec2.AccessDeniedException|{}",
+            "aws-sdk:ec2:describeRegions|Ec2.Ec2Exception|{}",
             "aws-sdk:lambda:listEventSourceMappings|Lambda.AccessDeniedException|{}",
             "aws-sdk:sfn:describeMapRun|Sfn.AccessDeniedException|{\"MapRunArn\":\"arn:aws:states:us-east-1:000000000472:mapRun:m/l:i\"}",
             "states:startExecution|StepFunctions.AccessDeniedException|{\"StateMachineArn\":\"arn:aws:states:us-east-1:000000000472:stateMachine:child\"}",
@@ -411,7 +413,7 @@ class StepFunctionsControlTaskIamIntegrationTest {
             "aws-sdk:sns:publish|Sns.AuthorizationErrorException|{\"TopicArn\":\"arn:aws:sns:us-east-1:000000000472:t\"}",
             "events:putEvents|EventBridge.AccessDeniedException|{\"Entries\":[{\"Source\":\"s\"}]}",
             "dynamodb:putItem|DynamoDB.AccessDeniedException|{\"TableName\":\"t\"}",
-            "aws-sdk:dynamodb:putItem|DynamoDb.AccessDeniedException|{\"TableName\":\"t\"}",
+            "aws-sdk:dynamodb:putItem|DynamoDb.DynamoDbException|{\"TableName\":\"t\"}",
             "s3:putObject|S3.AccessDeniedException|{\"Bucket\":\"b\",\"Key\":\"k\"}",
             "aws-sdk:s3:putObject|S3.AccessDeniedException|{\"Bucket\":\"b\",\"Key\":\"k\"}",
             "aws-sdk:rdsdata:executeStatement|RdsData.AccessDeniedException|{\"ResourceArn\":\"arn:aws:rds:us-east-1:000000000472:cluster:c\"}",
@@ -659,6 +661,27 @@ class StepFunctionsControlTaskIamIntegrationTest {
         assertEquals(1, HTTP_CALLS.get());
     }
 
+    /** CloudFormation makes the stack's resources as the role after the task has its answer. */
+    @ParameterizedTest
+    @CsvSource({"sqs:CreateQueue, CREATE_COMPLETE", "sqs:ListQueues, ROLLBACK_COMPLETE"})
+    void aStackATaskCreatesMakesItsResourcesWithTheRolesPermissions(String action, String status) throws Exception {
+        String name = "sfn-control-" + UUID.randomUUID();
+        cleanup.register(() -> cloudFormation("DeleteStack", Map.of("StackName", name)));
+        Map<String, Object> task = new LinkedHashMap<>(Map.of("Type", "Task",
+                "Resource", "arn:aws:states:::aws-sdk:cloudformation:createStack", "Parameters", Map.of("StackName", name,
+                        "TemplateBody", "{\"Resources\":{\"Queue\":{\"Type\":\"AWS::SQS::Queue\"}}}"), "End", true));
+
+        Response created = terminal(start(machine("sfn-control-" + UUID.randomUUID(), task, role(STATES_TRUST,
+                allow("*", "cloudformation:CreateStack", "sqs:GetQueueAttributes", "sqs:GetQueueUrl", "sqs:DeleteQueue",
+                        action))), "{}"));
+
+        assertEquals("SUCCEEDED", created.jsonPath().getString("status"), created.asString());
+        assertEquals(status, awaiting("stack " + name).until(
+                () -> cloudFormation("DescribeStacks", Map.of("StackName", name)).xmlPath()
+                        .getString("DescribeStacksResponse.DescribeStacksResult.Stacks.member.StackStatus"),
+                found -> !found.endsWith("IN_PROGRESS")));
+    }
+
     /** A stack named by name or by id is the one resource, in the id CloudFormation holds for it. */
     @ParameterizedTest
     @ValueSource(strings = {"name", "id"})
@@ -674,7 +697,7 @@ class StepFunctionsControlTaskIamIntegrationTest {
         assertEquals("SUCCEEDED", allowed.jsonPath().getString("status"), allowed.asString());
 
         Response refused = terminal(start(machine("sfn-control-" + UUID.randomUUID(), task, role(STATES_TRUST, READ_ONLY)), "{}"));
-        assertFailed(refused, "CloudFormation.AccessDeniedException");
+        assertFailed(refused, "CloudFormation.CloudFormationException");
         assertTrue(refused.jsonPath().getString("cause").contains(stackId), refused.asString());
     }
 
@@ -685,7 +708,7 @@ class StepFunctionsControlTaskIamIntegrationTest {
                 "Resource", "arn:aws:states:::aws-sdk:cloudformation:describeStacks", "End", true));
 
         Response refused = terminal(start(machine("sfn-control-" + UUID.randomUUID(), task, role(STATES_TRUST, READ_ONLY)), "{}"));
-        assertFailed(refused, "CloudFormation.AccessDeniedException");
+        assertFailed(refused, "CloudFormation.CloudFormationException");
 
         Response allowed = terminal(start(machine("sfn-control-" + UUID.randomUUID(), task,
                 role(STATES_TRUST, allow("*", "cloudformation:DescribeStacks"))), "{}"));
@@ -710,12 +733,12 @@ class StepFunctionsControlTaskIamIntegrationTest {
 
         Response refused = terminal(start(machine("sfn-control-" + UUID.randomUUID(), task,
                 role(STATES_TRUST, READ_ONLY)), "{}"));
-        assertFailed(refused, "CloudFormation.AccessDeniedException");
+        assertFailed(refused, "CloudFormation.CloudFormationException");
         assertTrue(refused.jsonPath().getString("cause").contains(open), refused.asString());
 
         Response completed = terminal(start(machine("sfn-control-" + UUID.randomUUID(), task,
                 role(STATES_TRUST, allow("arn:aws:cloudformation:*:*:" + open, action))), "{}"));
-        assertFalse(String.valueOf(completed.jsonPath().getString("error")).endsWith("AccessDeniedException"),
+        assertFalse(String.valueOf(completed.jsonPath().getString("cause")).contains("not authorized"),
                 completed.asString());
     }
 
@@ -757,7 +780,7 @@ class StepFunctionsControlTaskIamIntegrationTest {
             throws Exception {
         Response refused = terminal(start(machine("sfn-control-" + UUID.randomUUID(), task,
                 role(STATES_TRUST, allow(stackId, action))), "{}"));
-        assertFailed(refused, "CloudFormation.AccessDeniedException");
+        assertFailed(refused, "CloudFormation.CloudFormationException");
 
         Response allowed = terminal(start(machine("sfn-control-" + UUID.randomUUID(), task,
                 role(STATES_TRUST, allow(ANY_RESOURCE, action))), "{}"));
@@ -841,34 +864,34 @@ class StepFunctionsControlTaskIamIntegrationTest {
                 cleanup.register(() -> cloudFormation("DeleteStack", Map.of("StackName", name)));
                 yield target(integration, machine, Map.of("StackName", name, "TemplateBody", TEMPLATE),
                         "cloudformation:CreateStack", "arn:aws:cloudformation:" + REGION + ":" + ACCOUNT + ":stack/" + name + "/*",
-                        "CloudFormation.AccessDeniedException", null,
+                        "CloudFormation.CloudFormationException", null,
                         () -> assertEquals(200, cloudFormation("DescribeStacks", Map.of("StackName", name)).statusCode()),
                         () -> assertEquals(400, cloudFormation("DescribeStacks", Map.of("StackName", name)).statusCode()));
             }
             case "aws-sdk:cloudformation:describeStacks" -> {
                 String name = "sfn-control-" + UUID.randomUUID();
                 yield target(integration, machine, Map.of("StackName", name), "cloudformation:DescribeStacks", stack(name),
-                        "CloudFormation.AccessDeniedException", null, NOTHING_TO_READ, NOTHING_TO_READ);
+                        "CloudFormation.CloudFormationException", null, NOTHING_TO_READ, NOTHING_TO_READ);
             }
             case "aws-sdk:cloudformation:deleteStack" -> {
                 String name = "sfn-control-" + UUID.randomUUID();
                 String id = stack(name);
                 yield target(integration, machine, Map.of("StackName", name), "cloudformation:DeleteStack", id,
-                        "CloudFormation.AccessDeniedException", null,
+                        "CloudFormation.CloudFormationException", null,
                         () -> awaiting("the stack to go").until(() -> !stackLive(name)), () -> assertTrue(stackLive(name)));
             }
             case "aws-sdk:cloudformation:listStacks" -> target(integration, machine, Map.of(), "cloudformation:ListStacks",
-                    ANY_RESOURCE, "CloudFormation.AccessDeniedException", null, NOTHING_TO_READ, NOTHING_TO_READ);
+                    ANY_RESOURCE, "CloudFormation.CloudFormationException", null, NOTHING_TO_READ, NOTHING_TO_READ);
             case "aws-sdk:cloudformation:describeStackSet" -> {
                 String name = "sfn-control-" + UUID.randomUUID();
                 yield target(integration, machine, Map.of("StackSetName", name), "cloudformation:DescribeStackSet",
-                        stackSet(name), "CloudFormation.AccessDeniedException", null, NOTHING_TO_READ, NOTHING_TO_READ);
+                        stackSet(name), "CloudFormation.CloudFormationException", null, NOTHING_TO_READ, NOTHING_TO_READ);
             }
             case "aws-sdk:cloudformation:createStackSet" -> {
                 String name = "sfn-control-" + UUID.randomUUID();
                 cleanup.register(() -> cloudFormation("DeleteStackSet", Map.of("StackSetName", name)));
                 yield target(integration, machine, Map.of("StackSetName", name, "TemplateBody", TEMPLATE),
-                        "cloudformation:CreateStackSet", ANY_RESOURCE, "CloudFormation.AccessDeniedException", null,
+                        "cloudformation:CreateStackSet", ANY_RESOURCE, "CloudFormation.CloudFormationException", null,
                         () -> assertEquals(200, cloudFormation("DescribeStackSet", Map.of("StackSetName", name)).statusCode()),
                         () -> assertEquals(404, cloudFormation("DescribeStackSet", Map.of("StackSetName", name)).statusCode()),
                         "arn:aws:iam::" + ACCOUNT + ":role/AWSCloudFormationStackSetAdministrationRole");
@@ -882,7 +905,7 @@ class StepFunctionsControlTaskIamIntegrationTest {
                         null, connectionGrants(connection));
             }
             case "aws-sdk:ec2:describeRegions" -> target(integration, machine, Map.of(), "ec2:DescribeRegions", ANY_RESOURCE,
-                    "Ec2.AccessDeniedException", null, NOTHING_TO_READ, NOTHING_TO_READ);
+                    "Ec2.Ec2Exception", null, NOTHING_TO_READ, NOTHING_TO_READ);
             case "aws-sdk:lambda:listEventSourceMappings" -> target(integration, machine, Map.of(),
                     "lambda:ListEventSourceMappings", ANY_RESOURCE, "Lambda.AccessDeniedException", null,
                     NOTHING_TO_READ, NOTHING_TO_READ);

@@ -1415,6 +1415,7 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
         if (stageStore.get(stageKey(region, apiId, stageName)).isPresent()) {
             throw new AwsException("ConflictException", "Stage already exists", 409);
         }
+        requireStageDeployment(region, apiId, deploymentId);
 
         Stage stage = new Stage();
         stage.setStageName(stageName);
@@ -1573,6 +1574,9 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
                 }
                 if (!"replace" .equals(opType) && !"add" .equals(opType)) continue;
 
+                if ("/deploymentId".equals(path) && value != null) {
+                    requireStageDeployment(region, apiId, value);
+                }
                 if ("/description".equals(path) || "/deploymentId".equals(path)
                         || "/accessLogSettings/destinationArn".equals(path) || "/accessLogSettings/format".equals(path)) {
                     // The direct patch API reads an empty description as cleared.
@@ -1597,6 +1601,13 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
         storeStage(region, apiId, stage, certificateBefore);
         dropResponsesOfAReplacedCache(region, apiId, stage, cacheCluster);
         return stage;
+    }
+
+    /** Refuses a deployment the API does not have, one of another API or a deleted one included. */
+    private void requireStageDeployment(String region, String apiId, String deploymentId) {
+        if (deploymentStore.get(deploymentKey(region, apiId, deploymentId)).isEmpty()) {
+            throw ApiGatewayErrors.stageDeploymentNotFound();
+        }
     }
 
     /** Stores a stage, once a client certificate it did not have before proves usable. */
@@ -1693,10 +1704,18 @@ public class ApiGatewayService implements ResourceProvider, Resettable, PassedRo
                 && STAGE_CONSTRAINTS.violations("CreateStage", "cacheClusterSize", StringNode.valueOf(size)).isEmpty();
     }
 
-    /** Stack patch: capture only changed fields under the same monitor as direct stage edits. */
+    /**
+     * Stack patch: capture only changed fields under the same monitor as direct stage edits. A deployment the stage
+     * is not on already must be one of the API. {@link #restoreStage} does not check it: a rollback puts back what
+     * the stage had, even a deployment deleted since.
+     */
     public synchronized Map<String, String> updateStageForStack(String region, String apiId, String stageName,
                                                                Map<String, String> changes,
                                                                Map<String, ObjectNode> methodChanges) {
+        String deploymentId = changes.get("/deploymentId");
+        if (deploymentId != null && !deploymentId.equals(getStage(region, apiId, stageName).getDeploymentId())) {
+            requireStageDeployment(region, apiId, deploymentId);
+        }
         Map<String, String> patch = new HashMap<>(changes);
         methodChanges.forEach((key, fields) -> patch.put(STAGE_METHOD_PATH + key, fields == null ? null : fields.toString()));
         return applyStackStagePatch(region, apiId, stageName, patch);

@@ -4709,7 +4709,17 @@ public class S3Controller {
 
     private Response handlePresignedPost(String bucket, String contentType, byte[] body, String objectBaseUrl) {
         try {
-            return doHandlePresignedPost(bucket, contentType, body, objectBaseUrl);
+            String boundary = MultipartFormParser.extractBoundary(contentType).orElseThrow(() ->
+                    new AwsException("InvalidArgument",
+                            "Could not determine multipart boundary from Content-Type.", 400));
+            MultipartFormParser.ParsedForm form = MultipartFormParser.parse(body, boundary);
+            // A case-insensitive (lowercased) view of the form fields, matching the behaviour of LocalStack and real
+            // AWS S3. The AWS SDK sends "Policy" (capital P) while some clients use "policy".
+            Map<String, String> lcFields = new LinkedHashMap<>(form.fields().size());
+            form.fields().forEach((name, value) -> lcFields.put(name.toLowerCase(Locale.ROOT), value));
+            PostCredential credential = postCredential(lcFields.get("x-amz-credential"));
+            return requestContext.asAccount(postBucketAccount(bucket, credential),
+                    () -> doHandlePresignedPost(bucket, form, lcFields, credential, objectBaseUrl));
         } catch (AwsException e) {
             // Presigned POST errors must be returned as XML (matching LocalStack/AWS),
             // not JSON which is what the global AwsExceptionMapper would produce.
@@ -4717,12 +4727,32 @@ public class S3Controller {
         }
     }
 
-    private Response doHandlePresignedPost(String bucket, String contentType, byte[] body, String objectBaseUrl) {
-        String boundary = MultipartFormParser.extractBoundary(contentType).orElseThrow(() ->
-                new AwsException("InvalidArgument",
-                        "Could not determine multipart boundary from Content-Type.", 400));
+    /**
+     * The credential a browser POST names in its form, as sent and as an Authorization header carries it, both null
+     * where it names none, and the account it belongs to, the request's own where it names none.
+     */
+    private record PostCredential(String value, String authorization, String account) {
+    }
 
-        MultipartFormParser.ParsedForm form = MultipartFormParser.parse(body, boundary);
+    private PostCredential postCredential(String credential) {
+        if (credential == null || credential.isEmpty()) {
+            return new PostCredential(null, null, requestContext.getAccountId());
+        }
+        String authorization = AccountResolver.SIGV4_SCHEME + " Credential=" + credential;
+        return new PostCredential(credential, authorization, iamEnforcementFilter.credentialAccountId(authorization));
+    }
+
+    /**
+     * The account a browser POST finds its bucket in: its form's credential's where that account has the bucket, or
+     * the request's own, the default account, as {@code AccountContextFilter} does not see a credential in a form.
+     */
+    private String postBucketAccount(String bucket, PostCredential credential) {
+        return s3Service.findBucketRegionForAccount(credential.account(), bucket).isPresent()
+                ? credential.account() : requestContext.getAccountId();
+    }
+
+    private Response doHandlePresignedPost(String bucket, MultipartFormParser.ParsedForm form, Map<String, String> lcFields,
+                                           PostCredential postCredential, String objectBaseUrl) {
         Map<String, String> fields = form.fields();
         byte[] fileData = form.file().map(MultipartFormParser.FilePart::content).orElse(null);
         String fileContentType = form.file().map(MultipartFormParser.FilePart::contentType).orElse(null);
@@ -4739,13 +4769,6 @@ public class S3Controller {
                     "Bucket POST must contain a file field.", 400);
         }
 
-        // Build a case-insensitive (lowercased) view of the form fields for policy
-        // validation, matching the behaviour of LocalStack and real AWS S3.
-        // The AWS SDK sends "Policy" (capital P) while some clients use "policy".
-        Map<String, String> lcFields = new LinkedHashMap<>(fields.size());
-        for (Map.Entry<String, String> e : fields.entrySet()) {
-            lcFields.put(e.getKey().toLowerCase(Locale.ROOT), e.getValue());
-        }
         // A form field standing for a header of the operation the form's fields are (postObjectFields: PutObject), as
         // the POST Object page says they are, read as that header is, trimmed, both for the keys the request condition
         // key table reads from the header and for what the upload applies, so the two never differ. A header no form
@@ -4773,16 +4796,15 @@ public class S3Controller {
          * running S3 without its own presigned-POST enforcement. authorizePostObject
          * itself no-ops when IAM enforcement is disabled.
          */
-        String credential = lcFields.get("x-amz-credential");
+        String credential = postCredential.value();
         rejectUnknownPostRegion(credential);
         rejectClosedPostAccount(credential);
-        String formCredential = credential == null || credential.isEmpty() ? null : AccountResolver.SIGV4_SCHEME + " Credential=" + credential;
+        String formCredential = postCredential.authorization();
         // The form's fields give the keys the request condition key table reads from the headers they stand for
         // (headerField). Its KMS key is found where S3 reads it: in the bucket's Region and the account of the form's credential, the caller's, read as a
         // request of that account, as KMS reads a caller's own keys, the AWS managed key under alias/aws/s3 included.
         // A form naming none is read in the request's.
-        String formAccount = credential == null || credential.isEmpty() ? requestContext.getAccountId()
-                : iamEnforcementFilter.credentialAccountId(formCredential);
+        String formAccount = postCredential.account();
         String bucketRegion = s3Service.findBucketRegion(bucket).orElse(null);
         Map<String, List<String>> requestConditions = requestContext.asAccount(formAccount,
                 () -> conditionContextResolver.withFoundResourceArns(IamAuthorizedActions.postObjectFields(),

@@ -95,6 +95,10 @@ final class CloudFrontErrors {
         return new AwsException("KeyGroupAlreadyExists", "Another key group" + SAME_NAME, 409);
     }
 
+    static AwsException cachePolicyAlreadyExists() {
+        return new AwsException("CachePolicyAlreadyExists", "Another cache policy" + SAME_NAME, 409);
+    }
+
     static AwsException responseHeadersPolicyAlreadyExists() {
         return new AwsException("ResponseHeadersPolicyAlreadyExists",
                 "Another response headers policy" + SAME_NAME, 409);

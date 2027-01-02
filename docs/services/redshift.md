@@ -143,7 +143,7 @@ The attributes follow the [CloudFormation resource schema](https://docs.aws.amaz
 | `CreateCluster` | Create a cluster and start a PostgreSQL container for it |
 | `DescribeClusters` | List clusters and their connection details, paged with `MaxRecords` (20 to 100) and `Marker` |
 | `DeleteCluster` | Create the requested final snapshot, then remove the cluster; accepts `SkipFinalClusterSnapshot` to delete without a backup |
-| `CreateClusterSnapshot` | Back up a cluster to a SQL dump via `pg_dump` |
+| `CreateClusterSnapshot` | Back up a cluster to a SQL dump via `pg_dump`; accepts `ManualSnapshotRetentionPeriod` |
 | `DescribeClusterSnapshots` | List snapshots, optionally filtered by snapshot or cluster identifier and SnapshotType (manual or automated). Every snapshot reports `OwnerAccount` and `AccountsWithRestoreAccess`. With `OwnerAccount` set to another account, only the snapshots that account has authorized the caller to restore are listed, and naming one that is not shared is `ClusterSnapshotNotFound` |
 | `AuthorizeSnapshotAccess` | Let another account restore a manual, available snapshot (`AccountWithRestoreAccess`, a 12 digit account id). Authorizing an account twice is `AuthorizationAlreadyExists` |
 | `RevokeSnapshotAccess` | Take the restore access of an account away; the next restore by it is refused. An account that was not authorized is `AuthorizationNotFound` |
@@ -255,8 +255,9 @@ retention sweep expires finite-retention manual snapshots, including final snaps
 `CopyClusterSnapshot` targets, and removes their stored dumps. `ModifyClusterSnapshot` can change
 this period; omitting `ManualSnapshotRetentionPeriod` preserves the current setting. An elapsed
 new retention period requires `Force=true` to delete the snapshot immediately.
-Manual snapshots created by `CreateClusterSnapshot`, and older snapshots without stored
-retention metadata, return the default `-1` and are retained indefinitely. Snapshot metadata
+`CreateClusterSnapshot` accepts `ManualSnapshotRetentionPeriod` (`-1` or 1 to 3,653 days) and
+stores it. A manual snapshot created without it, and older snapshots without stored retention
+metadata, return the default `-1` and are retained indefinitely. Snapshot metadata
 uses the configured storage mode. Persistent and WAL metadata commit failures are reported
 before teardown; hybrid retains its existing
 write-behind durability and logged flush failures.
@@ -2025,6 +2026,9 @@ When a Redshift cluster container starts, Floci bootstraps common Redshift syste
 - `svv_tables`: Table catalog list (`table_catalog`, `table_schema`, `table_name`, `table_type`).
 - `stv_tbl_perm`: Table persistence metadata (`id`, `name`, `db_id`, `temp`, `backup`).
 - `stl_load_errors`: COPY record failures, retained independently of the load transaction.
+- `sys_query_history`: Completed and failed queries executed through the cluster or Serverless workgroup proxy (`user_id`, `query_id`, `status`, `start_time`, `end_time`, `elapsed_time`, `error_message`, `returned_rows`, `returned_bytes`, `query_text`, `username`, `query_uuid`), with sensitive credential and password clauses redacted and rows filtered to the session user or superusers.
+- `sys_load_history`: Completed and aborted S3 `COPY` loads (`user_id`, `query_id`, `status`, `table_name`, `start_time`, `end_time`, `duration`, `data_source`, `file_format`, `loaded_rows`, `loaded_bytes`, `source_file_count`, `source_file_bytes`, `file_count_scanned`, `file_bytes_scanned`, `error_count`, `copy_job_id`), retained independently of the load transaction and sharing `query_id` with `sys_query_history` and `sys_load_error_detail`.
+- `sys_load_error_detail`: Rejected `COPY` rows exposed with AWS's unified `SYS_` columns (`user_id`, `query_id`, `transaction_id`, `session_id`, `database_name`, `table_id`, `start_time`, `file_name`, `line_number`, `column_name`, `column_type`, `column_length`, `position`, `error_code`, `error_message`) over the same autonomous store as `stl_load_errors`.
 - `svl_qlog`: Query execution log view (`userid`, `query`, `xid`, `pid`, `starttime`, `endtime`, `elapsed`, `aborted`, `label`).
 - `pg_user_info`: User catalog information (`usesysid`, `usename`, `usecreatedb`, `usesuper`, `useconnlimit`, `syslogaccess`).
 - `svl_user_info`: Standard Redshift user information view matching AWS documented columns.

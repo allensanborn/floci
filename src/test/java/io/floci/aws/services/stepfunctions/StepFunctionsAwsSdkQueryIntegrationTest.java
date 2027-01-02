@@ -13,6 +13,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
+import java.util.UUID;
 
 import static io.restassured.RestAssured.given;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -73,12 +74,49 @@ class StepFunctionsAwsSdkQueryIntegrationTest {
     }
 
     @Test
+    void ec2DescribeRegions_returnsTheNamedRegions() throws Exception {
+        String output = execute("ec2-named-regions", "arn:aws:states:::aws-sdk:ec2:describeRegions",
+                "{\"RegionNames\": [\"us-east-1\"]}");
+
+        assertEquals(List.of("us-east-1"),
+                mapper.readTree(output).path("Regions").findValuesAsString("RegionName"));
+    }
+
+    @Test
+    void cloudFormation_describeStacks_returnsTypedMembers() throws Exception {
+        String name = "sfn-describe-" + UUID.randomUUID();
+        String named = "{\"StackName\": \"" + name + "\"}";
+        execute("cfn-create", "arn:aws:states:::aws-sdk:cloudformation:createStack", """
+                {"StackName": "%s", "TemplateBody": {"Resources": {"Q": {"Type": "AWS::SQS::Queue"}}},
+                 "Tags": [{"Key": "team", "Value": "data"}], "DisableRollback": true}
+                """.formatted(name));
+
+        try {
+            JsonNode stack = mapper.readTree(execute("cfn-describe",
+                    "arn:aws:states:::aws-sdk:cloudformation:describeStacks", named)).path("Stacks").path(0);
+
+            assertTrue(stack.path("DisableRollback").isBoolean(), stack.toString());
+            assertEquals("[{\"Key\":\"team\",\"Value\":\"data\"}]", stack.path("Tags").toString());
+            assertTrue(stack.path("CreationTime").asString().endsWith("Z"), stack.toString());
+        } finally {
+            execute("cfn-delete", "arn:aws:states:::aws-sdk:cloudformation:deleteStack", named);
+        }
+    }
+
+    /** The AWS SDK names the member {@code StackStatusFilters}. */
+    @Test
+    void cloudFormation_listStacks_filtersByStatus() throws Exception {
+        String listed = execute("cfn-list", "arn:aws:states:::aws-sdk:cloudformation:listStacks",
+                "{\"StackStatusFilters\": [\"IMPORT_ROLLBACK_FAILED\"]}");
+
+        assertEquals("{\"StackSummaries\":[]}", listed);
+    }
+
+    @Test
     void cloudFormation_validateTemplate_dispatchesAndParses() throws Exception {
         String params = """
                 {"TemplateBody": "{\\"Resources\\":{\\"Q\\":{\\"Type\\":\\"AWS::SQS::Queue\\"}}}"}
                 """;
-        // A successful execution proves the query-protocol bridge dispatched to CloudFormation and
-        // converted the XML response without error.
         String output = execute("cfn-validate", "arn:aws:states:::aws-sdk:cloudformation:validateTemplate", params);
         assertTrue(mapper.readTree(output).isObject());
     }

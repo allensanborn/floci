@@ -37,6 +37,7 @@ class CloudFormationRestApiStageServiceTest {
     private ApiGatewayService apiGateway;
     private CloudFormationService cfn;
     private String apiId;
+    private String outsideDeployment;
 
     @BeforeEach
     void setUp() {
@@ -44,6 +45,7 @@ class CloudFormationRestApiStageServiceTest {
         cfn = CloudFormationServiceFixture.create(
                 new ApiGatewayRestApiCfnProvisioner(apiGateway, mock(S3Service.class), JacksonConfig.jsonMapper()));
         apiId = apiGateway.createRestApi(REGION, Map.of("name", "orders")).getId();
+        outsideDeployment = ApiGatewayServiceFixture.deploy(apiGateway, REGION, apiId);
     }
 
     @Test
@@ -89,6 +91,7 @@ class CloudFormationRestApiStageServiceTest {
     void anUpdateThatMovesAStageToAnApiWithOneOfThatNameLeavesBothAlone() throws Exception {
         createOutsideStage();
         String stackApi = apiGateway.createRestApi(REGION, Map.of("name", "stacked")).getId();
+        ApiGatewayServiceFixture.deploy(apiGateway, REGION, stackApi);
         run(cfn, STACK, "CREATE", stage("Beta", "beta", stackApi), "CREATE_COMPLETE");
 
         run(cfn, STACK, "UPDATE", stage("Beta", "beta", apiId), "UPDATE_ROLLBACK_COMPLETE");
@@ -160,15 +163,94 @@ class CloudFormationRestApiStageServiceTest {
         assertEquals(deployments, apiGateway.getDeployments(REGION, apiId).size());
     }
 
+    @Test
+    void aStageOnADeploymentItsApiDoesNotHaveFailsAndIsNotMade() throws Exception {
+        String other = apiGateway.createRestApi(REGION, Map.of("name", "other")).getId();
+        String otherDeployment = ApiGatewayServiceFixture.deploy(apiGateway, REGION, other);
+
+        run(cfn, STACK, "CREATE", stage("Prod", "prod", apiId, otherDeployment), "ROLLBACK_COMPLETE");
+
+        assertRefused(cfn, STACK, "Prod", "Deployment id does not exist");
+        assertEquals(List.of(), stageNames(apiId));
+        deleteStack(cfn, STACK);
+
+        run(cfn, STACK, "CREATE", stage("Prod", "prod", apiId), "CREATE_COMPLETE");
+
+        run(cfn, STACK, "UPDATE", stage("Prod", "beta", apiId, otherDeployment), "UPDATE_ROLLBACK_COMPLETE");
+
+        assertRefused(cfn, STACK, "Prod", "Deployment id does not exist");
+        assertEquals(List.of("prod"), stageNames(apiId));
+        assertEquals(outsideDeployment, apiGateway.getStage(REGION, apiId, "prod").getDeploymentId());
+    }
+
+    @Test
+    void anInPlaceUpdateToADeploymentItsApiDoesNotHaveFailsAndChangesNothing() throws Exception {
+        String other = apiGateway.createRestApi(REGION, Map.of("name", "other")).getId();
+        String deleted = ApiGatewayServiceFixture.deploy(apiGateway, REGION, apiId);
+        apiGateway.deleteDeployment(REGION, apiId, deleted);
+
+        for (String missing : List.of("nonexistent12345", deleted,
+                ApiGatewayServiceFixture.deploy(apiGateway, REGION, other))) {
+            run(cfn, STACK, "CREATE", prod(quoted(outsideDeployment), "original"), "CREATE_COMPLETE");
+
+            run(cfn, STACK, "UPDATE", prod(quoted(missing), "changed"), "UPDATE_ROLLBACK_COMPLETE");
+
+            assertRefused(cfn, STACK, "Prod", "Deployment id does not exist");
+            assertProd(outsideDeployment, "original");
+            deleteStack(cfn, STACK);
+        }
+    }
+
+    @Test
+    void aStageFollowsTheDeploymentThatReplacesItsOwnAndRollsBackToIt() throws Exception {
+        run(cfn, STACK, "CREATE", bareDeployment("Deployment1") + prod("{Ref: Deployment1}", "first"),
+                "CREATE_COMPLETE");
+
+        run(cfn, STACK, "UPDATE", bareDeployment("Deployment2") + prod("{Ref: Deployment2}", "second"),
+                "UPDATE_COMPLETE");
+
+        String second = stack(cfn, STACK).getResources().get("Deployment2").getPhysicalId();
+        assertProd(second, "second");
+
+        createOutsideStage();
+        run(cfn, STACK, "UPDATE", bareDeployment("Deployment3") + prod("{Ref: Deployment3}", "third")
+                + refusedAfterProd(), "UPDATE_ROLLBACK_COMPLETE");
+
+        assertProd(second, "second");
+    }
+
+    @Test
+    void aStageWhoseDeploymentIsGoneTakesAnUpdateThatKeepsItAndRollsBackToIt() throws Exception {
+        String gone = ApiGatewayServiceFixture.deploy(apiGateway, REGION, apiId);
+        run(cfn, STACK, "CREATE", prod(quoted(gone), "first"), "CREATE_COMPLETE");
+        apiGateway.deleteDeployment(REGION, apiId, gone);
+
+        run(cfn, STACK, "UPDATE", prod(quoted(gone), "second"), "UPDATE_COMPLETE");
+
+        assertProd(gone, "second");
+
+        createOutsideStage();
+        run(cfn, STACK, "UPDATE", prod(quoted(outsideDeployment), "third") + refusedAfterProd(),
+                "UPDATE_ROLLBACK_COMPLETE");
+
+        assertProd(gone, "second");
+    }
+
+    private void assertProd(String deploymentId, String description) {
+        Stage prod = apiGateway.getStage(REGION, apiId, "prod");
+        assertEquals(deploymentId, prod.getDeploymentId());
+        assertEquals(description, prod.getDescription());
+    }
+
     /** The stage {@code beta}, made through the API and not by a stack. */
     private void createOutsideStage() {
-        apiGateway.createStage(REGION, apiId, Map.of("stageName", "beta", "deploymentId", "outside-deployment",
+        apiGateway.createStage(REGION, apiId, Map.of("stageName", "beta", "deploymentId", outsideDeployment,
                 "description", "outside", "variables", Map.of("color", "blue")));
     }
 
     private void assertOutsideStageUntouched() {
         Stage kept = apiGateway.getStage(REGION, apiId, "beta");
-        assertEquals("outside-deployment", kept.getDeploymentId());
+        assertEquals(outsideDeployment, kept.getDeploymentId());
         assertEquals("outside", kept.getDescription());
         assertEquals(Map.of("color", "blue"), kept.getVariables());
         verify(apiGateway, never()).deleteStage(REGION, apiId, "beta");
@@ -185,12 +267,42 @@ class CloudFormationRestApiStageServiceTest {
     }
 
     /** The ids are quoted because YAML reads one like {@code 983240e897} as a number. */
-    private static String stage(String logicalId, String name, String api) {
+    private String stage(String logicalId, String name, String api) {
+        return stage(logicalId, name, api, apiGateway.getDeployments(REGION, api).getFirst().id());
+    }
+
+    private static String stage(String logicalId, String name, String api, String deploymentId) {
         return """
                   %s:
                     Type: AWS::ApiGateway::Stage
-                    Properties: {RestApiId: "%s", StageName: %s, DeploymentId: stack-deployment}
-                """.formatted(logicalId, api, name);
+                    Properties: {RestApiId: "%s", StageName: %s, DeploymentId: "%s"}
+                """.formatted(logicalId, api, name, deploymentId);
+    }
+
+    /** The stage {@code prod} of the API; {@code deploymentId} is YAML, a {@code quoted} id or a Ref. */
+    private String prod(String deploymentId, String description) {
+        return """
+                  Prod:
+                    Type: AWS::ApiGateway::Stage
+                    Properties: {RestApiId: "%s", StageName: prod, DeploymentId: %s, Description: %s}
+                """.formatted(apiId, deploymentId, description);
+    }
+
+    private static String quoted(String id) {
+        return '"' + id + '"';
+    }
+
+    /** A stage that fails once {@code Prod} is updated, as {@link #createOutsideStage} took its name. */
+    private String refusedAfterProd() {
+        return stage("Beta", "beta", apiId) + "    DependsOn: Prod\n";
+    }
+
+    private String bareDeployment(String logicalId) {
+        return """
+                  %s:
+                    Type: AWS::ApiGateway::Deployment
+                    Properties: {RestApiId: "%s"}
+                """.formatted(logicalId, apiId);
     }
 
     private String deployment(String logicalId, String stageName, String stageDescription) {

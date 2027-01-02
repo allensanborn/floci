@@ -63,7 +63,7 @@ class StepFunctionsServiceExecutionEventsTest {
         executor = mock(AslExecutor.class);
         publisher = mock(StepFunctionsEventPublisher.class);
         doAnswer(i -> publishedStatuses.add(i.<Execution>getArgument(0).getStatus()))
-                .when(publisher).emitStatusChange(any(), anyBoolean());
+                .when(publisher).queueStatusChange(any(), anyBoolean());
         StepFunctionsService service = new StepFunctionsService(factory, region, executor, JacksonConfig.jsonMapper(),
                 mock(SfnMockLoader.class), publisher, mock(KmsService.class),
                 mock(StepFunctionsKeyAuthorizer.class));
@@ -138,5 +138,20 @@ class StepFunctionsServiceExecutionEventsTest {
         service.stopExecution(exec.getExecutionArn(), null, null);
 
         assertEquals(List.of("RUNNING", "ABORTED"), publishedStatuses);
+    }
+
+    @Test
+    void aRedriveSaysHowTheAttemptBeforeEndedWhenItsWorkerHasNotYet() {
+        StepFunctionsService service = buildService();
+        Execution exec = service.startExecution(STANDARD_SM_ARN, "run-1", "{}", REGION);
+        BiConsumer<Execution, List<HistoryEvent>> callback = completionCallback();
+        exec.getCheckpoint().moveTo("P", null, null);
+        exec.setStopDate(exec.getStartDate());
+        exec.setStatus("FAILED");
+
+        service.redriveExecution(exec.getExecutionArn(), null);
+        callback.accept(exec, List.of());
+
+        assertEquals(List.of("RUNNING", "FAILED", "RUNNING"), publishedStatuses);
     }
 }

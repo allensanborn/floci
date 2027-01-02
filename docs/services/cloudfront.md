@@ -437,6 +437,9 @@ These operations store what they are given and return it, so code that manages t
   `ListDistributions` returns `<DistributionList>`), with list contents represented by
   `<Quantity>N</Quantity><Items>...</Items>`.
 - OAI `CallerReference` uniqueness is enforced — duplicate `CallerReference` values return `CloudFrontOriginAccessIdentityAlreadyExists` (409).
+- A custom cache policy's `Name` is unique per account: `CreateCachePolicy`, and an `UpdateCachePolicy`
+  that renames a policy, return `CachePolicyAlreadyExists` (409) for a name another custom cache policy
+  has.
 - CNAME aliases are globally unique. `AssociateAlias` atomically transfers an alias from its current
   owner to the target distribution, except a domain a distribution tenant holds, which is refused
   with `CNAMEAlreadyExists`. Exact aliases take precedence over the most-specific matching

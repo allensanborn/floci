@@ -1,5 +1,6 @@
 package io.floci.aws.services.s3;
 
+import io.floci.aws.testing.AccessKeyUploads;
 import io.quarkus.test.junit.QuarkusTest;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
@@ -11,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
@@ -149,6 +151,73 @@ class PreSignedUrlAccountResolutionIntegrationTest {
         .then()
             .statusCode(200)
             .body(equalTo(BODY));
+    }
+
+    @Test
+    @Order(5)
+    void browserPostResolvesAccountFromFormCredential() {
+        String key = "posted-object.txt";
+
+        AccessKeyUploads.postUpload(BUCKET, key, ACCOUNT_1, "secret")
+        .then()
+            .statusCode(204);
+
+        given()
+            .header("Authorization", AUTH_ACCOUNT_1)
+        .when()
+            .get("/" + BUCKET + "/" + key)
+        .then()
+            .statusCode(200)
+            .body(equalTo("uploaded through a POST form"));
+
+        given()
+            .header("Authorization", AUTH_ACCOUNT_1)
+        .when()
+            .delete("/" + BUCKET + "/" + key)
+        .then()
+            .statusCode(204);
+    }
+
+    @Test
+    @Order(6)
+    void browserPostFromAnotherAccountDoesNotReachTheBucket() {
+        AccessKeyUploads.postUpload(BUCKET, "other-account.txt", ACCOUNT_2, "secret")
+        .then()
+            .statusCode(404)
+            .body(containsString("NoSuchBucket"));
+    }
+
+    @Test
+    @Order(7)
+    void browserPostNamingTwoCredentialsUsesOneAccountForTheBucketAndTheOwner() {
+        String bucket = "two-credentials-form-bucket";
+        String key = "posted-object.txt";
+        for (String authorization : List.of(AUTH_ACCOUNT_1, AUTH_ACCOUNT_2)) {
+            given().header("Authorization", authorization).put("/" + bucket).then().statusCode(200);
+        }
+
+        String amzDate = AMZ_DATE_FMT.format(Instant.now());
+        String scope = "/" + amzDate.substring(0, 8) + "/us-east-1/s3/aws4_request";
+        given()
+            .multiPart("key", key)
+            .multiPart("x-amz-algorithm", "AWS4-HMAC-SHA256")
+            .multiPart("x-amz-credential", ACCOUNT_1 + scope)
+            .multiPart("X-Amz-Credential", ACCOUNT_2 + scope)
+            .multiPart("x-amz-date", amzDate)
+            .multiPart("file", key, BODY.getBytes(StandardCharsets.UTF_8), "text/plain")
+        .when()
+            .post("/" + bucket)
+        .then()
+            .statusCode(204);
+
+        given().header("Authorization", AUTH_ACCOUNT_1).get("/" + bucket + "/" + key).then().statusCode(404);
+        given().header("Authorization", AUTH_ACCOUNT_2).get("/" + bucket + "/" + key).then().statusCode(200)
+            .body(equalTo(BODY));
+
+        given().header("Authorization", AUTH_ACCOUNT_2).delete("/" + bucket + "/" + key).then().statusCode(204);
+        for (String authorization : List.of(AUTH_ACCOUNT_1, AUTH_ACCOUNT_2)) {
+            given().header("Authorization", authorization).delete("/" + bucket).then().statusCode(204);
+        }
     }
 
     @Test

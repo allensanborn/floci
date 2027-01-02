@@ -6,7 +6,6 @@ import io.floci.aws.core.common.AwsQueryLists;
 import io.floci.aws.core.common.AwsQueryResponse;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.SmithyValidationErrors;
-import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.services.cloudformation.model.ChangeSet;
 import io.floci.aws.services.cloudformation.model.Stack;
 import io.floci.aws.services.cloudformation.model.StackEvent;
@@ -90,14 +89,6 @@ public class CloudFormationQueryHandler {
     private String callerPrincipal() {
         return iamService.resolveCallerArns(requestContext.getAccessKeyId()).map(CallerArns::userOrRoleArn)
                 .orElse(null);
-    }
-
-    /**
-     * What IAM asks CloudFormation of the resources a request names, the stack or the stack set a name names, reading
-     * only: for a state machine's task, which has no HTTP request of its own.
-     */
-    public StoredResourceArns storedResourceArns() {
-        return new CloudFormationStoredResourceArns(cfnService, stackSetService);
     }
 
     public Response handle(String action, MultivaluedMap<String, String> params, String region) {

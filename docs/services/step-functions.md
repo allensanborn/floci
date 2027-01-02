@@ -22,12 +22,14 @@
 | `UpdateStateMachineAlias` | - |
 | `DeleteStateMachineAlias` | - |
 | `ValidateStateMachineDefinition` | Validate an ASL definition without creating a state machine |
+| `TestState` | Run one state by itself, with its work done or mocked |
 | `StartExecution` | Start a new execution |
 | `StartSyncExecution` | - |
 | `DescribeExecution` | Get execution status and output |
 | `DescribeStateMachineForExecution` | Get the definition, role and settings an execution started with |
 | `ListExecutions` | List executions for a state machine |
 | `StopExecution` | Stop a running execution |
+| `RedriveExecution` | Run an unsuccessful Standard execution again from the state it ended in |
 | `GetExecutionHistory` | Get the full event history of an execution |
 | `DescribeMapRun` | Get the item and execution counters of a distributed Map run |
 | `ListMapRuns` | List the Map runs an execution started, oldest first, paginated |
@@ -342,10 +344,63 @@ already exceed fails the run. A run that has ended is refused with `ValidationEx
 
 `ListMapRuns` answers in `stateMachineArn` the state machine the items run as, `<state machine>/<label>`.
 
+## Redriving executions
+
+`RedriveExecution` runs a Standard execution that failed, timed out or was stopped again, from the state it ended in. The
+execution keeps its ARN, start date, input, history, definition and role, and the results of the states it had
+finished. The history goes on after an `ExecutionRedriven` event, with no second `*StateEntered` event for the state it
+goes on in.
+
+- The state's retries, the `TimeoutSeconds` of the state and that of the state machine all start over.
+- A Parallel and an inline Map run only the branches and iterations that had not succeeded, each from its own last
+  state. A Parallel or Map that failed with `States.DataLimitExceeded` runs whole.
+- A Distributed Map redrives the same Map Run, over the same items, and records `MapRunRedriven`. Children that
+  succeeded do not run again. A `STANDARD` child goes on from the state it failed in, and an `EXPRESS` child starts
+  over. A run that failed with `States.Runtime` or `States.DataLimitExceeded`, or never started, is followed by a new
+  Map Run. One Map Run can be redriven 1,000 times.
+- `$$.Execution.RedriveCount` is `0` until the first redrive, and `$$.Execution.RedriveTime` is there after it.
+- A task token of the earlier attempt answers nothing once the execution is redriven.
+- A repeated `clientToken` within 15 minutes redrives nothing and answers with the first `redriveDate`. The last 10
+  tokens are kept.
+
+`DescribeExecution` reports `redriveCount`, `redriveDate`, `redriveStatus` and, when the execution cannot be redriven,
+`redriveStatusReason`. `ExecutionNotRedrivable` refuses an execution that is running or succeeded, whose state machine
+is deleted, whose history holds 24,999 events or more, that started more than a year ago or ended more than 14 days ago,
+and one recorded before Floci kept what a redrive goes on from. An Express execution is refused with `InvalidArn`.
+
+Under [IAM enforcement](#distributed-map-s3-calls-under-iam-enforcement), redriving `STANDARD` children needs
+`states:RedriveExecution` on them of the execution role.
+
+## Testing a state
+
+`TestState` runs one state and answers with its `output`, `nextState` and `status`: `SUCCEEDED`, `FAILED`, `RETRIABLE`
+when a retrier would run it again, or `CAUGHT_ERROR` when a catcher takes its error. The `definition` is the state by
+itself, or a whole state machine with `stateName` naming the state, one inside a Map or a Parallel included.
+
+- `inspectionLevel` `DEBUG` adds `inspectionData`, what each input and output field made of the data. `TRACE` adds the
+  request and the response of an HTTP Task. What the connection adds to that request is left out unless `revealSecrets`
+  is `true`.
+- `mock` gives the result or the error in place of the work, for a Task, a Map or a Parallel. A Map, a Parallel, an
+  activity, a `.sync` task and a `.waitForTaskToken` task are refused without one. A mocked Map shows its items, its
+  batches and its limits, and runs no iteration.
+- `mock.fieldValidationMode` checks a mocked Task result against the response of the API it calls: `STRICT`, the
+  default, also asks for the required fields, `PRESENT` only looks at the types, and `NONE` checks nothing. The check
+  covers the services Floci serves. It leaves out HTTP, API Gateway, EKS `call` and `runJob`, and
+  `.waitForTaskToken` tasks, and a `.sync` task whose polling call the guide's IAM policies do not give.
+- `stateConfiguration` says how often the retrier was used, which gives the backoff of the next retry, how many
+  iterations of a Map failed, and what its `ItemReader` reads.
+- `context` sets fields of the Context Object. It needs a `mock`.
+
+A Task without a mock needs a `roleArn` and calls the integrated service. With IAM enforcement on, it does so as that
+role, the caller needs `iam:PassRole` on it, and `revealSecrets` needs `states:RevealSecrets`. A test ends with
+`States.Timeout` after five minutes.
+
 ## Retry policies
 
 `Task`, `Parallel`, and `Map` states honor their `Retry` field. `ErrorEquals` matching
 follows AWS semantics, including the `States.ALL` and `States.TaskFailed` wildcards.
+`States.TaskFailed` does not take `States.Timeout`, `States.ExceedToleratedFailureThreshold` or
+`States.QueryEvaluationError`, which a retrier or a catcher has to name.
 `States.Runtime` is never retried. AWS defaults apply when fields are omitted
 (`MaxAttempts` 3, `IntervalSeconds` 1, `BackoffRate` 2.0), `MaxDelaySeconds` is honored,
 and each retrier keeps its own attempt counter. `Retry` is evaluated before `Catch`, and
@@ -885,37 +940,19 @@ as [messaging tasks](#messaging-tasks-under-iam-enforcement):
 | Resource | Action | Resource evaluated | Refused with |
 |---|---|---|---|
 | `arn:aws:states:::dynamodb:putItem`, `getItem`, `deleteItem`, `updateItem`, `scan` | `dynamodb:PutItem` and so on | The table `TableName` names | `DynamoDB.AccessDeniedException` |
-| `arn:aws:states:::aws-sdk:dynamodb:<api>` | See below | See below | `DynamoDb.AccessDeniedException` |
 | `arn:aws:states:::s3:putObject`, `arn:aws:states:::aws-sdk:s3:putObject` | `s3:PutObject` | `arn:<partition>:s3:::<bucket>/<key>` | `S3.AccessDeniedException` |
 | `arn:aws:states:::aws-sdk:rdsdata:executeStatement` | `rds-data:ExecuteStatement`, `secretsmanager:GetSecretValue` | `ResourceArn`, `SecretArn` | `RdsData.AccessDeniedException` |
 | `arn:aws:states:::aws-sdk:redshiftdata:<api>` | `redshift-data:<Action>` and what authenticates the call | See below | `RedshiftData.AccessDeniedException` |
 
-The `aws-sdk:dynamodb` form is checked as a direct DynamoDB request under enforcement is:
-
-- **Most APIs:** `dynamodb:<Api>` on the table, stream or other resource the request names, an ARN as
-  given, or on `*` when it names none, which includes a `putItem` with no `TableName`.
-- **`batchGetItem`, `batchWriteItem`:** the API's action on each table in `RequestItems`.
-- **`transactWriteItems`, `transactGetItems`:** no action of their own. Each item needs its own, one of
-  `dynamodb:PutItem`, `DeleteItem`, `UpdateItem`, `ConditionCheckItem` or `GetItem`, on its table, with
-  `dynamodb:EnclosingOperation` available to the policy. A table named by ARN counts for its name, as
-  execution reads it in the state machine's account.
-- **`listTables`:** its action on the Region's `table/*` collection.
-- **`createTable` with `Tags`:** `dynamodb:TagResource` on the table as well, and `dynamodb:CreateTable` with
-  each tag as `aws:RequestTag/<key>` and the keys as `aws:TagKeys`, beside its DynamoDB condition keys, as the
-  generated tag-on-create table gives a direct `CreateTable`.
-- **`executeStatement`:** `dynamodb:PartiQLSelect`, `PartiQLInsert`, `PartiQLUpdate` or `PartiQLDelete`,
-  by what the statement does. `batchExecuteStatement` and `executeTransaction` are checked under their
-  own names on each table a statement names, as a direct request is.
-
-Every permission is evaluated before the call, so one refused table in a batch or a transaction writes
-nothing.
+`aws-sdk:dynamodb` is one of the [other SDK actions](#aws-sdk-task-integrations), which their service authorizes. It is
+checked as a [direct request](dynamodb.md#iam-enforcement) and refused with `DynamoDb.DynamoDbException`.
 
 A call on the items of a table encrypted under a customer managed key, or of its index, also needs what DynamoDB asks
 AWS KMS for as the role, as a [direct request](dynamodb.md#iam-enforcement) does: `kms:Decrypt` on that key through
 DynamoDB, with the table's encryption context. It is the role the task's `Credentials` name that needs it, or else the
 execution role. A table under the AWS managed key needs nothing of the role's own. A key KMS no longer uses refuses the
-task whatever its role may do. Either refusal fails the task with the integration's `AccessDeniedException`, after its
-own permissions are allowed.
+task whatever its role may do. Either refusal fails the task with `DynamoDB.AccessDeniedException`, or with
+`DynamoDb.DynamoDbException` for an `aws-sdk:dynamodb` task, after its own permissions are allowed.
 
 An `aws-sdk:dynamodb` task starting an import, an export or a bulk put items operation calls DynamoDB as the same
 role, which is then the operation's caller: its reads and writes in Amazon S3, and what S3 asks AWS KMS for them, are
@@ -954,7 +991,7 @@ an allowed role unless `floci.services.s3.global-bucket-namespace` is on, and wi
 role's policy and the bucket's have to allow. A DynamoDB table named by an ARN of another account is
 refused, since no table policy can grant it here.
 
-`<prefix>.AccessDeniedException` is Floci's reading for these too and has not been verified against
+Where the table names `<prefix>.AccessDeniedException`, it is Floci's reading and has not been verified against
 AWS. A DynamoDB task's policies see the keys a direct request gives: `dynamodb:LeadingKeys` by the
 table's partition key, `dynamodb:Attributes`, `dynamodb:Select` and `dynamodb:ReturnValues`, and
 `dynamodb:EnclosingOperation` for a transaction's items. The other tasks here see only global condition keys.
@@ -1068,9 +1105,7 @@ type comes from the Service Authorization Reference:
 | Resource | Action | Resource evaluated | Refused with |
 |---|---|---|---|
 | `arn:aws:states:::aws-sdk:scheduler:createSchedule`, `updateSchedule`, `deleteSchedule` | `scheduler:CreateSchedule` and so on | As a direct request: `schedule/<GroupName>/<Name>`, Scheduler's `default` for a group left out | `Scheduler.AccessDeniedException` |
-| `arn:aws:states:::aws-sdk:cloudformation:<api>` | `cloudformation:<Action>` | See below | `CloudFormation.AccessDeniedException` |
 | `arn:aws:states:::http:invoke` | `states:InvokeHTTPEndpoint`, `events:RetrieveConnectionCredentials`, `secretsmanager:GetSecretValue`, `secretsmanager:DescribeSecret` | The state machine, the connection, the connection's secret | `States.Http.AccessDeniedException` |
-| `arn:aws:states:::aws-sdk:ec2:describeRegions` | `ec2:DescribeRegions` | `*` | `Ec2.AccessDeniedException` |
 | `arn:aws:states:::aws-sdk:lambda:listEventSourceMappings` | `lambda:ListEventSourceMappings` | `*` | `Lambda.AccessDeniedException` |
 | `arn:aws:states:::aws-sdk:lambda:updateEventSourceMapping` | `lambda:UpdateEventSourceMapping` | `event-source-mapping:<UUID>` | `Lambda.AccessDeniedException` |
 | `arn:aws:states:::aws-sdk:secretsmanager:describeSecret` | `secretsmanager:DescribeSecret` | As a direct `DescribeSecret`: the secret's stored ARN, suffix included, or `secret:<SecretId>-??????` for a name no secret goes by | `SecretsManager.AccessDeniedException` |
@@ -1079,26 +1114,8 @@ type comes from the Service Authorization Reference:
 | `arn:aws:states:::aws-sdk:sfn:describeMapRun` | `states:DescribeMapRun` | The Map Run | `Sfn.AccessDeniedException` |
 | `arn:aws:states:::states:startExecution`, with `.sync`, `.sync:2` or `.waitForTaskToken` | `states:StartExecution` | The child state machine | `StepFunctions.AccessDeniedException` |
 
-A CloudFormation action is evaluated as the same request made directly is, from the generated request resources:
-on the stack or stack set the request names, under the id CloudFormation holds for it, so a name and the id it
-stands for are one resource: `stack/<StackName>/<id>` and `stackset/<StackSetName>:<id>`. A stack or stack set
-CloudFormation does not hold has its id open, `stack/<StackName>/*` or `stackset/<StackSetName>:*`, and a stack
-id it does not hold is evaluated as given. A request naming its stack by no `StackName` (a change set by its ARN
-alone, a `describeStackResources` by `PhysicalResourceId` alone, a `describeStacks` or `getTemplateSummary` with
-none) is on `*`, as are `validateTemplate`, `listStacks`, `listExports`, `createStackSet`, `listStackSets`,
-`describeOrganizationsAccess` and `activateOrganizationsAccess`, which have no resource type. An API the handler
-does not serve is evaluated the same way, and the task then fails with `CloudFormation.CloudFormationException`.
-
-The roles and tags a Scheduler or CloudFormation API sends are checked from the same generated tables a direct
-request is. `createSchedule` and `updateSchedule` need `iam:PassRole` on their `Target`'s `RoleArn`, passed to
-`scheduler.amazonaws.com`. A stack operation needs it on the `RoleARN` it names, and `createStackSet` and
-`updateStackSet` on the administration role, the default `AWSCloudFormationStackSetAdministrationRole` of a
-self-managed StackSet naming none among them, each passed to `cloudformation.amazonaws.com`. The `Tags` of
-`createStack`, `updateStack`, `createChangeSet`, `createStackSet` and `updateStackSet` need
-`cloudformation:TagResource`, with `cloudformation:CreateAction` set to the operation, on the stack or stack set
-it acts on or the one it makes: the stack a `createStack` makes, `stack/<StackName>/*`, the stack set a
-`createStackSet` makes or the change set a `createChangeSet` makes. The operation
-itself is checked with each tag as `aws:RequestTag/<key>` and the keys as `aws:TagKeys`. A schedule takes no tags.
+`createSchedule` and `updateSchedule` need `iam:PassRole` on their `Target`'s `RoleArn`, passed to
+`scheduler.amazonaws.com`, as a direct request does.
 
 An HTTP Task needs what the Developer Guide lists: "Your state machine execution role must have the following
 permissions for an HTTP Task to call an HTTPS API", generated from the guide's list and its example policy, in that
@@ -1125,8 +1142,7 @@ token.
 A request naming nothing it can reach has only the role checks, and its service answers it: no `Name`, no
 `SecretId`, no `UUID`, no `ApiEndpoint`, a `StateMachineArn` or `MapRunArn` that is not one, or a token naming no
 task. A secret is evaluated as a direct `DescribeSecret` naming it is, from the generated request resources. An API
-Floci does not serve keeps its answer, whatever the role: it is "Unsupported", and the role is not checked, except a
-CloudFormation API, which is evaluated as above before the task fails with `CloudFormation.CloudFormationException`.
+Floci does not serve keeps its answer, whatever the role: it is "Unsupported", and the role is not checked.
 
 An activity task is not evaluated: the CDK's own task needs no permission for it, and the worker calling
 `GetActivityTask` is authorized by its own request. `Map`'s S3 calls are in
@@ -1167,8 +1183,9 @@ so all of them are evaluated first and a refusal of any leaves nothing in the bu
 
 The export writes each file in a single `PutObject`, so the rest of what the guide's policy for writing grants,
 `s3:GetObject`, `s3:ListMultipartUploadParts` and `s3:AbortMultipartUpload`, and the KMS actions for a bucket
-encrypted with a key, is generated from the page but not needed here. So are `states:DescribeExecution` on the
-children, which the policy for running a Map grants, and `states:RedriveExecution`, which a redrive's grants.
+encrypted with a key, is generated from the page but not needed here. So is `states:DescribeExecution` on the
+children, which the policy for running a Map grants. [Redriving](#redriving-executions) a Map Run needs what the guide's
+policy for it grants, `states:RedriveExecution` on the `STANDARD` children, and fails with `States.Runtime` without it.
 
 A request naming nothing it can reach has only the role checks, and is answered as it would be without them: no
 `Bucket` or `Key`, or a bucket S3 does not have once the role is allowed. The `ResultWriter` Region check comes after
@@ -1192,10 +1209,13 @@ there. `ActivityScheduled` has no such member, as in the AWS model.
 ## AWS SDK task integrations
 
 A resource of the form `arn:aws:states:::aws-sdk:<service>:<action>` calls the service's API and
-returns its response. Two conventions separate that result from the same API's wire response, and
-both are AWS's:
+returns its response. Three conventions separate the task from the same API's wire request and
+response, and all are AWS's:
 
-- **Field names are the SDK's**, so a `startDate` on the wire is a `StartDate` in the task result.
+- **Field names are the SDK's**, so a `startDate` on the wire is a `StartDate` in the task result. A DynamoDB
+  attribute is `Bool`, `Nul`, `Ss`, `Ns` or `Bs`, and `BOOL`, `NULL`, `SS`, `NS` or `BS` fails the execution.
+- **A blob is text, not Base64.** The DynamoDB attribute `{"B": "hi"}` holds the two bytes of `hi`, which the optimized
+  `dynamodb:putItem` writes as `{"B": "aGk="}`.
 - **A timestamp is an ISO-8601 string** such as `2026-08-28T20:34:59.712Z`, where the wire response
   carries epoch seconds.
 
@@ -1224,10 +1244,10 @@ the wire and the task fails with `Sfn.StateMachineDoesNotExistException`.
 | `arn:aws:states:::aws-sdk:scheduler:deleteSchedule` | `{}` | `Scheduler.ResourceNotFoundException` |
 | `arn:aws:states:::aws-sdk:sns:publish` | `{MessageId}` | `Sns.NotFoundException` when the topic does not exist |
 
-Every other action of a service Floci has works in the same way, such as `aws-sdk:kms:describeKey`,
-`aws-sdk:lambda:invoke`, `aws-sdk:s3:getObject`, `aws-sdk:iam:getRole` or `aws-sdk:eventbridgev2:putEvents`. Floci sends
-the request to its own endpoint as the task's role, so the service answers it as it answers a client. An action of
-another service, or one that
+Every other action of a service Floci has works in the same way, such as `aws-sdk:cloudformation:describeStacks`,
+`aws-sdk:kms:describeKey`, `aws-sdk:lambda:invoke`, `aws-sdk:s3:getObject`, `aws-sdk:iam:getRole` or
+`aws-sdk:eventbridgev2:putEvents`. Floci sends the request to its own endpoint as the task's role, so the service answers
+it as it answers a client. An action of another service, or one that
 [Step Functions does not support](https://docs.aws.amazon.com/step-functions/latest/dg/supported-services-awssdk.html),
 fails with `Unsupported resource`.
 
@@ -1244,18 +1264,6 @@ fails with `Unsupported resource`.
   `/hostedzone/Z1D633PJN98FT9`.
 - With [IAM enforcement](iam.md#resource-based-policies) on, the execution role has to trust Step Functions, and the
   service decides what the task's role may do, as for a client's request.
-
-An `aws-sdk:cloudformation` task gives its result and names its errors in the same way, such as
-`CloudFormation.CloudFormationException` for a stack that does not exist. Floci runs it without a request to its own
-endpoint, so it differs in these points:
-
-- Its `Parameters` or `Arguments` are not checked against the API. A text member such as `TemplateBody` takes text
-  only, and `listStacks` takes `StackStatusFilter` where AWS takes `StackStatusFilters`.
-- The `TimeoutSeconds` of its task does not cut the call.
-- Step Functions checks the role itself, see [Control tasks](#control-tasks-under-iam-enforcement). A refused call is
-  `CloudFormation.AccessDeniedException` where AWS gives `CloudFormation.CloudFormationException`.
-- An action that CloudFormation does not have fails with `CloudFormation.CloudFormationException`, not with
-  `Unsupported resource`.
 
 Callback tokens are owned by the execution account and region. Foreign-account callbacks return
 `AccessDeniedException`; callbacks sent to another region and unknown tokens return `InvalidToken`.
@@ -1596,9 +1604,11 @@ milliseconds, `stopDate` null while `RUNNING`), `input`, `inputDetails`, `output
   `output`, `error` and `cause`, with `inputDetails.included` (and `outputDetails.included` on `SUCCEEDED`) `false`.
   The guide: "Execution Input, Output, Error, and Cause will not be included for execution status change events for
   workflows that are encrypted using your customer managed AWS KMS key."
-- `FAILED` and `TIMED_OUT` report `redriveStatus` `REDRIVABLE` with the reason
-  `Execution is <status> and is redrivable`. Every other status reports `NOT_REDRIVABLE` with
-  `Execution is <status> and cannot be redriven`.
+- `FAILED`, `TIMED_OUT` and `ABORTED` report `redriveStatus` `REDRIVABLE` with the reason
+  `Execution is <status> and is redrivable`, unless the history has reached its limit. `RUNNING` and `SUCCEEDED`
+  report `NOT_REDRIVABLE` with `Execution is <status> and cannot be redriven`.
+- A redriven execution sends `RUNNING` again, with its new `redriveCount`, its `redriveDate` in epoch milliseconds and
+  its original `startDate`.
 - As on AWS, when the escaped `input` and escaped `output` together exceed 248 KiB, `input` is
   left out and `inputDetails.included` is `false`. When the escaped `output` alone exceeds
   248 KiB, `output` is left out and `outputDetails.included` is `false`.
@@ -1607,7 +1617,6 @@ milliseconds, `stopDate` null while `RUNNING`), `input`, `inputDetails`, `output
 Known differences from AWS:
 
 - Executions aborted by the startup sweep described above emit no `ABORTED` event.
-- Floci does not implement redrive, so `redriveCount` is always `0` and `redriveDate` is null.
 
 ## Partitions
 

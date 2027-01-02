@@ -4,10 +4,8 @@ import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.CustomResourceLiveness;
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.core.common.ServiceRegistry;
-import io.floci.aws.services.cloudformation.CloudFormationQueryHandler;
 import io.floci.aws.services.dynamodb.DynamoDbFacade;
 import io.floci.aws.services.dynamodb.DynamoDbJsonHandler;
-import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ecs.EcsJsonHandler;
 import io.floci.aws.services.ecs.EcsService;
 import io.floci.aws.services.eventbridge.EventBridgeHandler;
@@ -99,8 +97,6 @@ final class AslExecutorFixture {
         private DynamoDbJsonHandler dynamoDbJsonHandler = mock(DynamoDbJsonHandler.class);
         private SqsJsonHandler sqsJsonHandler = mock(SqsJsonHandler.class);
         private SnsJsonHandler snsJsonHandler = mock(SnsJsonHandler.class);
-        private CloudFormationQueryHandler cloudFormationHandler = mock(CloudFormationQueryHandler.class);
-        private Ec2Service ec2Service = mock(Ec2Service.class);
         private S3Service s3Service = mock(S3Service.class);
         private EcsService ecsService = mock(EcsService.class);
         private EcsJsonHandler ecsJsonHandler = mock(EcsJsonHandler.class);
@@ -166,16 +162,6 @@ final class AslExecutorFixture {
 
         Builder snsJsonHandler(SnsJsonHandler snsJsonHandler) {
             this.snsJsonHandler = snsJsonHandler;
-            return this;
-        }
-
-        Builder cloudFormationHandler(CloudFormationQueryHandler cloudFormationHandler) {
-            this.cloudFormationHandler = cloudFormationHandler;
-            return this;
-        }
-
-        Builder ec2Service(Ec2Service ec2Service) {
-            this.ec2Service = ec2Service;
             return this;
         }
 
@@ -326,8 +312,8 @@ final class AslExecutorFixture {
             }
             return new AslExecutor(lambdaExecutor,
                     targetResolver != null ? targetResolver : new LambdaTargetResolver(functionStore, null),
-                    dynamoDb, dynamoDbJsonHandler, sqsJsonHandler, snsJsonHandler, cloudFormationHandler,
-                    ec2Service, s3Service, ecsService, ecsJsonHandler, eventBridgeHandler,
+                    dynamoDb, dynamoDbJsonHandler, sqsJsonHandler, snsJsonHandler,
+                    s3Service, ecsService, ecsJsonHandler, eventBridgeHandler,
                     schedulerService, schedulerController, rdsDataService, objectMapper,
                     jsonataEvaluator != null ? jsonataEvaluator : new JsonataEvaluator(objectMapper),
                     sfnService, config, vertx, customResourceLiveness, clock, sleeper, maxWaitSeconds,

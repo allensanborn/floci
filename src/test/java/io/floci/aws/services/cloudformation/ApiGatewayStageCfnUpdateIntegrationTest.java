@@ -71,6 +71,31 @@ class ApiGatewayStageCfnUpdateIntegrationTest {
     }
 
     @Test
+    void anInPlaceUpdateToADeploymentOfAnotherApiRollsBackAndKeepsTheStage() {
+        String stack = "apigw-cfn-stage-missing-deployment-it";
+        CloudFormationClient cf = AwsTestClients.create(CloudFormationClient.builder(), "test", Region.US_EAST_1);
+        try {
+            String[] api = outsideApi("stage-deployment");
+            String otherDeployment = outsideApi("stage-deployment-other")[1];
+            CfnStackWaits.createStack(cf, stack, outside(api, "prod", "", "\"Description\":\"old\",", ""),
+                    "CREATE_COMPLETE");
+
+            CfnStackWaits.updateStack(cf, stack, outside(new String[] {api[0], otherDeployment}, "prod", "",
+                    "\"Description\":\"new\",", ""), "UPDATE_ROLLBACK_COMPLETE");
+
+            assertEquals("Deployment id does not exist", CfnStackWaits.failedResourceReason(stack));
+            given().when().get("/restapis/" + api[0] + "/stages/prod").then().statusCode(200)
+                    .body("deploymentId", equalTo(api[1])).body("description", equalTo("old"));
+        } finally {
+            try {
+                CfnStackWaits.deleteStack(cf, stack);
+            } finally {
+                cf.close();
+            }
+        }
+    }
+
+    @Test
     void aChangedStageNameOrRestApiIdMovesTheStageAndDeleteRemovesIt() {
         String stack = "apigw-cfn-stage-replace-it";
         CloudFormationClient cf = AwsTestClients.create(CloudFormationClient.builder(), "test", Region.US_EAST_1);

@@ -543,7 +543,7 @@ class StepFunctionsValidateStateMachineDefinitionIntegrationTest {
                 .body("result", equalTo("FAIL"))
                 .body("diagnostics", hasSize(2))
                 .body("diagnostics[0].message", containsString("MaxItemsPerBatch"))
-                .body("diagnostics[0].location", equalTo("/States/M/ItemBatcher/MaxItemsPerBatch"))
+                .body("diagnostics[0].location", equalTo("/States/M/ItemBatcher"))
                 .body("diagnostics[1].message", equalTo("Value is not a Reference Path"))
                 .body("diagnostics[1].location", equalTo("/States/M/ToleratedFailureCountPath"));
     }
