@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -1145,6 +1146,7 @@ class RdsCfnProvisionerTest {
 
         assertEquals(SNAPSHOT_ARN, r.getPhysicalId());
         assertEquals(SNAPSHOT_ARN, r.getAttributes().get("DBClusterSnapshotArn"));
+        assertTrue(r.getAttributes().containsKey(RdsCfnProvisioner.TAG_KEYS_ATTR));
         verify(rdsService).createDbClusterSnapshot("snap1", "c1", Map.of("k", "v"), "us-east-1");
     }
 
@@ -1166,10 +1168,43 @@ class RdsCfnProvisionerTest {
     }
 
     @Test
-    void deletesAStubbedClusterSnapshotByItsWholePhysicalId() {
+    void deleteLeavesAnUnrelatedSnapshotThatSharesAStubbedPhysicalId() {
         provisioner.delete("AWS::RDS::ClusterSnapshot", "Snap-0123abcd", "us-east-1");
 
-        verify(rdsService).deleteDbClusterSnapshot("Snap-0123abcd", "us-east-1");
+        verify(rdsService, never()).deleteDbClusterSnapshot(any(), any());
+    }
+
+    @Test
+    void deletesAClusterSnapshotWhoseIdentifierHoldsAColonByTheWholeIdentifier() {
+        String arn = AwsArnUtils.Arn.of("rds", "us-east-1", "000000000000", "cluster-snapshot:a:b").toString();
+
+        provisioner.delete("AWS::RDS::ClusterSnapshot", arn, "us-east-1");
+
+        verify(rdsService).deleteDbClusterSnapshot("a:b", "us-east-1");
+    }
+
+    @Test
+    void updatingAStubbedClusterSnapshotCreatesARealOne() {
+        when(rdsService.createDbClusterSnapshot(any(), any(), anyMap(), any())).thenReturn(snapshotWithArn());
+
+        StackResource r = provisionExisting("Snap", "AWS::RDS::ClusterSnapshot", """
+                {"DBClusterIdentifier":"c1","DBClusterSnapshotIdentifier":"snap1"}
+                """, "us-east-1", "Snap-0123abcd", Map.of());
+
+        assertEquals(SNAPSHOT_ARN, r.getPhysicalId());
+        verify(rdsService, never()).listTagsForResource(any(), any());
+        verify(rdsService).createDbClusterSnapshot("snap1", "c1", Map.of(), "us-east-1");
+    }
+
+    @Test
+    void clusterSnapshotUpdateLeavesATagAddedOutsideTheStack() {
+        when(rdsService.listTagsForResource(SNAPSHOT_ARN, "us-east-1")).thenReturn(Map.of("outside", "x"));
+
+        provisionExisting("Snap", "AWS::RDS::ClusterSnapshot", """
+                {"DBClusterIdentifier":"c1","DBClusterSnapshotIdentifier":"snap1"}
+                """, "us-east-1", SNAPSHOT_ARN, Map.of("DBClusterSnapshotArn", SNAPSHOT_ARN));
+
+        verify(rdsService, never()).removeTagsFromResource(any(), any(), any());
     }
 
     @Test
@@ -2063,17 +2098,39 @@ class RdsCfnProvisionerTest {
     }
 
     @Test
-    void updateStackRefusesANonBooleanPreviousManagedPasswordFlag() {
+    void updateStackReadsAMalformedPreviousManagedPasswordFlagAsAbsent() {
+        // an earlier release ignored the property, so the stack can still be corrected to a valid value
         when(rdsService.getDbCluster("mycluster", "us-east-1")).thenReturn(mock(DbCluster.class));
         String base = "\"DBClusterIdentifier\":\"mycluster\",\"Engine\":\"aurora-postgresql\"";
 
-        StackResource r = provisioner.provision("Cluster", "AWS::RDS::DBCluster", props("{" + base + "}"),
+        provisioner.provision("Cluster", "AWS::RDS::DBCluster",
+                props("{" + base + ",\"ManageMasterUserPassword\":\"true\"}"),
                 engine(), "us-east-1", "000000000000", "my-stack", "mycluster", Map.of(), event -> { },
                 props("{" + base + ",\"ManageMasterUserPassword\":\"yes\"}"));
 
-        assertEquals("CREATE_FAILED", r.getStatus());
-        assertTrue(r.getStatusReason().contains("ManageMasterUserPassword must be a boolean"), r.getStatusReason());
-        verify(rdsService, never()).modifyDbCluster(any(), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(rdsService).modifyDbCluster(any(), any(), any(), any(), any(), any(), eq(Boolean.TRUE), any(), any());
+    }
+
+    @Test
+    void aModifyThatFailsAfterAttachingTheManagedSecretLeavesTheRollbackPending() {
+        AtomicBoolean modified = new AtomicBoolean();
+        DbCluster before = mock(DbCluster.class);
+        DbCluster after = mock(DbCluster.class);
+        when(after.getMasterUserSecretArn()).thenReturn("arn:secret");
+        when(rdsService.getDbCluster("mycluster", "us-east-1")).thenAnswer(i -> modified.get() ? after : before);
+        when(rdsService.modifyDbCluster(eq("mycluster"), any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(i -> {
+                    modified.set(true);
+                    throw new AwsException("InternalFailure", "failed after the secret was attached", 500);
+                });
+        String base = "\"DBClusterIdentifier\":\"mycluster\",\"Engine\":\"aurora-postgresql\"";
+
+        StackResource attempted = provisioner.provision("Cluster", "AWS::RDS::DBCluster",
+                props("{" + base + ",\"ManageMasterUserPassword\":true}"),
+                engine(), "us-east-1", "000000000000", "my-stack", "mycluster", Map.of(), event -> { },
+                props("{" + base + "}"), null, null, engine(), null);
+
+        assertTrue(attempted.getAttributes().containsKey(CfnRollback.UPDATE_ROLLBACK_FAILURE_ATTR));
     }
 
     @Test

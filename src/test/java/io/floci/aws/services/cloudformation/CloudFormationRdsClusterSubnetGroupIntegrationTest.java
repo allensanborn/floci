@@ -55,6 +55,9 @@ class CloudFormationRdsClusterSubnetGroupIntegrationTest {
             assertEquals(vpc, group.getString("**.find { it.name() == 'DBSubnetGroup' }.VpcId"));
         } finally {
             CfnStackWaits.deleteStack(stackName, CFN_AUTH);
+            ec2Query("DeleteSubnet").formParam("SubnetId", subnetA).when().post("/");
+            ec2Query("DeleteSubnet").formParam("SubnetId", subnetB).when().post("/");
+            ec2Query("DeleteVpc").formParam("VpcId", vpc).when().post("/");
         }
     }
 

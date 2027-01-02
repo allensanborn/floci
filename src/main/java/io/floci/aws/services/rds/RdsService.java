@@ -3933,8 +3933,11 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
             throw new AwsException("InvalidParameterValue", "DBClusterSnapshotIdentifier is required.", 400);
         }
         return Optional.ofNullable(findClusterSnapshotForScope(accountId, region, snapshotId))
-                .orElseThrow(() -> new AwsException("DBClusterSnapshotNotFoundFault",
-                        "DBClusterSnapshot not found: " + snapshotId, 404));
+                .orElseThrow(() -> clusterSnapshotNotFound(snapshotId));
+    }
+
+    private static AwsException clusterSnapshotNotFound(String snapshotId) {
+        return new AwsException("DBClusterSnapshotNotFoundFault", "DBClusterSnapshot not found: " + snapshotId, 404);
     }
 
     private static void requireClusterSnapshotAvailable(DbClusterSnapshot snapshot, String operation) {
@@ -4032,8 +4035,7 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
         String snapshotId = resource.substring(resource.indexOf(':') + 1);
         if (clusterSnapshot) {
             if (!ours) {
-                throw new AwsException("DBClusterSnapshotNotFoundFault",
-                        "DBClusterSnapshot not found: " + snapshotId, 404);
+                throw clusterSnapshotNotFound(snapshotId);
             }
             DbClusterSnapshot snapshot = requireClusterSnapshot(accountId, effectiveRegion, snapshotId);
             requireExportable(snapshot.getStatus(), snapshot.getEngine(), sourceArn);

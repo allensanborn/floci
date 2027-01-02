@@ -203,11 +203,15 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                     () -> rdsService.deleteDbInstance(physicalId, region), "DBInstanceNotFound");
             case "AWS::RDS::DBCluster" -> CfnDeletes.safeDelete("DB cluster", physicalId,
                     () -> rdsService.deleteDbCluster(physicalId, region), "DBClusterNotFoundFault");
-            // Ref is the snapshot ARN; the identifier is its last segment.
-            case "AWS::RDS::ClusterSnapshot" -> CfnDeletes.safeDelete("DB cluster snapshot", physicalId,
-                    () -> rdsService.deleteDbClusterSnapshot(
-                            clusterSnapshotId(physicalId), region),
-                    "DBClusterSnapshotNotFoundFault");
+            // Ref is the snapshot ARN. A stack persisted before the provisioner holds the stub's bare
+            // id, which names nothing this stack created, so that is left alone.
+            case "AWS::RDS::ClusterSnapshot" -> {
+                if (AwsArnUtils.isArn(physicalId)) {
+                    CfnDeletes.safeDelete("DB cluster snapshot", physicalId,
+                            () -> rdsService.deleteDbClusterSnapshot(clusterSnapshotId(physicalId), region),
+                            "DBClusterSnapshotNotFoundFault");
+                }
+            }
             case "AWS::RDS::DBProxy" -> deleteDbProxySafe(physicalId, region);
             case "AWS::RDS::DBProxyTargetGroup" -> clearDbProxyTargetGroupSafe(physicalId, region);
             case "AWS::RDS::DBSubnetGroup" -> rdsService.deleteDbSubnetGroup(physicalId, region);
@@ -396,9 +400,9 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         return true;
     }
 
-    /** The snapshot id of a Ref; a stack persisted before the provisioner holds the stub's bare id. */
+    /** The snapshot id of a Ref: all of the ARN's resource after {@code cluster-snapshot:}, colons and slashes kept. */
     private static String clusterSnapshotId(String physicalId) {
-        return AwsArnUtils.isArn(physicalId) ? AwsArnUtils.parse(physicalId).resourceId() : physicalId;
+        return AwsArnUtils.parse(physicalId).resourceAfterType();
     }
 
     private void provisionClusterSnapshot(StackResource r, JsonNode props, CloudFormationTemplateEngine engine,
@@ -407,20 +411,15 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         // Tags are writable and are brought to the template in place. A changed identifier replaces:
         // the new snapshot is taken from the new source and the old one goes once the update commits.
         Map<String, String> attributesBefore = Map.copyOf(r.getAttributes());
-        // No prior physical id (an update after a failed create): nothing to replace, just create.
-        boolean update = ctx.isUpdate();
+        // No prior physical id (an update after a failed create), or a bare stub id from a stack
+        // persisted before the provisioner: no snapshot to replace or tag, just create.
+        boolean update = ctx.isUpdate() && AwsArnUtils.isArn(ctx.priorPhysicalId());
         boolean replaces = update
                 && ctx.changes("AWS::RDS::ClusterSnapshot", props).requiresReplacement();
         Map<String, String> desired = parseCfnTags(props != null ? props.get("Tags") : null, engine);
         if (update && !replaces) {
-            Map<String, String> current = rdsService.listTagsForResource(ctx.priorPhysicalId(), region);
-            List<String> stale = ProvisionContext.staleTagKeys(current, desired);
-            if (!stale.isEmpty()) {
-                rdsService.removeTagsFromResource(ctx.priorPhysicalId(), stale, region);
-            }
-            if (!desired.isEmpty()) {
-                rdsService.addTagsToResource(ctx.priorPhysicalId(), desired, region);
-            }
+            // only the keys the stack declared are removed; a tag added outside it stays
+            applyTags(r, desired, ctx, false, ctx.priorPhysicalId(), () -> { });
         } else {
             String snapshotId = resolveOptional(props, "DBClusterSnapshotIdentifier", engine);
             if (replaces && clusterSnapshotId(ctx.priorPhysicalId()).equals(snapshotId)) {
@@ -430,6 +429,7 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
                     snapshotId, resolveOptional(props, "DBClusterIdentifier", engine), desired, region);
             r.setPhysicalId(snapshot.getDbClusterSnapshotArn());
             r.getAttributes().put("DBClusterSnapshotArn", snapshot.getDbClusterSnapshotArn());
+            Ec2Tags.recordKeys(r, TAG_KEYS_ATTR, desired);
         }
         ReplacementCleanup.record(r, ctx, attributesBefore, replaces);
     }
@@ -1095,12 +1095,12 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
         RoleReconcile roleChanges = new RoleReconcile(null, new ArrayList<>(), new ArrayList<>());
         // the record cannot put a managed-password change back, so a rollback must not claim to have
         boolean managedPasswordChanged = false;
+        // read before the call: the cluster object may be the one it modifies
+        String secretBefore = cluster == null ? null : cluster.getMasterUserSecretArn();
+        String secretKeyBefore = cluster == null ? null : cluster.getMasterUserSecretKmsKeyId();
         try {
             if (cluster != null) {
                 Boolean manageChange = manageMasterUserPasswordChange(props, ctx);
-                // read before the call: the cluster object may be the one it modifies
-                String secretBefore = cluster.getMasterUserSecretArn();
-                String secretKeyBefore = cluster.getMasterUserSecretKmsKeyId();
                 cluster = rdsService.modifyDbCluster(
                         id,
                         resolveDynamicReferences(resolveOptionalWithoutDynamicReferences(props, "MasterUserPassword", engine), region, true),
@@ -1170,6 +1170,9 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
             }
         } catch (RuntimeException e) {
             if (!created) {
+                // the modify may have changed the secret before a later step threw, so read it back
+                managedPasswordChanged = managedPasswordChanged
+                        || managedSecretChanged(id, region, secretBefore, secretKeyBefore);
                 restoreFailedClusterUpdate(r, stateBefore, ctx, region, id, roleChanges, managedPasswordChanged, e);
             }
             throw e;
@@ -1894,13 +1897,30 @@ public class RdsCfnProvisioner implements CfnResourceProvisioner {
      */
     private Boolean manageMasterUserPasswordChange(JsonNode props, ProvisionContext ctx) {
         Boolean desired = ctx.resolveOptionalBoolean(props, "ManageMasterUserPassword");
-        Boolean previous = ProvisionContext.resolveOptionalBoolean(
-                ctx.priorProperties(), "ManageMasterUserPassword", ctx.priorEngine());
+        Boolean previous;
+        try {
+            previous = ProvisionContext.resolveOptionalBoolean(
+                    ctx.priorProperties(), "ManageMasterUserPassword", ctx.priorEngine());
+        } catch (AwsException e) {
+            // an earlier release ignored the property, so a value it accepted may be malformed: read as absent
+            previous = null;
+        }
         if (Boolean.TRUE.equals(desired)) {
             return Boolean.TRUE;
         }
         boolean turnsOff = desired == null ? Boolean.TRUE.equals(previous) : !Boolean.FALSE.equals(previous);
         return turnsOff ? Boolean.FALSE : null;
+    }
+
+    /** Whether the live cluster's managed secret differs from {@code secretBefore}; true when it cannot be read. */
+    private boolean managedSecretChanged(String id, String region, String secretBefore, String keyBefore) {
+        try {
+            DbCluster live = rdsService.getDbCluster(id, region);
+            return !Objects.equals(secretBefore, live.getMasterUserSecretArn())
+                    || !Objects.equals(keyBefore, live.getMasterUserSecretKmsKeyId());
+        } catch (RuntimeException unreadable) {
+            return true;
+        }
     }
 
     /** The {@code MasterUserSecret.KmsKeyId} property, which is where the template names the secret's key. */
