@@ -1,5 +1,6 @@
 package io.floci.aws.services.lambda;
 
+import io.floci.aws.config.EmulatorConfig;
 import io.floci.core.lifecycle.ShutdownHook;
 import io.floci.core.lifecycle.ShutdownOrder;
 import io.floci.core.lifecycle.StartupHook;
@@ -16,10 +17,12 @@ import jakarta.inject.Inject;
 @ApplicationScoped
 public class KinesisEventSourcePollerLifecycleHook implements StartupHook, ShutdownHook {
 
+    private final EmulatorConfig config;
     private final KinesisEventSourcePoller kinesisPoller;
 
     @Inject
-    public KinesisEventSourcePollerLifecycleHook(KinesisEventSourcePoller kinesisPoller) {
+    public KinesisEventSourcePollerLifecycleHook(EmulatorConfig config, KinesisEventSourcePoller kinesisPoller) {
+        this.config = config;
         this.kinesisPoller = kinesisPoller;
     }
 
@@ -35,7 +38,10 @@ public class KinesisEventSourcePollerLifecycleHook implements StartupHook, Shutd
 
     @Override
     public void onStartup() {
-        kinesisPoller.startPersistedPollers();
+        // A disabled Lambda polls for no stored mapping: an invocation would start a function container.
+        if (config.services().lambda().enabled()) {
+            kinesisPoller.startPersistedPollers();
+        }
     }
 
     @Override

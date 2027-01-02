@@ -87,6 +87,7 @@ class VpcNetworkManagerTest {
         when(config.port()).thenReturn(4650);
         when(config.defaultAccountId()).thenReturn(ACCOUNT);
         when(config.services().ec2().mock()).thenReturn(false);
+        when(config.services().ec2().enabled()).thenReturn(true);
         when(config.services().ec2().vpcNetworks().enabled()).thenReturn(true);
         when(config.services().ec2().vpcNetworks().fallbackPool()).thenReturn("10.240.0.0/12");
         when(config.services().ec2().vpcNetworks().fallbackPrefixLength()).thenReturn(16);
@@ -957,6 +958,23 @@ class VpcNetworkManagerTest {
         assertEquals("10.0.2.0/24", manager.effectiveSubnetCidr(ACCOUNT, REGION, "subnet-b").orElseThrow());
         // Same VPC, so the same Docker network: subnets inside a VPC route to each other in AWS.
         assertEquals(manager.networkNameFor(ACCOUNT, REGION, "vpc-1"), manager.networkNameFor(ACCOUNT, REGION, "vpc-1"));
+    }
+
+    @Test
+    void aDisabledEc2KeepsTheRangeOfTheNetworkItsInstancesWereLeftOn() {
+        // The declared range was taken when the network was made and is free again now.
+        when(config.services().ec2().enabled()).thenReturn(false);
+        manager.declareVpc(ACCOUNT, REGION, "vpc-1", "10.0.0.0/16");
+        String name = manager.networkName(ACCOUNT, REGION, "vpc-1");
+        existingNetwork(name, "10.240.0.0/16", ourLabels("vpc-1", "4650"));
+        manager.declareSubnet(ACCOUNT, REGION, "vpc-1", "subnet-a", "10.0.1.0/24");
+
+        String address = manager.allocatePrivateIp(ACCOUNT, REGION, "subnet-a").orElseThrow();
+        manager.attach(ACCOUNT, REGION, "vpc-1", "subnet-a", "container-1", address);
+
+        assertTrue(address.startsWith("10.240."), address);
+        assertTrue(manager.isSubstituted(ACCOUNT, REGION, "vpc-1"));
+        assertEquals(List.of(), removedNetworks);
     }
 
     // ─── The three substitution triggers ─────────────────────────────────────

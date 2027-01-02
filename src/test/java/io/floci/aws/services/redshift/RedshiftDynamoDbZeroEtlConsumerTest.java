@@ -26,6 +26,8 @@ import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import tools.jackson.databind.JsonNode;
@@ -35,6 +37,7 @@ import tools.jackson.databind.node.ObjectNode;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -379,6 +382,33 @@ class RedshiftDynamoDbZeroEtlConsumerTest {
         when(redshiftService.listDynamoDbZeroEtlIntegrations()).thenReturn(List.of(integration));
         new RedshiftDynamoDbZeroEtlConsumer(new FakeStreamReader(lifetime), dynamoDb, redshiftService,
                 mock(RedshiftZeroEtlWriter.class)).startPersistedIntegrations();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false,true,false", "false,true,false,true", "false,false,false,false", "true,true,true,true"})
+    void startupStartsTheIntegrationsWhoseTargetServiceIsEnabled(boolean redshift, boolean serverless,
+                                                                 boolean clusterPolls, boolean namespacePolls) {
+        EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        when(config.services().redshift().enabled()).thenReturn(redshift);
+        when(config.services().redshift().pollIntervalMs()).thenReturn(1000L);
+        when(config.services().redshiftServerless().enabled()).thenReturn(serverless);
+        Integration toCluster = streamingIntegration();
+        toCluster.setShardSequenceNumbers(new HashMap<>(Map.of(SHARD_ID, "s9")));
+        Integration toNamespace = streamingIntegration();
+        toNamespace.setIntegrationArn("arn:aws:redshift:us-east-1:111111111111:integration:two");
+        toNamespace.setTargetArn("arn:aws:redshift-serverless:us-east-1:111111111111:namespace/one");
+        toNamespace.setShardSequenceNumbers(new HashMap<>(Map.of(SHARD_ID, "s9")));
+        RedshiftService redshiftService = mock(RedshiftService.class);
+        when(redshiftService.listDynamoDbZeroEtlIntegrations()).thenReturn(List.of(toCluster, toNamespace));
+        Vertx vertx = mock(Vertx.class);
+
+        new RedshiftDynamoDbZeroEtlConsumer(vertx, new FakeStreamReader(CheckpointLifetime.PROCESS), dynamoDb,
+                redshiftService, mock(RedshiftZeroEtlWriter.class), MAPPER, config).startPersistedIntegrations();
+
+        // One left alone keeps its stream progress too.
+        assertEquals(clusterPolls, toCluster.getShardSequenceNumbers().isEmpty());
+        assertEquals(namespacePolls, toNamespace.getShardSequenceNumbers().isEmpty());
+        verify(vertx, times((clusterPolls ? 1 : 0) + (namespacePolls ? 1 : 0))).setPeriodic(anyLong(), any());
     }
 
     private static DynamoDbStreamReader.Record streamRecord(String sequenceNumber) {

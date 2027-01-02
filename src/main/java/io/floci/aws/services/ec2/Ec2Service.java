@@ -216,6 +216,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     private static final String EKS_PRINCIPAL = ServicePrincipals.of("eks");
     /** Whether the coming teardown is the process shutdown, not a reset or nuke ({@link #beginShutdown}). */
     private final AtomicBoolean shuttingDown = new AtomicBoolean();
+    /** With EC2 disabled, the launches an earlier Floci left running, whose containers a shutdown leaves running. */
+    private volatile Set<Launch> leftRunning = Set.of();
 
     /** How long a terminated instance stays listed, as EC2 keeps one visible for about an hour. */
     static final Duration TERMINATED_INSTANCE_RETENTION = Duration.ofHours(1);
@@ -1676,6 +1678,15 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         }
         stampUntimedTerminatedRecords();
         giveStoredVolumesTheirBaseline();
+        if (!config.services().ec2().enabled()) {
+            // A disabled EC2 leaves what an earlier Floci left in Docker alone, its EBS data copies included. Other
+            // services still launch instances and take addresses in the stored VPCs through this bean.
+            leftRunning = runningLaunches();
+            if (vpcNetworkManager != null && vpcNetworkManager.enabled()) {
+                declareStoredVpcs();
+            }
+            return;
+        }
         settleInterruptedEbsDataCopies();
         if (config.services().ec2().mock()) {
             return;
@@ -2229,6 +2240,11 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         }
         vpcNetworkManager.reconcileOrphans((region, vpcId) ->
                 declaringAccounts.getOrDefault(key(region, vpcId), Set.of()));
+        declareStoredVpcs();
+    }
+
+    /** Gives the network manager the plan of every stored VPC and subnet, and the addresses stored instances hold. */
+    private void declareStoredVpcs() {
         // declareVpc is first-wins on overlapping CIDRs, so declare in a stable order, default account first.
         List<AccountAwareStorageBackend.AccountEntry<Vpc>> restoredVpcs = new ArrayList<>(entriesOfEveryAccount(vpcs));
         restoredVpcs.sort(Comparator
@@ -8055,6 +8071,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      * {@code eks.amazonaws.com}) keeps running when EKS keeps its clusters running on shutdown: it is one of a
      * cluster's nodes, and stopping it would leave the cluster, which goes on, with a node NotReady. A restart adopts
      * it as it does any instance still running. A reset or nuke, which deletes the records, stops it with the rest.
+     * With EC2 disabled, the process shutdown also leaves the instances an earlier Floci left running; one launched
+     * or started again since, as Auto Scaling does, is stopped.
      */
     @Override
     public void stopManagedContainers() {
@@ -8069,8 +8087,11 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         }
         for (AccountAwareStorageBackend.AccountEntry<Instance> entry : entriesOfEveryAccount(instances)) {
             Instance inst = entry.value();
-            if (inst == null || inst.getDockerContainerId() == null
-                    || inst.getState() == null || !"running".equals(inst.getState().getName())) {
+            if (inst == null || inst.getDockerContainerId() == null || inst.getState() == null
+                    || !("running".equals(inst.getState().getName()) || resetsUnsettled(inst))) {
+                continue;
+            }
+            if (shuttingDown.get() && leftRunning.contains(Launch.of(inst))) {
                 continue;
             }
             if (shuttingDown.get() && managedBy(inst, EKS_PRINCIPAL) && config.services().eks().keepRunningOnShutdown()) {
@@ -8094,6 +8115,29 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             }
             reportAttachedVolumesForShutdown();
         }
+    }
+
+    /**
+     * Whether a reset finds the instance mid-transition with EC2 disabled, which settles none at startup: its container
+     * may still run, and no record would name it once the reset is done.
+     */
+    private boolean resetsUnsettled(Instance instance) {
+        return !shuttingDown.get() && !config.services().ec2().enabled()
+                && Set.of("pending", "stopping", "shutting-down").contains(instance.getState().getName());
+    }
+
+    /** One launch of an instance's container: a stop and start keep the container's ID and move the launch time. */
+    private record Launch(String containerId, Instant launchTime) {
+        static Launch of(Instance instance) {
+            return new Launch(instance.getDockerContainerId(), instance.getLaunchTime());
+        }
+    }
+
+    private Set<Launch> runningLaunches() {
+        return entriesOfEveryAccount(instances).stream().map(AccountAwareStorageBackend.AccountEntry::value)
+                .filter(instance -> instance != null && instance.getDockerContainerId() != null
+                        && instance.getState() != null && "running".equals(instance.getState().getName()))
+                .map(Launch::of).collect(Collectors.toUnmodifiableSet());
     }
 
     /** Tells the volume manager which volumes and snapshots of its storage are this Floci's: those with a record. */

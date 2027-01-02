@@ -70,6 +70,7 @@ import io.floci.aws.services.opensearch.OpenSearchService;
 import io.floci.aws.services.opensearch.OpenSearchStartupHook;
 import io.floci.aws.services.pipes.PipesService;
 import io.floci.aws.services.pipes.PipesStartupHook;
+import io.floci.aws.services.rds.RdsEndpointAddresses;
 import io.floci.aws.services.rds.RdsLifecycleHook;
 import io.floci.aws.services.rds.RdsService;
 import io.floci.aws.services.rds.container.RdsContainerManager;
@@ -194,6 +195,8 @@ class EmulatorLifecycleTest {
     @Mock private EmulatorConfig.ServicesConfig servicesConfig;
     @Mock private EmulatorConfig.LambdaServiceConfig lambdaServiceConfig;
     @Mock private EmulatorConfig.Ec2ServiceConfig ec2ServiceConfig;
+    @Mock private EmulatorConfig.RdsServiceConfig rdsServiceConfig;
+    @Mock private EmulatorConfig.PipesServiceConfig pipesServiceConfig;
     @Mock private EmulatorConfig.EcsServiceConfig ecsServiceConfig;
     @Mock private EmulatorConfig.EcsTaskRoleCredentialsConfig ecsTaskRoleCredentialsConfig;
     @Mock private EmulatorConfig.EksServiceConfig eksServiceConfig;
@@ -209,6 +212,7 @@ class EmulatorLifecycleTest {
     @Mock private NeptuneService neptuneService;
     @Mock private EmulatorConfig.NeptuneServiceConfig neptuneServiceConfig;
     @Mock private RdsService rdsService;
+    @Mock private RdsEndpointAddresses rdsEndpointAddresses;
     @Mock private TimestreamInfluxDbService timestreamInfluxDbService;
     @Mock private EmulatorConfig.TimestreamInfluxDbServiceConfig timestreamInfluxDbServiceConfig;
     @Mock private ElbV2Service elbV2Service;
@@ -308,6 +312,10 @@ class EmulatorLifecycleTest {
         Mockito.lenient().when(ecsTaskRoleCredentialsConfig.enabled()).thenReturn(false);
         Mockito.lenient().when(ecsServiceConfig.enabled()).thenReturn(false);
         Mockito.lenient().when(ec2ServiceConfig.enabled()).thenReturn(false);
+        Mockito.lenient().when(servicesConfig.rds()).thenReturn(rdsServiceConfig);
+        Mockito.lenient().when(rdsServiceConfig.enabled()).thenReturn(true);
+        Mockito.lenient().when(servicesConfig.pipes()).thenReturn(pipesServiceConfig);
+        Mockito.lenient().when(pipesServiceConfig.enabled()).thenReturn(true);
         Mockito.lenient().when(servicesConfig.elbv2()).thenReturn(elbv2ServiceConfig);
         Mockito.lenient().when(elbv2ServiceConfig.enabled()).thenReturn(false);
         Mockito.lenient().when(servicesConfig.elasticache()).thenReturn(elastiCacheServiceConfig);
@@ -359,14 +367,14 @@ class EmulatorLifecycleTest {
         ecrRegistryManager = hookMock(EcrRegistryManager.class);
         flociUiManager = hookMock(FlociUiManager.class);
         dynamoDbHook = new DynamoDbLifecycleHook(dynamoDbRuntime);
-        sqsPollerHook = new SqsEventSourcePollerStartupHook(sqsPoller);
-        kinesisPollerHook = new KinesisEventSourcePollerLifecycleHook(kinesisPoller);
-        dynamodbStreamsPollerHook = new DynamoDbStreamsEventSourcePollerLifecycleHook(dynamodbStreamsPoller);
-        pipesHook = new PipesStartupHook(pipesService);
+        sqsPollerHook = new SqsEventSourcePollerStartupHook(config, sqsPoller);
+        kinesisPollerHook = new KinesisEventSourcePollerLifecycleHook(config, kinesisPoller);
+        dynamodbStreamsPollerHook = new DynamoDbStreamsEventSourcePollerLifecycleHook(config, dynamodbStreamsPoller);
+        pipesHook = new PipesStartupHook(config, pipesService);
         redshiftZeroEtlHook = new RedshiftZeroEtlLifecycleHook(redshiftZeroEtlConsumer);
-        rdsHook = new RdsLifecycleHook(rdsService);
-        rdsIntegrationLoaderHook = new RdsIntegrationLoaderStartupHook(rdsIntegrationLoader);
-        rdsIntegrationReplicatorHook = new RdsIntegrationReplicatorStartupHook(rdsIntegrationReplicator);
+        rdsHook = new RdsLifecycleHook(config, rdsService, rdsEndpointAddresses);
+        rdsIntegrationLoaderHook = new RdsIntegrationLoaderStartupHook(config, rdsIntegrationLoader);
+        rdsIntegrationReplicatorHook = new RdsIntegrationReplicatorStartupHook(config, rdsIntegrationReplicator);
         cloudWatchMetricKeyIndexHook = new CloudWatchMetricKeyIndexStartupHook(cloudWatchMetricsService);
         iamOrphanedSessionsHook = new IamOrphanedSessionsStartupHook(iamService);
         appSyncSchemaHook = new AppSyncSchemaStartupHook(schemaCreationWorker);
@@ -612,6 +620,7 @@ class EmulatorLifecycleTest {
     private List<StartupHook> allStartupHooks() {
         List<StartupHook> hooks = new ArrayList<>(stateRecoveryStartupHooks());
         hooks.addAll(ungatedStartupHooks());
+        hooks.addAll(consumerAndRdsStartupHooks());
         hooks.addAll(serviceGatedStartupHooks());
         hooks.addAll(sideServerStartupHooks());
         return hooks;
@@ -629,14 +638,17 @@ class EmulatorLifecycleTest {
     }
 
     /**
-     * The hooks of the backend, the stream consumers, RDS and EC2, which run whatever the services' settings, as their
-     * steps always did: the DynamoDB runtime and EC2 check their own setting, the others have work only when their
-     * resources exist.
+     * The hooks of the DynamoDB backend and EC2, which run whatever the services' settings, as their steps always
+     * did: both services check their own setting.
      */
     private List<StartupHook> ungatedStartupHooks() {
-        return List.of(dynamoDbHook, sqsPollerHook, kinesisPollerHook, dynamodbStreamsPollerHook, pipesHook,
-                redshiftZeroEtlHook, rdsHook, rdsIntegrationLoaderHook, rdsIntegrationReplicatorHook,
-                new Ec2StartupHook(ec2Service));
+        return List.of(dynamoDbHook, new Ec2StartupHook(ec2Service));
+    }
+
+    /** The stream consumer and RDS hooks, which each check their own service's enabled setting. */
+    private List<StartupHook> consumerAndRdsStartupHooks() {
+        return List.of(sqsPollerHook, kinesisPollerHook, dynamodbStreamsPollerHook, pipesHook, redshiftZeroEtlHook,
+                rdsHook, rdsIntegrationLoaderHook, rdsIntegrationReplicatorHook);
     }
 
     /** The runtime-restore hooks that each check their own service's enabled setting. */
@@ -808,7 +820,9 @@ class EmulatorLifecycleTest {
     @Test
     void aDisabledServicesStartupHookLeavesTheServiceUntouched() throws Exception {
         stubStorageConfig();
-        // Every service the hooks start is disabled; setUp leaves these two on.
+        // Every service the hooks start is disabled; setUp leaves these on.
+        when(rdsServiceConfig.enabled()).thenReturn(false);
+        when(pipesServiceConfig.enabled()).thenReturn(false);
         when(timestreamInfluxDbServiceConfig.enabled()).thenReturn(false);
         when(codeArtifactServiceConfig.enabled()).thenReturn(false);
         List<String> calls = new ArrayList<>();
@@ -820,10 +834,15 @@ class EmulatorLifecycleTest {
         }
 
         Mockito.verifyNoInteractions(startupHookServices());
+        Mockito.verifyNoInteractions(sqsPoller, kinesisPoller, dynamodbStreamsPoller, pipesService,
+                rdsService, rdsIntegrationLoader, rdsIntegrationReplicator);
+        // The relays written down hold VPC addresses, so a disabled RDS still takes them up.
+        verify(rdsEndpointAddresses).recoverWrittenDownRelays();
         List<String> expected = new ArrayList<>(STARTUP_ORDER);
         expected.removeAll(List.of("MemoryDB", "Timestream InfluxDB", "ElastiCache", "ElastiCache Memcached",
                 "SageMaker", "Amazon MQ", "Kinesis Analytics", "OpenSearch", "MWAA", "DocumentDB", "Neptune", "ELBv2",
-                "ELB", "ECS", "CodeArtifact", "MSK",
+                "ELB", "ECS", "CodeArtifact", "MSK", "SQS pollers", "Kinesis pollers", "DynamoDB Streams pollers",
+                "Pipes pollers", "RDS runtime", "RDS integration loads", "RDS integration replication",
                 // Off in setUp too, and unrelated to the hooks.
                 "Lambda durable executions", "EC2 metadata server", "ECS task-role credentials server"));
         assertEquals(expected, calls);
@@ -937,6 +956,7 @@ class EmulatorLifecycleTest {
     @Test
     void startsTheDynamoDbBackendAfterStorageLoadAndBeforeItsStreamConsumers() {
         stubStorageConfig();
+        when(lambdaServiceConfig.enabled()).thenReturn(true);
         when(initializationHooksRunner.hasHooks(InitializationHook.START)).thenReturn(false);
         when(initializationHooksRunner.hasHooks(InitializationHook.READY)).thenReturn(false);
 
@@ -974,11 +994,6 @@ class EmulatorLifecycleTest {
 
         verify(redshiftZeroEtlConsumer).shutdown();
     }
-
-    /** The backend, stream consumer and RDS steps that moved onto hooks, as STARTUP_ORDER names them. */
-    private static final String[] BACKEND_CONSUMER_AND_RDS_STARTUP_STEPS = {"DynamoDB backend", "SQS pollers",
-        "Kinesis pollers", "DynamoDB Streams pollers", "Pipes pollers", "Redshift zero-ETL consumer", "RDS runtime",
-        "RDS integration loads", "RDS integration replication"};
 
     private void failStartupStep(String step, RuntimeException failure) {
         switch (step) {
@@ -1061,20 +1076,22 @@ class EmulatorLifecycleTest {
     }
 
     /**
-     * The lifecycle never checked a service's setting before these steps, and the hooks do not either: with Lambda,
-     * DynamoDB and every other service off, each still runs, and what it starts decides for itself.
+     * With every service off, the DynamoDB and Redshift zero-ETL steps still run, and decide for themselves, and so does every shutdown step: a
+     * disabled service's work can have been started in the run, by CloudFormation for one.
      */
     @Test
-    void theBackendConsumerAndRdsHooksRunWhateverTheServicesSettings() throws Exception {
+    void theDynamoDbRedshiftAndShutdownHooksRunWhateverTheServicesSettings() throws Exception {
         stubStorageConfig();
+        when(rdsServiceConfig.enabled()).thenReturn(false);
+        when(pipesServiceConfig.enabled()).thenReturn(false);
         List<String> calls = new ArrayList<>();
         recordStartupSteps(calls, CompletableFuture.completedFuture(null));
 
         emulatorLifecycle.onStart(Mockito.mock(StartupEvent.class));
         emulatorLifecycle.onStop(new ShutdownEvent());
 
-        assertTrue(calls.containsAll(List.of(BACKEND_CONSUMER_AND_RDS_STARTUP_STEPS)),
-                () -> "Missing steps in " + calls);
+        assertTrue(calls.containsAll(List.of("DynamoDB backend", "Redshift zero-ETL consumer")),
+                () -> "Missing step in " + calls);
         verify(dynamodbStreamsPoller).shutdown();
         verify(kinesisPoller).shutdown();
         verify(redshiftZeroEtlConsumer).shutdown();
@@ -1109,7 +1126,9 @@ class EmulatorLifecycleTest {
      */
     @Test
     void readingABackendConsumerOrRdsHooksOrderAndNameLeavesItsServiceUntouched() {
-        for (StartupHook hook : ungatedStartupHooks()) {
+        List<StartupHook> hooks = new ArrayList<>(ungatedStartupHooks());
+        hooks.addAll(consumerAndRdsStartupHooks());
+        for (StartupHook hook : hooks) {
             hook.startupOrder();
             hook.startupHookName();
         }
@@ -1120,7 +1139,8 @@ class EmulatorLifecycleTest {
         }
 
         Mockito.verifyNoInteractions(dynamoDbRuntime, sqsPoller, kinesisPoller, dynamodbStreamsPoller, pipesService,
-                redshiftZeroEtlConsumer, rdsService, rdsIntegrationLoader, rdsIntegrationReplicator, ec2Service);
+                redshiftZeroEtlConsumer, rdsService, rdsEndpointAddresses, rdsIntegrationLoader,
+                rdsIntegrationReplicator, ec2Service);
     }
 
     @Test

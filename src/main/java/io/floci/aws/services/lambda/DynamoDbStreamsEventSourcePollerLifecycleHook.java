@@ -1,5 +1,6 @@
 package io.floci.aws.services.lambda;
 
+import io.floci.aws.config.EmulatorConfig;
 import io.floci.core.lifecycle.ShutdownHook;
 import io.floci.core.lifecycle.ShutdownOrder;
 import io.floci.core.lifecycle.StartupHook;
@@ -16,10 +17,13 @@ import jakarta.inject.Inject;
 @ApplicationScoped
 public class DynamoDbStreamsEventSourcePollerLifecycleHook implements StartupHook, ShutdownHook {
 
+    private final EmulatorConfig config;
     private final DynamoDbStreamsEventSourcePoller dynamodbStreamsPoller;
 
     @Inject
-    public DynamoDbStreamsEventSourcePollerLifecycleHook(DynamoDbStreamsEventSourcePoller dynamodbStreamsPoller) {
+    public DynamoDbStreamsEventSourcePollerLifecycleHook(EmulatorConfig config,
+                                                         DynamoDbStreamsEventSourcePoller dynamodbStreamsPoller) {
+        this.config = config;
         this.dynamodbStreamsPoller = dynamodbStreamsPoller;
     }
 
@@ -35,7 +39,10 @@ public class DynamoDbStreamsEventSourcePollerLifecycleHook implements StartupHoo
 
     @Override
     public void onStartup() {
-        dynamodbStreamsPoller.startPersistedPollers();
+        // A disabled Lambda polls for no stored mapping: an invocation would start a function container.
+        if (config.services().lambda().enabled()) {
+            dynamodbStreamsPoller.startPersistedPollers();
+        }
     }
 
     @Override

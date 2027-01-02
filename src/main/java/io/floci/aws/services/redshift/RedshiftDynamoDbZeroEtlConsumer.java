@@ -37,6 +37,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 @ApplicationScoped
@@ -52,6 +53,8 @@ public class RedshiftDynamoDbZeroEtlConsumer implements Resettable {
     private final RedshiftZeroEtlWriter writer;
     private final ObjectMapper objectMapper;
     private final long pollIntervalMs;
+    /** Whether the service of an integration's target, given by its ARN, is enabled. */
+    private final Predicate<String> targetEnabled;
     private final ConcurrentHashMap<String, Long> timerIds = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Boolean> activePolls = new ConcurrentHashMap<>();
     /** Per integration, the DynamoDB Stream shards read to their end. */
@@ -83,14 +86,17 @@ public class RedshiftDynamoDbZeroEtlConsumer implements Resettable {
                                            ObjectMapper objectMapper,
                                            EmulatorConfig config) {
         this(vertx, streamReader, dynamoDb, redshiftService, writer, objectMapper,
-                config.services().redshift().pollIntervalMs());
+                config.services().redshift().pollIntervalMs(),
+                targetArn -> RedshiftZeroEtlEndpoints.isNamespaceArn(targetArn)
+                        ? config.services().redshiftServerless().enabled() : config.services().redshift().enabled());
     }
 
     RedshiftDynamoDbZeroEtlConsumer(DynamoDbStreamReader streamReader,
                                     DynamoDbFacade dynamoDb,
                                     RedshiftService redshiftService,
                                     RedshiftZeroEtlWriter writer) {
-        this(null, streamReader, dynamoDb, redshiftService, writer, JacksonConfig.jsonMapper(), 1000);
+        this(null, streamReader, dynamoDb, redshiftService, writer, JacksonConfig.jsonMapper(), 1000,
+                targetArn -> true);
     }
 
     private RedshiftDynamoDbZeroEtlConsumer(Vertx vertx,
@@ -99,7 +105,8 @@ public class RedshiftDynamoDbZeroEtlConsumer implements Resettable {
                                             RedshiftService redshiftService,
                                             RedshiftZeroEtlWriter writer,
                                             ObjectMapper objectMapper,
-                                            long pollIntervalMs) {
+                                            long pollIntervalMs,
+                                            Predicate<String> targetEnabled) {
         this.vertx = vertx;
         this.streamReader = streamReader;
         this.dynamoDb = dynamoDb;
@@ -107,15 +114,20 @@ public class RedshiftDynamoDbZeroEtlConsumer implements Resettable {
         this.writer = writer;
         this.objectMapper = objectMapper;
         this.pollIntervalMs = pollIntervalMs;
+        this.targetEnabled = targetEnabled;
     }
 
     /**
      * Starts the persisted integrations, first discarding their stream progress when it lasts only
      * for the process: native stream history is volatile, so a sequence number saved by a previous
-     * run would skip the records of the new stream epoch.
+     * run would skip the records of the new stream epoch. One whose target's service is disabled, Redshift for a
+     * cluster or Redshift Serverless for a namespace, stays as it is: writing to the target starts its container.
      */
     public void startPersistedIntegrations() {
         for (Integration integration : redshiftService.listDynamoDbZeroEtlIntegrations()) {
+            if (!targetEnabled.test(integration.getTargetArn())) {
+                continue;
+            }
             if (streamReader.checkpointLifetime() == DynamoDbStreamReader.CheckpointLifetime.PROCESS) {
                 integration.getShardSequenceNumbers().clear();
             }

@@ -1,5 +1,6 @@
 package io.floci.aws.services.pipes;
 
+import io.floci.aws.config.EmulatorConfig;
 import io.floci.core.lifecycle.StartupHook;
 import io.floci.core.lifecycle.StartupOrder;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -13,10 +14,12 @@ import jakarta.inject.Inject;
 @ApplicationScoped
 public class PipesStartupHook implements StartupHook {
 
+    private final EmulatorConfig config;
     private final PipesService pipesService;
 
     @Inject
-    public PipesStartupHook(PipesService pipesService) {
+    public PipesStartupHook(EmulatorConfig config, PipesService pipesService) {
+        this.config = config;
         this.pipesService = pipesService;
     }
 
@@ -32,6 +35,9 @@ public class PipesStartupHook implements StartupHook {
 
     @Override
     public void onStartup() {
-        pipesService.startPersistedPollers();
+        // A disabled Pipes polls for no stored pipe: a Kafka source would start the Karapace container.
+        if (config.services().pipes().enabled()) {
+            pipesService.startPersistedPollers();
+        }
     }
 }

@@ -16,6 +16,7 @@ import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -320,8 +321,15 @@ class VpcAddressRelaysTest {
         when(fixture.docker.listContainersCmd().withShowAll(true).withLabelFilter(any(Map.class)).exec())
                 .thenReturn(List.of(survivor));
 
-        fixture.relays("test-endpoint", "floci-net").recoverAll();
+        VpcAddressRelays restarted = fixture.relays("test-endpoint", "floci-net");
 
+        // A disabled service takes up only the relays written down, with this one beside them too.
+        relays.serve(relay("ep1", 5432, 7001), null);
+        assertEquals(Set.of("ep1"), restarted.recoverWrittenDown());
+        assertEquals(List.of(), fixture.placements.all());
+        verify(lifecycleManager, never()).removeIfExists("relay-lost");
+
+        restarted.recoverAll();
         verify(lifecycleManager).removeIfExists("relay-lost");
     }
 

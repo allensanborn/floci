@@ -99,6 +99,7 @@ class Ec2VolumeBlockDeviceManagerTest {
     @BeforeEach
     void setUp() {
         config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        when(config.services().ec2().enabled()).thenReturn(true);
         when(config.services().ec2().volumeBlockDevices()).thenReturn(true);
         when(config.services().ec2().mock()).thenReturn(false);
 
@@ -585,6 +586,23 @@ class Ec2VolumeBlockDeviceManagerTest {
         manager.stopManagedContainers();
 
         verify(dockerClient, never()).execCreateCmd(anyString());
+        verify(lifecycleManager).stopAndRemove(HELPER_ID, null, 0);
+    }
+
+    @Test
+    void aDisabledEc2LeavesAHelperItNeverUsedAloneAtShutdownButNotAtAReset() {
+        when(config.services().ec2().enabled()).thenReturn(false);
+
+        manager.beginShutdown();
+        manager.stopManagedContainers();
+
+        verify(dockerClient, never()).pingCmd();
+        verifyNoInteractions(lifecycleManager);
+
+        Ec2VolumeBlockDeviceManager resetManager = new Ec2VolumeBlockDeviceManager(dockerClient, containerBuilder,
+                lifecycleManager, containerDetector, config);
+        resetManager.stopManagedContainers();
+
         verify(lifecycleManager).stopAndRemove(HELPER_ID, null, 0);
     }
 

@@ -312,7 +312,7 @@ Guidelines:
   `.github/workflows/nightly-checks.yml` sets once a day and on a pull request that adds or changes one.
   Its images go in `.github/ci/prefetch-images.sh` keyed on its own class name, which only that
   workflow's list carries
-- Plain test classes (no `@QuarkusTest`) run four at a time in CI, in a Surefire pass before the
+- Plain test classes (no `@QuarkusTest` or `@QuarkusMainTest`) run four at a time in CI, in a Surefire pass before the
   Quarkus classes. A plain class that opens a socket declares `@ResourceLock(ParallelLocks.PORTS)`:
   the default mode when it releases a port and binds or dials it later (`FreePorts`, a port expected
   to refuse), `mode = ResourceAccessMode.READ` otherwise. A READ class binds its listeners to the

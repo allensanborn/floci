@@ -257,6 +257,11 @@ public class RdsEndpointAddresses implements VpcDependencyProvider, ContainerTea
         relays.recoverAll();
     }
 
+    /** As {@link #recoverRelays}, for a disabled RDS: only the relays written down, which hold VPC addresses. */
+    public void recoverWrittenDownRelays() {
+        relays.recoverWrittenDown();
+    }
+
     /** Whether a relay that may exist forwards to the proxy port {@code port}, which no other database may get. */
     public boolean targetsPort(int port) {
         return relays.targetsPort(port);

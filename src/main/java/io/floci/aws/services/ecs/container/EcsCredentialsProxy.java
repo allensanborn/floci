@@ -80,11 +80,12 @@ public class EcsCredentialsProxy implements ContainerTeardown {
      *
      * <p>Skipped with {@code reconcile-containers-on-startup} off, like the task container sweep:
      * that is the setting for instances sharing one owner identity, where a proxy carrying this
-     * owner label may still serve another instance's running tasks.
+     * owner label may still serve another instance's running tasks. Skipped with ECS disabled too, as the shutdown's
+     * teardown creates this bean whatever the setting.
      */
     @PostConstruct
     void reapSurvivingProxies() {
-        if (!config.services().ecs().reconcileContainersOnStartup()) {
+        if (!config.services().ecs().enabled() || !config.services().ecs().reconcileContainersOnStartup()) {
             return;
         }
         try {

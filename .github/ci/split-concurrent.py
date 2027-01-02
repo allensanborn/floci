@@ -5,8 +5,10 @@ Usage: split-concurrent.py <shard.txt> <quarkus-out> <plain-out>
 
 A @QuarkusTest class shares the one emulator the test JVM starts, so classes of that kind run one at a
 time. Every other class is a plain JUnit class with its own fixtures, which ci.yml runs four at a time
-in a separate Surefire pass. A class counts as Quarkus when its source carries @QuarkusTest or it
-extends, at any depth, a class in src/test/java that does: JUnit finds @ExtendWith on a superclass.
+in a separate Surefire pass. A @QuarkusMainTest class starts an emulator of its own, which reads the
+JVM's system properties, so it runs alone too. A class counts as Quarkus when its source carries either
+annotation or it extends, at any depth, a class in src/test/java that does: JUnit finds @ExtendWith on a
+superclass.
 
 Both outputs keep the input's order. Either may be empty; ci.yml skips the pass for an empty one,
 since an empty includesFile makes Surefire run the whole suite.
@@ -16,7 +18,7 @@ import os
 import re
 import sys
 
-QUARKUS = re.compile(r'^\s*@QuarkusTest\b', re.M)
+QUARKUS = re.compile(r'^\s*@Quarkus(?:Main)?Test\b', re.M)
 EXTENDS = re.compile(r'^\s*(?:public\s+)?(?:abstract\s+)?(?:final\s+)?class\s+\w+(?:<[^>]*>)?\s+extends\s+(\w+)', re.M)
 
 

@@ -1,5 +1,6 @@
 package io.floci.aws.services.lambda;
 
+import io.floci.aws.config.EmulatorConfig;
 import io.floci.core.lifecycle.StartupHook;
 import io.floci.core.lifecycle.StartupOrder;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -13,10 +14,12 @@ import jakarta.inject.Inject;
 @ApplicationScoped
 public class SqsEventSourcePollerStartupHook implements StartupHook {
 
+    private final EmulatorConfig config;
     private final SqsEventSourcePoller sqsPoller;
 
     @Inject
-    public SqsEventSourcePollerStartupHook(SqsEventSourcePoller sqsPoller) {
+    public SqsEventSourcePollerStartupHook(EmulatorConfig config, SqsEventSourcePoller sqsPoller) {
+        this.config = config;
         this.sqsPoller = sqsPoller;
     }
 
@@ -32,6 +35,9 @@ public class SqsEventSourcePollerStartupHook implements StartupHook {
 
     @Override
     public void onStartup() {
-        sqsPoller.startPersistedPollers();
+        // A disabled Lambda polls for no stored mapping: an invocation would start a function container.
+        if (config.services().lambda().enabled()) {
+            sqsPoller.startPersistedPollers();
+        }
     }
 }

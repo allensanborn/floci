@@ -33,6 +33,7 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /** Where an instance's endpoint in its VPC is served, what it reports, and what a cluster's names resolve to. */
@@ -77,6 +78,27 @@ class RdsEndpointAddressesTest {
         assertEquals("subnet-b", instance.getVpcEndpointSubnetId());
         assertTrue(RdsEndpointAddresses.inVpc(instance));
         assertNull(instance.getVpcEndpointAddress());
+    }
+
+    @Test
+    void aDisabledRdsWithNoRelayWrittenDownLeavesDockerAlone() {
+        addresses.recoverWrittenDownRelays();
+
+        verifyNoInteractions(fixture.docker);
+    }
+
+    @Test
+    void aDisabledRdsTakesUpTheRelaysWrittenDown() {
+        DbInstance instance = instance("db1", "us-east-1a", null);
+        assertTrue(addresses.assign(instance));
+        addresses.serve(instance, ACCOUNT, REGION, 7001);
+        assertFalse(fixture.placements.all().isEmpty(), "the relay is written down");
+        RdsEndpointAddresses restarted = new RdsEndpointAddresses(config, new RegionResolver(REGION, ACCOUNT),
+                hostResolver, fixture.relays(RdsEndpointAddresses.SERVICE, null));
+
+        restarted.recoverWrittenDownRelays();
+
+        assertTrue(fixture.placements.all().isEmpty(), "the written-down relay is taken up");
     }
 
     @Test

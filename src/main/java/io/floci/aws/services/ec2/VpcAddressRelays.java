@@ -403,6 +403,22 @@ public final class VpcAddressRelays {
      * written leaves, holds no address and is removed.
      */
     public void recoverAll() {
+        Set<String> placed = recoverWrittenDown();
+        for (Container survivor : ownRelays()) {
+            String id = ContainerStorageHelper.labelValue(survivor.getLabels(), ContainerStorageHelper.RESOURCE_ID_LABEL);
+            if (id == null || (!placed.contains(id) && !served.containsKey(id))) {
+                lifecycleManager.removeIfExists(survivor.getId());
+            }
+        }
+    }
+
+    /**
+     * The part of {@link #recoverAll} for the relays written down, all that a disabled service takes up: with none
+     * written down, Docker is asked nothing.
+     *
+     * @return the IDs of the relays that were written down
+     */
+    public Set<String> recoverWrittenDown() {
         Set<String> placed = new HashSet<>();
         for (Placement placement : placements.all()) {
             String id = placement.relay().id();
@@ -430,12 +446,7 @@ public final class VpcAddressRelays {
                 }
             }
         }
-        for (Container survivor : ownRelays()) {
-            String id = ContainerStorageHelper.labelValue(survivor.getLabels(), ContainerStorageHelper.RESOURCE_ID_LABEL);
-            if (id == null || (!placed.contains(id) && !served.containsKey(id))) {
-                lifecycleManager.removeIfExists(survivor.getId());
-            }
-        }
+        return placed;
     }
 
     /** Stops programming the relays' routes, as Floci shuts down. */

@@ -342,7 +342,9 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
         this.dockerMode = !config.services().ecs().mock();
         this.publishAwsvpcPortsToHost = config.services().ecs().publishAwsvpcPortsToHost();
         this.dynamicAwsvpcHostPorts = config.services().ecs().dynamicAwsvpcHostPorts();
-        this.sweepLeftoverContainers = dockerMode && config.services().ecs().reconcileContainersOnStartup();
+        // Checked here, not only in the startup hook: the shutdown's teardown creates this bean too.
+        this.sweepLeftoverContainers = config.services().ecs().enabled() && dockerMode
+                && config.services().ecs().reconcileContainersOnStartup();
         this.leftoverTaskVolumesRemoved = !sweepLeftoverContainers;
         this.baseUrl = config.effectiveBaseUrl();
         this.lbRegistrar = lbRegistrar;
@@ -390,7 +392,8 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
      * the registrars recorded registering is released, never a target or instance registered by
      * hand. A container Docker would not remove is retried by {@link #leftoverContainersCleared()}
      * before each task launch, and no task starts until it is gone. With
-     * {@code reconcile-containers-on-startup} off, containers are left alone and tasks start at once.
+     * {@code reconcile-containers-on-startup} off, or ECS disabled, containers are left alone and tasks start at
+     * once.
      */
     void releasePreviousRunLeftovers() {
         if (sweepLeftoverContainers) {

@@ -7839,6 +7839,124 @@ class Ec2ServiceTest {
     }
 
     @Test
+    void aDisabledEc2LeavesDockerAloneButDeclaresItsStoredVpcs() {
+        // RDS, MSK and ELBv2 endpoints still take addresses in the stored VPCs with EC2 off.
+        EmulatorConfig config = mockConfig(false);
+        when(config.services().ec2().enabled()).thenReturn(false);
+        AccountAwareStorageBackend<Vpc> vpcStore = AccountAwareStorageBackend.inMemory("000000000000");
+        Vpc vpc = new Vpc();
+        vpc.setRegion("us-east-1");
+        vpc.setVpcId("vpc-a");
+        vpc.setCidrBlock("10.0.0.0/16");
+        vpcStore.put("us-east-1::vpc-a", vpc);
+        AccountAwareStorageBackend<Instance> instanceStore = AccountAwareStorageBackend.inMemory("000000000000");
+        instanceStore.put("us-east-1::i-alive", persistedInstance("i-alive", "10.0.1.10", InstanceState.running()));
+        VpcNetworkManager vpcNetworks = mock(VpcNetworkManager.class);
+        when(vpcNetworks.enabled()).thenReturn(true);
+        Ec2ContainerManager containerManager = mock(Ec2ContainerManager.class);
+        Ec2Service service = new Ec2Service(config, containerManager,
+                mock(Ec2PortForwardManager.class), mock(AmiImageResolver.class), mock(Ec2ImageCatalog.class),
+                new Ec2InstanceTypeCatalog(), new InMemoryStorageFactory(Map.of("ec2-vpcs.json", vpcStore, "ec2-instances.json", instanceStore)), vpcNetworks);
+
+        service.restoreMetadataRegistrations();
+
+        verify(vpcNetworks, never()).reconcileOrphans(any());
+        verify(vpcNetworks).declareVpc("000000000000", "us-east-1", "vpc-a", "10.0.0.0/16");
+        verify(vpcNetworks).reservePrivateIp("000000000000", "us-east-1", "subnet-a", "10.0.1.10");
+        verify(containerManager, never()).restoreMetadataRegistration(any());
+        verify(containerManager, never()).reconcileOrphanedContainers(any());
+    }
+
+    @Test
+    void aDisabledEc2StopsAtShutdownOnlyTheInstancesLaunchedSinceItStarted() {
+        // Auto Scaling, EKS Auto Mode and CloudFormation launch instances with the EC2 API off.
+        AccountAwareStorageBackend<Instance> instanceStore = AccountAwareStorageBackend.inMemory("000000000000");
+        Ec2ContainerManager containerManager = mock(Ec2ContainerManager.class);
+        Ec2Service service = disabledServiceWithAnInstanceLeftRunning(instanceStore, containerManager);
+        Instance launched = persistedInstance("i-new", "10.0.1.11", InstanceState.running());
+        launched.setDockerContainerId("container-new");
+        instanceStore.put("us-east-1::i-new", launched);
+
+        service.beginShutdown();
+        service.stopManagedContainers();
+
+        verify(containerManager).stopForShutdown(argThat(instance -> "i-new".equals(instance.getInstanceId())));
+        verify(containerManager, never())
+                .stopForShutdown(argThat(instance -> "i-left".equals(instance.getInstanceId())));
+        assertEquals("running", instanceStore.get("us-east-1::i-left").orElseThrow().getState().getName());
+    }
+
+    @Test
+    void aResetStopsTheInstanceADisabledEc2LeftRunning() {
+        // The reset deletes the records next: a container left running would have nothing left to stop it.
+        AccountAwareStorageBackend<Instance> instanceStore = AccountAwareStorageBackend.inMemory("000000000000");
+        Ec2ContainerManager containerManager = mock(Ec2ContainerManager.class);
+        Ec2Service service = disabledServiceWithAnInstanceLeftRunning(instanceStore, containerManager);
+
+        service.stopManagedContainers();
+
+        verify(containerManager).stopForShutdown(argThat(instance -> "i-left".equals(instance.getInstanceId())));
+    }
+
+    @Test
+    void aDisabledEc2StopsAtShutdownAnInstanceStartedAgainInTheSameContainer() {
+        AccountAwareStorageBackend<Instance> instanceStore = AccountAwareStorageBackend.inMemory("000000000000");
+        Ec2ContainerManager containerManager = mock(Ec2ContainerManager.class);
+        Ec2Service service = disabledServiceWithAnInstanceLeftRunning(instanceStore, containerManager);
+        Instance left = instanceStore.get("us-east-1::i-left").orElseThrow();
+        left.setState(InstanceState.stopped());
+        instanceStore.put("us-east-1::i-left", left);
+        service.startInstances("us-east-1", List.of("i-left"));
+        left = instanceStore.get("us-east-1::i-left").orElseThrow();
+        left.setState(InstanceState.running());
+        instanceStore.put("us-east-1::i-left", left);
+
+        service.beginShutdown();
+        service.stopManagedContainers();
+
+        verify(containerManager).stopForShutdown(argThat(instance -> "i-left".equals(instance.getInstanceId())));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"pending", "stopping", "shutting-down"})
+    void onlyAResetStopsTheInstanceADisabledEc2LeftMidTransition(String state) {
+        AccountAwareStorageBackend<Instance> instanceStore = AccountAwareStorageBackend.inMemory("000000000000");
+        Ec2ContainerManager containerManager = mock(Ec2ContainerManager.class);
+        Ec2Service service = disabledServiceWithAnInstanceLeft(new InstanceState(0, state), instanceStore,
+                containerManager);
+
+        service.stopManagedContainers();
+        verify(containerManager).stopForShutdown(argThat(instance -> "i-left".equals(instance.getInstanceId())));
+
+        clearInvocations(containerManager);
+        service = disabledServiceWithAnInstanceLeft(new InstanceState(0, state), instanceStore, containerManager);
+        service.beginShutdown();
+        service.stopManagedContainers();
+        verify(containerManager, never()).stopForShutdown(any());
+    }
+
+    /** A started service with EC2 disabled, {@code i-left} stored running by an earlier Floci. */
+    private static Ec2Service disabledServiceWithAnInstanceLeftRunning(
+            AccountAwareStorageBackend<Instance> instanceStore, Ec2ContainerManager containerManager) {
+        return disabledServiceWithAnInstanceLeft(InstanceState.running(), instanceStore, containerManager);
+    }
+
+    /** A started service with EC2 disabled, {@code i-left} stored in {@code state} by an earlier Floci. */
+    private static Ec2Service disabledServiceWithAnInstanceLeft(InstanceState state,
+            AccountAwareStorageBackend<Instance> instanceStore, Ec2ContainerManager containerManager) {
+        EmulatorConfig config = mockConfig(false);
+        when(config.services().ec2().enabled()).thenReturn(false);
+        Instance left = persistedInstance("i-left", "10.0.1.10", state);
+        left.setDockerContainerId("container-left");
+        instanceStore.put("us-east-1::i-left", left);
+        Ec2Service service = new Ec2Service(config, containerManager,
+                mock(Ec2PortForwardManager.class), mock(AmiImageResolver.class), mock(Ec2ImageCatalog.class),
+                new Ec2InstanceTypeCatalog(), new InMemoryStorageFactory(Map.of("ec2-instances.json", instanceStore)), mock(VpcNetworkManager.class));
+        service.restoreMetadataRegistrations();
+        return service;
+    }
+
+    @Test
     void restoreRebuildsTheVpcNetworkPlanOfEveryAccount() {
         // Startup runs with no request account, so an account-scoped keys() sees only the default
         // account's VPCs: every other account's VPC network was never re-declared after a restart.
@@ -11765,6 +11883,7 @@ class Ec2ServiceTest {
         when(config.services()).thenReturn(services);
         when(services.ec2()).thenReturn(ec2);
         when(ec2.mock()).thenReturn(ec2Mock);
+        when(ec2.enabled()).thenReturn(true);
         when(ec2.mockPublicAddresses()).thenReturn(EmulatorConfig.Ec2ServiceConfig.MockPublicAddresses.DOCUMENTATION);
         when(ec2.mockPublicAddress()).thenReturn(Optional.empty());
         return config;

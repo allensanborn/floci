@@ -1072,9 +1072,14 @@ public class Ec2VolumeBlockDeviceManager implements ContainerTeardown, Resettabl
      * an earlier run's, which kept its records, or another Floci's. A cluster's own node still runs here and stops soon
      * after. A volume it has open lasts that long: the kernel keeps the loop device and the data of its deleted file
      * until the last close. Where this process wrote files and there is no helper, one is created to delete them.
+     *
+     * <p>With EC2 disabled, the process shutdown leaves alone a helper this process never used. A reset removes it.
      */
     @Override
     public synchronized void stopManagedContainers() {
+        if (shuttingDown.get() && checkedHelperId == null && !config.services().ec2().enabled()) {
+            return;
+        }
         if (!isAvailable()) {
             return;
         }

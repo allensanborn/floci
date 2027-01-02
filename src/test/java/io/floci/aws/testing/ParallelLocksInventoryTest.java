@@ -31,7 +31,7 @@ class ParallelLocksInventoryTest {
 
     private static final Path TESTS = Path.of("src/test/java");
     private static final Path MAIN = Path.of("src/main/java");
-    private static final Pattern QUARKUS = Pattern.compile("^\\s*@QuarkusTest\\b", Pattern.MULTILINE);
+    private static final Pattern QUARKUS = Pattern.compile("^\\s*@Quarkus(?:Main)?Test\\b", Pattern.MULTILINE);
     private static final Pattern EXTENDS = Pattern.compile(
             "^\\s*(?:public\\s+)?(?:abstract\\s+)?(?:final\\s+)?class\\s+\\w+(?:<[^>]*>)?\\s+extends\\s+(\\w+)",
             Pattern.MULTILINE);

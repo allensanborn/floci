@@ -2,6 +2,13 @@
 
 Floci spawns real Docker containers for services that need them: Lambda, RDS, ElastiCache, OpenSearch, MSK, and ECS. All of these share the same Docker client configuration, controlled under `floci.docker`.
 
+A disabled service (`FLOCI_SERVICES_<NAME>_ENABLED=false`) leaves the containers and networks an earlier run left alone at startup and at shutdown, and does not resume stored work that would start a container. There are two exceptions, both for addresses in a VPC:
+
+- RDS and MSK still remove the endpoint relays they recorded in storage, which would otherwise keep their VPC addresses.
+- EC2 still reserves the addresses of its stored instances, since other services take addresses in the same VPCs. With such an instance stored, it inspects the networks of their VPCs, whose address ranges it keeps, and lists the other Docker networks.
+
+A state reset still stops the instances of a disabled EC2, because it deletes their records.
+
 ## Built-in helper build inputs
 
 Built-in helper Dockerfiles may declare additional source files in a sibling

@@ -248,6 +248,13 @@ public class VpcNetworkManager {
         String vpcId = vpc.vpcId;
         String declaredCidr = vpc.declaredCidr;
         Optional<Cidr4> declared = Cidr4.parse(declaredCidr);
+        Optional<Cidr4> surviving = survivingRange(vpc);
+        if (surviving.isPresent()) {
+            vpc.effective = surviving.get();
+            vpc.substituted = !surviving.equals(declared);
+            vpc.ofOtherStates.addAll(addressesOfOtherStates(vpc.networkName));
+            return;
+        }
         String rejection = rejectionReason(accountId, region, vpcId, declared, declaredCidr, List.of());
         Cidr4 effective;
         if (rejection == null) {
@@ -273,6 +280,27 @@ public class VpcNetworkManager {
         vpc.substituted = rejection != null;
         if (effective != null) {
             vpc.ofOtherStates.addAll(addressesOfOtherStates(vpc.networkName));
+        }
+    }
+
+    /**
+     * The range of the network an earlier Floci left for the VPC, while EC2 is disabled. The instances on it are left
+     * running then, so the VPC keeps the range they have their addresses in: planned onto another one, such as its
+     * declared CIDR once that is free again, the network would be removed under them at the next attachment.
+     */
+    private Optional<Cidr4> survivingRange(VpcBinding vpc) {
+        if (config.services().ec2().enabled()) {
+            return Optional.empty();
+        }
+        try {
+            Network network = dockerClient.inspectNetworkCmd().withNetworkId(vpc.networkName).exec();
+            Map<String, String> labels = network.getLabels() == null ? Map.of() : network.getLabels();
+            return ownedByThisDeployment(labels) ? ipamSubnets(network).stream().findFirst() : Optional.empty();
+        } catch (NotFoundException none) {
+            return Optional.empty();
+        } catch (RuntimeException e) {
+            LOG.debugv("Could not inspect VPC network {0}: {1}", vpc.networkName, e.getMessage());
+            return Optional.empty();
         }
     }
 
