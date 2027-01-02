@@ -222,17 +222,72 @@ class CloudFormationCloudFrontPoliciesIntegrationTest {
         }
     }
 
+    @Test
+    void aCachePolicyNameUsedTwiceInATemplateFailsTheStackAndCanBeCorrected() {
+        String stackName = "cfn-cache-policy-twice-" + Long.toString(System.nanoTime(), 36);
+        try {
+            CfnRequests.deploy("CreateStack", stackName, twoCachePoliciesTemplate(stackName, stackName, ""), CFN_AUTH,
+                    "ROLLBACK_COMPLETE");
+            assertEquals("Another cache policy with the same name already exists within the aws account.",
+                    CfnStackWaits.failedResourceReason(stackName, CFN_AUTH));
+            assertEquals(0, customCachePoliciesNamed(stackName));
+            deleteStack(stackName);
+
+            CfnRequests.deploy("CreateStack", stackName,
+                    twoCachePoliciesTemplate(stackName, stackName + "-other", ""), CFN_AUTH, "CREATE_COMPLETE");
+            assertEquals(1, customCachePoliciesNamed(stackName));
+        } finally {
+            deleteStack(stackName);
+        }
+    }
+
+    @Test
+    void aRolledBackRenameGivesTheCachePolicyItsNameBackFromTheResourceThatTookIt() {
+        String stackName = "cfn-cache-policy-rename-" + Long.toString(System.nanoTime(), 36);
+        try {
+            CfnRequests.deploy("CreateStack", stackName, cachePolicyTemplate(stackName, 0, 50), CFN_AUTH,
+                    "CREATE_COMPLETE");
+            String policyId = CfnRequests.physicalId(stackName, "Cache", CFN_AUTH);
+
+            CfnRequests.deploy("UpdateStack", stackName, twoCachePoliciesTemplate(stackName + "-renamed", stackName,
+                    CfnStackWaits.failingResourceAfter("Second")), CFN_AUTH, "UPDATE_ROLLBACK_COMPLETE");
+
+            assertEquals(policyId, CfnRequests.physicalId(stackName, "Cache", CFN_AUTH));
+            assertEquals(stackName, cloudFrontService.getCachePolicy(policyId).getName());
+            assertEquals(1, customCachePoliciesNamed(stackName));
+            assertEquals(0, customCachePoliciesNamed(stackName + "-renamed"));
+        } finally {
+            deleteStack(stackName);
+        }
+    }
+
+    private long customCachePoliciesNamed(String name) {
+        return cloudFrontService.listCachePolicies(null, 1000, "custom").stream()
+                .filter(policy -> name.equals(policy.getName())).count();
+    }
+
+    private static String twoCachePoliciesTemplate(String name, String secondName, String moreResources) {
+        return """
+                {"Resources": {"Cache": {%s}, "Second": {"DependsOn": "Cache", %s}%s}}
+                """.formatted(cachePolicy(name, 0, 50), cachePolicy(secondName, 0, 50), moreResources);
+    }
+
     private static String cachePolicyTemplate(String name, int minTtl, int defaultTtl) {
         return """
-                {"Resources": {"Cache": {"Type": "AWS::CloudFront::CachePolicy", "Properties": {"CachePolicyConfig": {
+                {"Resources": {"Cache": {%s}}}
+                """.formatted(cachePolicy(name, minTtl, defaultTtl));
+    }
+
+    private static String cachePolicy(String name, int minTtl, int defaultTtl) {
+        return """
+                "Type": "AWS::CloudFront::CachePolicy", "Properties": {"CachePolicyConfig": {
                   "Name": "%s", "MinTTL": %d, "DefaultTTL": %d, "MaxTTL": 100,
                   "ParametersInCacheKeyAndForwardedToOrigin": {
                     "EnableAcceptEncodingGzip": false,
                     "CookiesConfig": {"CookieBehavior": "none"},
                     "HeadersConfig": {"HeaderBehavior": "none"},
                     "QueryStringsConfig": {"QueryStringBehavior": "none"}
-                  }}}}}}
-                """.formatted(name, minTtl, defaultTtl);
+                  }}}""".formatted(name, minTtl, defaultTtl);
     }
 
     @Test

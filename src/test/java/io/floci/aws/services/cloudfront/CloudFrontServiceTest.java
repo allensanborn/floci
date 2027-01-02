@@ -1938,6 +1938,80 @@ class CloudFrontServiceTest {
         }
     }
 
+    @Test
+    void refusesACachePolicyNameAnotherCustomPolicyHolds() {
+        CloudFrontService service = serviceWithDomainSuffix("cloudfront.net");
+        CachePolicy first = service.createCachePolicy(namedCachePolicy("taken"));
+        CachePolicy second = service.createCachePolicy(namedCachePolicy("other"));
+        String secondEtag = second.getEtag();
+
+        assertCachePolicyNameTaken(() -> service.createCachePolicy(namedCachePolicy("taken")));
+        assertCachePolicyNameTaken(
+                () -> service.updateCachePolicy(second.getId(), secondEtag, namedCachePolicy("taken")));
+        assertAws("InvalidIfMatchVersion",
+                () -> service.updateCachePolicy(second.getId(), "stale", namedCachePolicy("taken")));
+        assertEquals(List.of("other", "taken"), customCachePolicyNames(service));
+
+        assertEquals(second.getId(),
+                service.updateCachePolicy(second.getId(), secondEtag, namedCachePolicy("other")).getId());
+        service.deleteCachePolicy(first.getId(), first.getEtag());
+        assertNotEquals(first.getId(), service.createCachePolicy(namedCachePolicy("taken")).getId());
+        assertEquals(List.of("other", "taken"), customCachePolicyNames(service));
+    }
+
+    @Test
+    void aCachePolicyNameOfAnotherAccountIsFree() {
+        CloudFrontService service = serviceWithDomainSuffix("cloudfront.net");
+        storeCachePolicy("111122223333", "theirs", "shared-name");
+
+        CachePolicy created = service.createCachePolicy(namedCachePolicy("shared-name"));
+
+        assertEquals("shared-name", service.getCachePolicy(created.getId()).getName());
+    }
+
+    @Test
+    void cachePoliciesStoredWithEqualNamesAreStillReadUpdatedRenamedAndDeleted() {
+        CloudFrontService service = serviceWithDomainSuffix("cloudfront.net");
+        storeCachePolicy(ACCOUNT, "first", "twice");
+        storeCachePolicy(ACCOUNT, "second", "twice");
+        assertEquals(List.of("twice", "twice"), customCachePolicyNames(service));
+
+        CachePolicy corrected = namedCachePolicy("twice");
+        corrected.setComment("corrected");
+        String etag = service.updateCachePolicy("first", service.getCachePolicy("first").getEtag(), corrected)
+                .getEtag();
+        assertEquals("corrected", service.getCachePolicy("first").getComment());
+
+        String renamedEtag = service.updateCachePolicy("first", etag, namedCachePolicy("once")).getEtag();
+        assertEquals(List.of("once", "twice"), customCachePolicyNames(service));
+        assertCachePolicyNameTaken(
+                () -> service.updateCachePolicy("first", renamedEtag, namedCachePolicy("twice")));
+
+        service.deleteCachePolicy("second", service.getCachePolicy("second").getEtag());
+        assertEquals(List.of("once"), customCachePolicyNames(service));
+    }
+
+    private static void assertCachePolicyNameTaken(Executable action) {
+        AwsException error = assertAws("CachePolicyAlreadyExists", action);
+        assertEquals("Another cache policy with the same name already exists within the aws account.",
+                error.getMessage());
+        assertEquals(409, error.getHttpStatus());
+    }
+
+    private static List<String> customCachePolicyNames(CloudFrontService service) {
+        return service.listCachePolicies(null, 100, "custom").stream().map(CachePolicy::getName).sorted().toList();
+    }
+
+    /** Stores a policy the way a version without the name check left it. */
+    @SuppressWarnings("unchecked")
+    private void storeCachePolicy(String account, String id, String name) {
+        CachePolicy policy = namedCachePolicy(name);
+        policy.setId(id);
+        policy.setEtag("etag-" + id);
+        ((AccountAwareStorageBackend<CachePolicy>) stores.get("cloudfront-cache-policies.json"))
+                .putForAccount(account, id, policy);
+    }
+
     private static CachePolicy namedCachePolicy(String name) {
         CachePolicy policy = new CachePolicy();
         policy.setName(name);

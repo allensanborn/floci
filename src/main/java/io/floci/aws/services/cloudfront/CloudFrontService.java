@@ -2626,6 +2626,7 @@ public class CloudFrontService implements ServerCertificateReferenceProvider {
     // ── Cache Policies ────────────────────────────────────────────────────────
 
     public synchronized CachePolicy createCachePolicy(CachePolicy policy) {
+        ensureCachePolicyNameAvailable(policy.getName());
         policy.setId(UUID.randomUUID().toString());
         policy.setEtag(UUID.randomUUID().toString());
         policy.setLastModifiedTime(Instant.now());
@@ -2646,6 +2647,10 @@ public class CloudFrontService implements ServerCertificateReferenceProvider {
             throw CloudFrontErrors.illegalPolicyUpdate();
         }
         requireValidIfMatchVersion(existing.getEtag(), ifMatch);
+        // Policies stored before names had to be unique can share one, and each can still be updated under it.
+        if (!Objects.equals(existing.getName(), updated.getName())) {
+            ensureCachePolicyNameAvailable(updated.getName());
+        }
         updated.setId(id);
         updated.setEtag(UUID.randomUUID().toString());
         updated.setLastModifiedTime(Instant.now());
@@ -2684,6 +2689,13 @@ public class CloudFrontService implements ServerCertificateReferenceProvider {
 
     static boolean isManagedCachePolicy(String id) {
         return MANAGED_CACHE_POLICIES.containsKey(id);
+    }
+
+    private void ensureCachePolicyNameAvailable(String name) {
+        if (name != null && cachePolicyStore.scan(k -> true).stream()
+                .anyMatch(existing -> name.equals(existing.getName()))) {
+            throw CloudFrontErrors.cachePolicyAlreadyExists();
+        }
     }
 
     // ── Origin Request Policies ───────────────────────────────────────────────

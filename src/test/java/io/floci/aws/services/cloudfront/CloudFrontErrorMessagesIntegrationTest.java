@@ -72,6 +72,15 @@ class CloudFrontErrorMessagesIntegrationTest {
                 + "</PublicKey></Items></KeyGroupConfig>";
     }
 
+    private static String cachePolicyBody(String name) {
+        return "<CachePolicyConfig " + NS + "><Name>" + name + "</Name><MinTTL>1</MinTTL>"
+                + "<ParametersInCacheKeyAndForwardedToOrigin><EnableAcceptEncodingGzip>false</EnableAcceptEncodingGzip>"
+                + "<HeadersConfig><HeaderBehavior>none</HeaderBehavior></HeadersConfig>"
+                + "<CookiesConfig><CookieBehavior>none</CookieBehavior></CookiesConfig>"
+                + "<QueryStringsConfig><QueryStringBehavior>none</QueryStringBehavior></QueryStringsConfig>"
+                + "</ParametersInCacheKeyAndForwardedToOrigin></CachePolicyConfig>";
+    }
+
     private static String distributionBody(String originExtras, String behaviorExtras) {
         return "<DistributionConfig " + NS + "><CallerReference>" + uid() + "</CallerReference>"
                 + "<Enabled>false</Enabled><Origins><Quantity>1</Quantity><Items><Origin>"
@@ -133,6 +142,36 @@ class CloudFrontErrorMessagesIntegrationTest {
                 "The specified key group does not exist.");
         assertError(delete("key-group/KGCBOGUS0000000000", "x"), 404, "NoSuchResource",
                 "The specified key group does not exist.");
+    }
+
+    @Test
+    void cachePolicyNameTaken() {
+        String dup = "Another cache policy with the same name already exists within the aws account.";
+        String name = "cp-" + uid();
+        Response created = post("cache-policy", cachePolicyBody(name));
+        assertEquals(201, created.statusCode(), created.asString());
+        try {
+            assertError(post("cache-policy", cachePolicyBody(name)), 409, "CachePolicyAlreadyExists", dup);
+
+            String otherName = "cp-" + uid();
+            Response other = post("cache-policy", cachePolicyBody(otherName));
+            assertEquals(201, other.statusCode(), other.asString());
+            String otherPath = "cache-policy/" + id(other);
+            try {
+                assertError(put(otherPath, other.header("ETag"), cachePolicyBody(name)),
+                        409, "CachePolicyAlreadyExists", dup);
+                assertEquals(otherName,
+                        XmlParser.extractFirst(given().get(API + otherPath).asString(), "Name", null));
+            } finally {
+                assertEquals(204, delete(otherPath, other.header("ETag")).statusCode());
+            }
+        } finally {
+            assertEquals(204, delete("cache-policy/" + id(created), created.header("ETag")).statusCode());
+        }
+
+        Response recreated = post("cache-policy", cachePolicyBody(name));
+        assertEquals(201, recreated.statusCode(), recreated.asString());
+        assertEquals(204, delete("cache-policy/" + id(recreated), recreated.header("ETag")).statusCode());
     }
 
     @Test
