@@ -44,6 +44,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -1428,16 +1429,43 @@ public class AppConfigService {
     }
 
     /**
-     * Sets the tags of the application whose ID is exactly {@code applicationId} to {@code tags},
-     * removing any other key, as a CloudFormation create or update of {@code Tags} does; {@code tags}
-     * is not null. Unlike {@link #tagApplication} (TagResource) it never falls back to a name, so tags
-     * for an application already deleted through the API fail with ResourceNotFoundException rather
-     * than land on another named like its ID.
+     * Replaces the whole tag set of the application whose ID is exactly {@code applicationId} with
+     * {@code tags}, which is not null. The caller decides which existing tags to keep and passes them
+     * too. Unlike {@link #tagApplication} (TagResource) it never falls back to a name, so tags for an
+     * application already deleted through the API fail with ResourceNotFoundException rather than land
+     * on another named like its ID.
      */
     public synchronized void setApplicationTags(String applicationId, Map<String, String> tags) {
-        Application app = copy(requireApplicationById(applicationId));
-        app.setTags(new HashMap<>(tags));
-        applicationStore.put(app.getId(), app);
+        replaceTags(applicationStore, applicationId, requireApplicationById(applicationId), Application::setTags, tags);
+    }
+
+    /** {@link #setApplicationTags} for an environment. */
+    public synchronized void setEnvironmentTags(String environmentId, Map<String, String> tags) {
+        Environment env = findEnvironment(environmentId)
+                .orElseThrow(() -> new AwsException("ResourceNotFoundException", "Environment not found", 404));
+        replaceTags(environmentStore, environmentId, env, Environment::setTags, tags);
+    }
+
+    /** {@link #setApplicationTags} for a configuration profile. */
+    public synchronized void setConfigurationProfileTags(String profileId, Map<String, String> tags) {
+        ConfigurationProfile profile = findConfigurationProfile(profileId).orElseThrow(() ->
+                new AwsException("ResourceNotFoundException", "Configuration profile not found", 404));
+        replaceTags(profileStore, profileId, profile, ConfigurationProfile::setTags, tags);
+    }
+
+    /** {@link #setApplicationTags} for a deployment strategy; a predefined one holds no tags. */
+    public synchronized void setDeploymentStrategyTags(String id, Map<String, String> tags) {
+        DeploymentStrategy strategy = storedDeploymentStrategy(id);
+        if (strategy != null) {
+            replaceTags(strategyStore, id, strategy, DeploymentStrategy::setTags, tags);
+        }
+    }
+
+    private <T> void replaceTags(RegionScopedStorage<T> store, String id, T stored,
+                                 BiConsumer<T, Map<String, String>> setter, Map<String, String> tags) {
+        T changed = copy(stored);
+        setter.accept(changed, new HashMap<>(tags));
+        store.put(id, changed);
     }
 
     /**

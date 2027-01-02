@@ -15,6 +15,7 @@ import jakarta.inject.Inject;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.JsonNodeType;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.math.BigDecimal;
@@ -31,16 +32,16 @@ import java.util.Set;
  *
  * <p>An update that keeps every create-only property changes the entity in place. Every mutable
  * property is written, so one the template drops is cleared or back at its default, and what the
- * update replaces is kept on the resource so a failed stack update can put it back; an
- * application's tags are driven to the template's set. An update that changes a create-only
- * property (the {@code ApplicationId} of an environment or profile, a profile's {@code LocationUri}
+ * update replaces is kept on the resource so a failed stack update can put it back; of its tags only
+ * those the template declared before are dropped, so one added outside the stack stays. An update that changes a create-only property (the
+ * {@code ApplicationId} of an environment or profile, a profile's {@code LocationUri}
  * or {@code Type}, a strategy's {@code Name} or {@code ReplicateTo}) creates the new entity and
  * leaves the displaced one for the dispatcher to record through {@link ReplacementCleanup}. Whether
  * one changed is judged on the resolved template values the entity was made from, as CloudFormation
  * compares them.
  *
- * <p>This provisioner applies {@code Tags} to applications only: on the other three types they are
- * accepted and not stored. So is the {@code DeletionProtectionCheck} of an environment or profile.
+ * <p>This provisioner applies {@code Tags} to all four types; only the
+ * {@code DeletionProtectionCheck} of an environment or profile is accepted and not stored.
  */
 @ApplicationScoped
 public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
@@ -118,13 +119,14 @@ public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
     private void provisionApplication(StackResource r, JsonNode props, ProvisionContext ctx, boolean updating) {
         String name = requiredText(APPLICATION, props, "Name", NAME_MAX_LENGTH, ctx);
         String description = optionalText(APPLICATION, props, "Description", DESCRIPTION_MAX_LENGTH, ctx);
-        Map<String, String> tags = ctx.resolveTags(props, "Tags");
+        Map<String, String> tags = templateTags(props, ctx);
         if (updating) {
             String id = ctx.priorPhysicalId();
-            snapshotBeforeUpdate(r, application(id));
+            Application current = application(id);
+            snapshotBeforeUpdate(r, current);
             CfnRollback.guarded(r, ctx, false, () -> { }, () -> restoreSnapshot(r), () -> {
                 service.updateApplication(id, name, description);
-                service.setApplicationTags(id, tags);
+                service.setApplicationTags(id, updatedTags(ctx, current.getTags(), tags));
             });
             return;
         }
@@ -141,11 +143,30 @@ public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
         });
     }
 
+    /** The template's {@code Tags}, which all four resource schemas declare as a list. */
+    private static Map<String, String> templateTags(JsonNode props, ProvisionContext ctx) {
+        JsonNode declared = ctx.resolvedProperty(props, "Tags");
+        if (declared != null) {
+            CfnPropertyTypes.requireType("Tags", declared, JsonNodeType.ARRAY);
+        }
+        return ctx.resolveTags(props, "Tags");
+    }
+
+    private static Map<String, String> updatedTags(ProvisionContext ctx, Map<String, String> current,
+                                                   Map<String, String> desired) {
+        Map<String, String> owned = ProvisionContext.resolveTags(ctx.priorProperties(), "Tags", ctx.priorEngine());
+        Map<String, String> updated = new HashMap<>(current);
+        ProvisionContext.staleTagKeys(owned, desired).forEach(updated::remove);
+        updated.putAll(desired);
+        return updated;
+    }
+
     private void provisionEnvironment(StackResource r, JsonNode props, ProvisionContext ctx, boolean updating) {
         String applicationId = requiredText(ENVIRONMENT, props, "ApplicationId", 0, ctx);
         String name = requiredText(ENVIRONMENT, props, "Name", NAME_MAX_LENGTH, ctx);
         String description = optionalText(ENVIRONMENT, props, "Description", DESCRIPTION_MAX_LENGTH, ctx);
         Object monitors = jsonValue(ctx.resolvedProperty(props, "Monitors"));
+        Map<String, String> tags = templateTags(props, ctx);
         allowed(ENVIRONMENT, "DeletionProtectionCheck", text(props, "DeletionProtectionCheck", ctx),
                 DELETION_PROTECTION_CHECKS);
         ObjectNode createOnly = MAPPER.createObjectNode().put("ApplicationId", applicationId);
@@ -153,13 +174,17 @@ public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
             Environment current = service.findEnvironment(ctx.priorPhysicalId())
                     .orElseThrow(() -> new AwsException("ResourceNotFoundException", "Environment not found", 404));
             snapshotBeforeUpdate(r, current);
-            service.updateEnvironment(current.getApplicationId(), current.getId(), name, description, monitors);
+            CfnRollback.guarded(r, ctx, false, () -> { }, () -> restoreSnapshot(r), () -> {
+                service.updateEnvironment(current.getApplicationId(), current.getId(), name, description, monitors);
+                service.setEnvironmentTags(current.getId(), updatedTags(ctx, current.getTags(), tags));
+            });
             return;
         }
         Map<String, Object> request = new HashMap<>();
         request.put("Name", name);
         request.put("Description", description);
         request.put("Monitors", monitors);
+        request.put("Tags", tags);
         Environment env = service.createEnvironment(applicationId, request);
         r.setPhysicalId(env.getId());
         r.getAttributes().put("EnvironmentId", env.getId());
@@ -173,6 +198,7 @@ public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
         String locationUri = requiredText(PROFILE, props, "LocationUri", LOCATION_URI_MAX_LENGTH, ctx);
         String type = text(props, "Type", ctx);
         String description = optionalText(PROFILE, props, "Description", DESCRIPTION_MAX_LENGTH, ctx);
+        Map<String, String> tags = templateTags(props, ctx);
         allowed(PROFILE, "DeletionProtectionCheck", text(props, "DeletionProtectionCheck", ctx),
                 DELETION_PROTECTION_CHECKS);
         Map<String, Object> request = new HashMap<>();
@@ -188,13 +214,17 @@ public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
                     .orElseThrow(() -> new AwsException("ResourceNotFoundException",
                             "Configuration profile not found", 404));
             snapshotBeforeUpdate(r, current);
-            ConfigurationProfile updated = service.replaceConfigurationProfile(current.getApplicationId(),
-                    current.getId(), request);
-            putKmsKeyArn(r, updated);
+            CfnRollback.guarded(r, ctx, false, () -> { }, () -> restoreSnapshot(r), () -> {
+                ConfigurationProfile updated = service.replaceConfigurationProfile(current.getApplicationId(),
+                        current.getId(), request);
+                putKmsKeyArn(r, updated);
+                service.setConfigurationProfileTags(current.getId(), updatedTags(ctx, current.getTags(), tags));
+            });
             return;
         }
         request.put("LocationUri", locationUri);
         request.put("Type", type);
+        request.put("Tags", tags);
         ConfigurationProfile profile = service.createConfigurationProfile(applicationId, request);
         r.setPhysicalId(profile.getId());
         r.getAttributes().put("ConfigurationProfileId", profile.getId());
@@ -242,12 +272,17 @@ public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
         String growthType = allowed(STRATEGY, "GrowthType", text(props, "GrowthType", ctx), GROWTH_TYPES);
         String effectiveGrowthType = growthType == null ? "LINEAR" : growthType;
         String description = optionalText(STRATEGY, props, "Description", DESCRIPTION_MAX_LENGTH, ctx);
+        Map<String, String> tags = templateTags(props, ctx);
         ObjectNode createOnly = MAPPER.createObjectNode().put("Name", name).put("ReplicateTo", replicateTo);
         if (updating && madeFrom(r, createOnly)) {
             String id = ctx.priorPhysicalId();
-            snapshotBeforeUpdate(r, service.getDeploymentStrategy(id));
-            service.updateDeploymentStrategy(id, description, duration, finalBakeMinutes, growthFactor,
-                    effectiveGrowthType);
+            DeploymentStrategy current = service.getDeploymentStrategy(id);
+            snapshotBeforeUpdate(r, current);
+            CfnRollback.guarded(r, ctx, false, () -> { }, () -> restoreSnapshot(r), () -> {
+                service.updateDeploymentStrategy(id, description, duration, finalBakeMinutes, growthFactor,
+                        effectiveGrowthType);
+                service.setDeploymentStrategyTags(id, updatedTags(ctx, current.getTags(), tags));
+            });
             return;
         }
         Map<String, Object> request = new HashMap<>();
@@ -258,6 +293,7 @@ public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
         request.put("GrowthFactor", growthFactor);
         request.put("GrowthType", effectiveGrowthType);
         request.put("ReplicateTo", replicateTo);
+        request.put("Tags", tags);
         DeploymentStrategy strategy = service.createDeploymentStrategy(request);
         r.setPhysicalId(strategy.getId());
         r.getAttributes().put("Id", strategy.getId());
@@ -433,6 +469,7 @@ public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
                 Environment prior = MAPPER.treeToValue(snapshot, Environment.class);
                 service.updateEnvironment(prior.getApplicationId(), prior.getId(), prior.getName(),
                         prior.getDescription(), jsonValue(snapshot.get("Monitors")));
+                service.setEnvironmentTags(prior.getId(), prior.getTags());
             }
             case PROFILE -> {
                 ConfigurationProfile prior = MAPPER.treeToValue(snapshot, ConfigurationProfile.class);
@@ -444,12 +481,14 @@ public class AppConfigCfnProvisioner implements CfnSnapshotUndo {
                 properties.put("Validators", jsonValue(snapshot.get("Validators")));
                 putKmsKeyArn(resource,
                         service.replaceConfigurationProfile(prior.getApplicationId(), prior.getId(), properties));
+                service.setConfigurationProfileTags(prior.getId(), prior.getTags());
             }
             case STRATEGY -> {
                 DeploymentStrategy prior = MAPPER.treeToValue(snapshot, DeploymentStrategy.class);
                 service.updateDeploymentStrategy(prior.getId(), prior.getDescription(),
                         prior.getDeploymentDurationInMinutes(), prior.getFinalBakeTimeInMinutes(),
                         prior.getGrowthFactor(), prior.getGrowthType());
+                service.setDeploymentStrategyTags(prior.getId(), prior.getTags());
             }
             default -> throw new IllegalArgumentException(
                     "Unsupported AppConfig resource type " + resource.getResourceType());

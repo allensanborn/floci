@@ -116,6 +116,7 @@ class CloudFormationAppConfigIntegrationTest {
         appconfig().get(envPath).then().statusCode(200)
                 .body("Name", equalTo("beta"), "Monitors[0].AlarmArn", equalTo(ALARM))
                 .body("Monitors[0]", not(hasKey("AlarmRoleArn")));
+        assertEquals(Map.of("stage", "beta"), environmentTags(app, env));
         appconfig().get(profilePath).then().statusCode(200)
                 .body("Name", equalTo("settings"), "LocationUri", equalTo("hosted"), "Type", equalTo("AWS.Freeform"));
         appconfig().get("/applications/" + app + "/configurationprofiles/" + physicalIds.get("Untyped"))
@@ -239,7 +240,7 @@ class CloudFormationAppConfigIntegrationTest {
         resources.put("App", resource("Application", props("Name", "orders", "Description", "Order service",
                 "Tags", tags("team", "payments", "tier", "gold"))));
         resources.put("Env", resource("Environment", props("ApplicationId", ref("App"), "Name", "beta",
-                "Monitors", List.of(Map.of("AlarmArn", ALARM)))));
+                "Monitors", List.of(Map.of("AlarmArn", ALARM)), "Tags", tags("stage", "beta"))));
         resources.put("Profile", resource("ConfigurationProfile", props("ApplicationId", ref("App"),
                 "Name", "settings", "LocationUri", "hosted", "Type", "AWS.Freeform")));
         resources.put("Strategy", resource("DeploymentStrategy", props("Name", "gradual", "ReplicateTo", "NONE",
@@ -359,8 +360,16 @@ class CloudFormationAppConfigIntegrationTest {
     }
 
     private static Map<String, String> applicationTags(String applicationId) {
+        return tagsOfArn("arn:aws:appconfig:us-east-1:000000000000:application/" + applicationId);
+    }
+
+    private static Map<String, String> environmentTags(String applicationId, String environmentId) {
+        return tagsOfArn("arn:aws:appconfig:us-east-1:000000000000:application/" + applicationId
+                + "/environment/" + environmentId);
+    }
+
+    private static Map<String, String> tagsOfArn(String arn) {
         // The modeled `/tags/{ResourceArn}`, the ARN encoded as one path segment as an SDK sends it.
-        String arn = "arn:aws:appconfig:us-east-1:000000000000:application/" + applicationId;
         JsonPath body = appconfig().urlEncodingEnabled(false)
                 .get("/tags/" + URLEncoder.encode(arn, StandardCharsets.UTF_8))
                 .then().statusCode(200).extract().jsonPath();

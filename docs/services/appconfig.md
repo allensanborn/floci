@@ -191,9 +191,10 @@ has a `KmsKeyIdentifier`.
 
 An update that changes only mutable properties keeps the ID and changes the resource in place: the name and
 description of an application, environment or configuration profile, an environment's `Monitors`, a configuration
-profile's `KmsKeyIdentifier`, `RetrievalRoleArn` and `Validators`, an application's
-`Tags`, and a deployment strategy's description, duration, final bake time, growth factor and growth type. A property
-the template drops is cleared, or set back to its default (`FinalBakeTimeInMinutes` 0, `GrowthType` `LINEAR`). A
+profile's `KmsKeyIdentifier`, `RetrievalRoleArn` and `Validators`, the `Tags` of each of the four types, and a
+deployment strategy's description, duration, final bake time, growth factor and growth type. A property the
+template drops is cleared, or set back to its default (`FinalBakeTimeInMinutes` 0, `GrowthType` `LINEAR`). A
+tag added outside the stack stays. A
 change to a createOnly property (`ApplicationId` on an environment or configuration profile, `LocationUri` on a
 configuration profile, `Name` or `ReplicateTo` on a deployment strategy) replaces the resource: the new one is
 created and the old one is deleted once the stack update completes. A failed stack update puts back what it changed in
@@ -203,8 +204,8 @@ A change to a configuration profile's `Type` is accepted on update and not appli
 type it was created with, as `UpdateConfigurationProfile` has no `Type` member.
 
 Deleting an environment deletes its deployments, and deleting a configuration profile deletes its hosted configuration
-versions. CloudFormation applies `Tags` to applications only, so `Tags` on the other three types are accepted and
-not stored; so is `DeletionProtectionCheck`: a stack's delete is not checked for deletion protection. `ReplicateTo: SSM_DOCUMENT` writes no SSM document.
+versions. `DeletionProtectionCheck` is accepted and not stored: a stack's delete is not checked for deletion
+protection. `ReplicateTo: SSM_DOCUMENT` writes no SSM document.
 `AWS::AppConfig::HostedConfigurationVersion`, `Deployment`, `Extension` and `ExtensionAssociation` are not provisioned.
 
 A stack created before Floci provisioned these types holds stubs for them, and an update creates the real resource in

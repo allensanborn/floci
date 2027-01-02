@@ -26,6 +26,8 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -702,6 +704,87 @@ class AppConfigCfnProvisionerTest {
                 () -> update(env, props("ApplicationId", appId, "Name", "gamma")));
 
         assertEquals("ResourceNotFoundException", failure.getErrorCode());
+    }
+
+    @Test
+    void anApplicationsTagsFollowTheStack() {
+        assertTagsFollowTheStack(APPLICATION, props("Name", "orders"),
+                id -> service.getApplication(id).getTags(),
+                id -> service.tagApplication(id, Map.of("added", "outside")));
+    }
+
+    @Test
+    void anEnvironmentsTagsFollowTheStack() {
+        String app = create(APPLICATION, props("Name", "orders")).getPhysicalId();
+        assertTagsFollowTheStack(ENVIRONMENT, props("ApplicationId", app, "Name", "beta"),
+                id -> service.getEnvironment(app, id).getTags(),
+                id -> service.tagEnvironment(app, id, Map.of("added", "outside")));
+    }
+
+    @Test
+    void aConfigurationProfilesTagsFollowTheStack() {
+        String app = create(APPLICATION, props("Name", "orders")).getPhysicalId();
+        assertTagsFollowTheStack(PROFILE, props("ApplicationId", app, "Name", "settings", "LocationUri", "hosted"),
+                id -> service.getConfigurationProfile(app, id).getTags(),
+                id -> service.tagConfigurationProfile(app, id, Map.of("added", "outside")));
+    }
+
+    @Test
+    void aDeploymentStrategysTagsFollowTheStack() {
+        assertTagsFollowTheStack(STRATEGY, props("Name", "gradual", "ReplicateTo", "NONE",
+                        "DeploymentDurationInMinutes", 10, "GrowthFactor", 25),
+                id -> service.getDeploymentStrategy(id).getTags(),
+                id -> service.tagDeploymentStrategy(id, Map.of("added", "outside")));
+    }
+
+    /** Create, update, rollback and drop of {@code Tags}, with one tag added outside the stack in between. */
+    private void assertTagsFollowTheStack(String type, Map<String, Object> properties,
+                                          Function<String, Map<String, String>> stored, Consumer<String> tagOutside) {
+        StackResource resource = create(type, withTags(properties, tag("team", "payments"), tag("tier", "gold")));
+        String id = resource.getPhysicalId();
+        assertEquals(Map.of("team", "payments", "tier", "gold"), stored.apply(id));
+        tagOutside.accept(id);
+
+        update(resource, withTags(properties, tag("team", "billing"), tag("owner", "ops")));
+        assertEquals(id, resource.getPhysicalId());
+        assertEquals(Map.of("team", "billing", "owner", "ops", "added", "outside"), stored.apply(id));
+
+        assertTrue(provisioner.rollbackUpdate(resource));
+        applied.put(resource, MAPPER.valueToTree(withTags(properties, tag("team", "payments"), tag("tier", "gold"))));
+        assertEquals(Map.of("team", "payments", "tier", "gold", "added", "outside"), stored.apply(id));
+
+        Map<String, Object> mapped = new LinkedHashMap<>(properties);
+        mapped.put("Tags", Map.of("team", "billing"));
+        assertThrows(AwsException.class, () -> update(resource, mapped), "the schema declares a list");
+        assertEquals(Map.of("team", "payments", "tier", "gold", "added", "outside"), stored.apply(id));
+
+        update(resource, properties);
+        assertEquals(Map.of("added", "outside"), stored.apply(id));
+    }
+
+    @SafeVarargs
+    private static Map<String, Object> withTags(Map<String, Object> properties, Map<String, String>... tags) {
+        Map<String, Object> tagged = new LinkedHashMap<>(properties);
+        tagged.put("Tags", List.of(tags));
+        return tagged;
+    }
+
+    @Test
+    void anEnvironmentUpdateWhoseTaggingFailsPutsTheNameAndTagsBack() {
+        String appId = create(APPLICATION, props("Name", "orders")).getPhysicalId();
+        StackResource env = create(ENVIRONMENT, props("ApplicationId", appId, "Name", "beta",
+                "Tags", List.of(tag("team", "payments"))));
+        doThrow(new AwsException("InternalServerException", "tagging failed", 500)).doCallRealMethod()
+                .when(service).setEnvironmentTags(anyString(), any());
+
+        assertThrows(AwsException.class, () -> update(env, props("ApplicationId", appId, "Name", "gamma",
+                "Tags", List.of(tag("team", "billing")))));
+
+        Environment restored = service.getEnvironment(appId, env.getPhysicalId());
+        assertEquals("beta", restored.getName());
+        assertEquals(Map.of("team", "payments"), restored.getTags());
+        assertFalse(env.getAttributes().containsKey(CfnRollback.UPDATE_ROLLBACK_FAILURE_ATTR),
+                "the undo completed, so the stack can report the prior environment intact");
     }
 
     private StackResource create(String type, Map<String, Object> properties) {
